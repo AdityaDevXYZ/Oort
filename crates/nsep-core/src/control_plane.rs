@@ -1,0 +1,3287 @@
+//! High-level air-gapped enterprise control plane workflows (`import`, `deploy`, `update`).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use tempfile::{Builder, TempDir};
+
+use crate::capsule::{
+    ensure_regular_dir_no_symlink, verify_capsule_internal, verify_capsule_with_enclave_lock,
+    verify_capsule_with_limits, VerifiedCapsule,
+};
+use crate::cbor::{sha256_hex, sha256_prefixed, to_canonical_cbor};
+use crate::error::{NsepError, Result};
+use crate::fs_safe::{
+    check_no_intermediate_user_symlinks, create_staged_file_nofollow, ensure_dir_nofollow,
+    ensure_private_dir_nofollow, open_dir_nofollow, open_regular_file_nofollow, path_parent_or_dot,
+    publish_dir_noclobber_nofollow, read_bounded_opened_file,
+    read_optional_bounded_regular_file_nofollow, remove_regular_file_nofollow,
+    set_staged_file_permissions, stream_copy_and_verify_with_hook, sync_dir_nofollow,
+    validate_new_dir_output_path_syntax, verify_private_staging_dir,
+    write_atomic_noclobber_nofollow, write_atomic_replace_nofollow, BoundedReadKind,
+    WriteCorruptionHook,
+};
+use crate::limits::{
+    checked_accumulate_payload_bytes, validate_single_payload_size, ResourceLimits,
+    MAX_ACTIVE_DEPLOYMENT_BYTES, MAX_PENDING_TX_JOURNAL_BYTES,
+};
+use crate::lock::{
+    acquire_enclave_lock, acquire_external_capsule_read_lock, default_lock_wait,
+    detect_enclave_root_for_capsule, EnclaveLockGuard, EnclaveLockProof, LockMode,
+};
+use crate::manifest::{
+    normalize_relative_path, validate_non_empty_identifier, validate_sha256_hex,
+};
+use crate::metering::{migrate_legacy_metering_if_present_locked, UsageEvent, UsageLedger};
+use crate::providers::{
+    build_deployment_challenge, validate_enclave_identity_and_challenge_locked,
+    validate_runtime_capabilities_for_requirements, AntiRollbackState, AntiRollbackStore,
+    AttestationAssurance, AttestationProvider, DeploymentExecutionResult, DeploymentSpec,
+    EnclaveIdentityAssurance, EnclaveIdentityProvider, EnclaveInstanceIdentity,
+    FileAntiRollbackStore, LocalSoftwareEnclaveIdentityProvider, RuntimeSimulationKind,
+    SimulatedAttestationProvider, StagedPayloadExpectation, WorkloadRuntime,
+};
+use crate::trust::TrustStore;
+
+/// Format identifier for non-authoritative imported capsule inventory records.
+pub const IMPORTED_CAPSULE_FORMAT_VERSION: &str = "nsep-imported-capsule/v1";
+
+const PENDING_ACTIVATION_FORMAT_VERSION: &str = "nsep-pending-activation/v1";
+const IMPORT_TMP_PREFIX: &str = ".import-tmp-";
+
+/// Persisted deployment state for a `(vendor_id, application_id)` inside an enclave workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveDeploymentRecord {
+    /// Vendor identifier.
+    pub vendor_id: String,
+    /// Application identifier.
+    pub application_id: String,
+    /// Currently active application version string.
+    pub application_version: String,
+    /// Currently active release sequence floor.
+    pub release_sequence: u64,
+    /// Active `"sha256:<hex>"` capsule digest.
+    pub capsule_digest: String,
+    /// Path to the imported capsule inside the enclave store.
+    pub imported_capsule_dir: PathBuf,
+    /// Enclave identifier authorized when activating this release.
+    pub enclave_id: String,
+    /// Enclave instance identity key ID bound to this activation.
+    pub enclave_identity_key_id: String,
+    /// Enclave instance public-key SHA-256 fingerprint (`"sha256:<64-hex>"`).
+    pub enclave_identity_public_key_sha256: String,
+    /// Enclave instance identity generation (`>= 1`) active at activation time.
+    pub enclave_identity_generation: u64,
+    /// Enclave identity assurance level active at activation time.
+    pub enclave_identity_assurance: EnclaveIdentityAssurance,
+}
+
+/// Non-authoritative imported capsule inventory record stored under `<enclave_dir>/imports/`.
+///
+/// Tracks imported capsule artifacts for local inventory inspection only. Neither execution
+/// requirements nor anti-rollback release floors derive authority from this record; cryptographic
+/// verification of the capsule directory plus reconciled [`ActiveDeploymentRecord`] /
+/// [`AntiRollbackStore`] state remain authoritative.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportedCapsuleRecord {
+    /// Schema format identifier (`"nsep-imported-capsule/v1"`).
+    pub format_version: String,
+    /// `"sha256:<hex>"` capsule digest.
+    pub capsule_digest: String,
+    /// Vendor identifier from the verified manifest.
+    pub vendor_id: String,
+    /// Application identifier from the verified manifest.
+    pub application_id: String,
+    /// Application version from the verified manifest.
+    pub application_version: String,
+    /// Release sequence from the verified manifest.
+    pub release_sequence: u64,
+    /// Path to the imported capsule inside `<enclave_dir>/capsules/`.
+    pub imported_capsule_dir: PathBuf,
+}
+
+/// Report returned by [`recover_imported_capsules`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportRecoveryReport {
+    /// Number of abandoned temporary `.import-tmp-*` directories removed.
+    pub removed_temp_dirs: usize,
+    /// Number of abandoned temporary `.tmp-*` files removed.
+    pub removed_temp_files: usize,
+    /// Number of missing imported inventory records backfilled from verified capsules.
+    pub reconciled_records: usize,
+    /// Total verified imported capsule directories confirmed intact.
+    pub verified_capsules: usize,
+}
+
+/// Report returned by [`recover_active_deployment`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivationRecoveryReport {
+    /// Collision-resistant release anti-rollback scope identifier.
+    pub scope_id: String,
+    /// `true` if a committed anti-rollback transition was rolled forward to `ActiveDeploymentRecord`.
+    pub rolled_forward: bool,
+    /// `true` if an uncommitted pending activation journal was aborted cleanly.
+    pub aborted_uncommitted: bool,
+    /// Number of stray temporary `.tmp-*` files cleaned inside `deployments/`.
+    pub cleaned_temp_files: usize,
+    /// Resulting active deployment record after reconciliation, if any.
+    pub active_deployment: Option<ActiveDeploymentRecord>,
+    /// Active release floor (`0` when no release has ever been activated).
+    pub active_release_floor: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingActivationTx {
+    format_version: String,
+    scope_id: String,
+    vendor_id: String,
+    application_id: String,
+    target_record: ActiveDeploymentRecord,
+    prev_release_sequence: u64,
+    prev_active_digest: Option<String>,
+    expected_anti_rollback_seq: u64,
+    next_anti_rollback_state: AntiRollbackState,
+    advance_anti_rollback: bool,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImportFaultPoint {
+    BeforeCreateTempDirs,
+    FailDuringCreateDirs,
+    AfterCopyManifestBeforePayloads,
+    FailDuringPayloadCopy,
+    CrashLeavingTempDirAfterCopyPayloads,
+    AfterStagePayloadsBeforeSelfVerify,
+    AfterSelfVerifyBeforeSync,
+    AfterSyncBeforePublish,
+    FailAtPublish,
+    AfterPublishBeforeInventoryWrite,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActivationFaultPoint {
+    BeforePendingTxWrite,
+    AfterPendingTxBeforeAdvanceStore,
+    AfterAdvanceStoreBeforeSaveActive,
+    AfterSaveActiveBeforeDeletePendingTx,
+}
+
+/// Summary returned when importing a verified capsule into an enclave directory.
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportedCapsuleSummary {
+    /// Capsule directory inside `<enclave_dir>/capsules/`.
+    pub enclave_capsule_dir: PathBuf,
+    /// `"sha256:<hex>"` capsule digest.
+    pub capsule_digest: String,
+    /// Application identifier.
+    pub application_id: String,
+    /// Vendor identifier.
+    pub vendor_id: String,
+    /// Application version.
+    pub application_version: String,
+    /// Monotonic release sequence.
+    pub release_sequence: u64,
+}
+
+/// Summary returned after simulating deployment and recording synthetic metering.
+#[derive(Debug, Clone, Serialize)]
+pub struct DeploymentSummary {
+    /// Active deployment metadata persisted in enclave state.
+    pub deployment: ActiveDeploymentRecord,
+    /// Workload execution output from [`WorkloadRuntime`].
+    pub execution: DeploymentExecutionResult,
+    /// Synthetic usage event appended to [`UsageLedger`].
+    pub usage_event: UsageEvent,
+}
+
+/// Handle owning a private enclave-managed staging directory created for a single deployment.
+///
+/// Dropping this handle removes the private staging directory cleanly without affecting
+/// unrelated directories.
+#[derive(Debug)]
+pub struct StagedWorkload {
+    dir: TempDir,
+    capsule_digest: String,
+    expected_payloads: BTreeMap<String, StagedPayloadExpectation>,
+}
+
+impl StagedWorkload {
+    /// Path to the private staging directory.
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// `"sha256:<hex>"` capsule digest bound to this staging result.
+    pub fn capsule_digest(&self) -> &str {
+        &self.capsule_digest
+    }
+
+    /// Authenticated payload expectations staged inside [`Self::path`].
+    pub fn expected_payloads(&self) -> &BTreeMap<String, StagedPayloadExpectation> {
+        &self.expected_payloads
+    }
+}
+
+/// Parses and validates a `"sha256:<64-lowercase-hex>"` capsule digest, returning
+/// `(hex_digest, canonical_prefixed_digest)`.
+///
+/// Rejects filesystem paths so callers cannot treat an arbitrary transfer path as a capsule ID.
+pub fn parse_capsule_digest(raw: &str) -> Result<(String, String)> {
+    let hex_part = raw.strip_prefix("sha256:").ok_or_else(|| {
+        NsepError::InvalidManifest(format!(
+            "invalid capsule digest `{raw}`: expected `sha256:<64-hex>` imported capsule digest, not a filesystem path"
+        ))
+    })?;
+    validate_sha256_hex(hex_part)?;
+    Ok((hex_part.to_string(), raw.to_string()))
+}
+
+/// Verifies `source_capsule_dir` offline against `trust_store` and atomically imports it into
+/// `<enclave_dir>/capsules/<digest>/` plus `<enclave_dir>/imports/<digest>.json`.
+///
+/// Importing verifies against any already-activated release floor (rejecting rollbacks or
+/// equivocating capsules claiming an already-activated release sequence), **without advancing**
+/// the active release floor. Only successful activation inside [`deploy_capsule`] advances the
+/// active release floor.
+pub fn import_capsule(
+    source_capsule_dir: &Path,
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+    anti_rollback: &dyn AntiRollbackStore,
+) -> Result<ImportedCapsuleSummary> {
+    import_capsule_internal(
+        source_capsule_dir,
+        enclave_dir,
+        trust_store,
+        anti_rollback,
+        &ResourceLimits::default(),
+        #[cfg(test)]
+        None,
+        None,
+    )
+}
+
+pub(crate) fn import_capsule_internal(
+    source_capsule_dir: &Path,
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+    anti_rollback: &dyn AntiRollbackStore,
+    limits: &ResourceLimits,
+    #[cfg(test)] fault: Option<ImportFaultPoint>,
+    write_hook: Option<WriteCorruptionHook<'_>>,
+) -> Result<ImportedCapsuleSummary> {
+    limits.validate()?;
+    let verified = verify_capsule_with_limits(source_capsule_dir, trust_store, false, limits)?;
+
+    match fs::symlink_metadata(enclave_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(NsepError::UnsafePath(format!(
+                    "enclave_dir `{}` must be a regular directory (not a symlink)",
+                    enclave_dir.display()
+                )));
+            }
+            ensure_dir_nofollow(enclave_dir)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let clean = validate_new_dir_output_path_syntax(enclave_dir)?;
+            check_no_intermediate_user_symlinks(path_parent_or_dot(&clean))?;
+            ensure_private_dir_nofollow(&clean)?;
+        }
+        Err(e) => return Err(NsepError::Io(e)),
+    }
+
+    let lock = acquire_enclave_lock(enclave_dir, LockMode::Exclusive, default_lock_wait())?;
+    import_capsule_locked(
+        &lock.proof(),
+        source_capsule_dir,
+        enclave_dir,
+        trust_store,
+        anti_rollback,
+        &verified,
+        limits,
+        #[cfg(test)]
+        fault,
+        write_hook,
+    )
+}
+
+/// Pre-verifies `source_capsule_dir`, prepares `enclave_dir` safely, and atomically imports the
+/// capsule under the exclusive enclave lock alongside the local [`FileAntiRollbackStore`].
+pub fn import_capsule_to_local_enclave(
+    source_capsule_dir: &Path,
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+) -> Result<ImportedCapsuleSummary> {
+    let limits = ResourceLimits::default();
+    let verified = verify_capsule_with_limits(source_capsule_dir, trust_store, false, &limits)?;
+
+    match fs::symlink_metadata(enclave_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(NsepError::UnsafePath(format!(
+                    "enclave_dir `{}` must be a regular directory (not a symlink)",
+                    enclave_dir.display()
+                )));
+            }
+            ensure_dir_nofollow(enclave_dir)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let clean = validate_new_dir_output_path_syntax(enclave_dir)?;
+            check_no_intermediate_user_symlinks(path_parent_or_dot(&clean))?;
+            ensure_private_dir_nofollow(&clean)?;
+        }
+        Err(e) => return Err(NsepError::Io(e)),
+    }
+
+    let lock = acquire_enclave_lock(enclave_dir, LockMode::Exclusive, default_lock_wait())?;
+    let anti_rb = FileAntiRollbackStore::new(enclave_dir.join("anti_rollback"))?;
+    import_capsule_locked(
+        &lock.proof(),
+        source_capsule_dir,
+        enclave_dir,
+        trust_store,
+        &anti_rb,
+        &verified,
+        &limits,
+        #[cfg(test)]
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_capsule_locked(
+    lock: &EnclaveLockProof<'_>,
+    source_capsule_dir: &Path,
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+    anti_rollback: &dyn AntiRollbackStore,
+    verified: &VerifiedCapsule,
+    limits: &ResourceLimits,
+    #[cfg(test)] fault: Option<ImportFaultPoint>,
+    write_hook: Option<WriteCorruptionHook<'_>>,
+) -> Result<ImportedCapsuleSummary> {
+    if !lock.is_exclusive() {
+        return Err(NsepError::LockError(
+            "internal error: import_capsule_locked requires exclusive enclave lock".to_string(),
+        ));
+    }
+    enforce_active_release_floor_locked(lock, enclave_dir, verified, None, anti_rollback)?;
+
+    let enclave_capsule_dir = imported_capsule_path(enclave_dir, &verified.manifest_sha256)?;
+    copy_verified_capsule_internal(
+        source_capsule_dir,
+        &enclave_capsule_dir,
+        verified,
+        trust_store,
+        limits,
+        #[cfg(test)]
+        fault,
+        write_hook,
+    )?;
+
+    #[cfg(test)]
+    if matches!(
+        fault,
+        Some(ImportFaultPoint::AfterPublishBeforeInventoryWrite)
+    ) {
+        return Err(NsepError::Io(std::io::Error::other(
+            "injected fault after capsule publication before inventory write",
+        )));
+    }
+
+    let inv_record = ImportedCapsuleRecord {
+        format_version: IMPORTED_CAPSULE_FORMAT_VERSION.to_string(),
+        capsule_digest: verified.capsule_digest.clone(),
+        vendor_id: verified.manifest.vendor_id.clone(),
+        application_id: verified.manifest.application_id.clone(),
+        application_version: verified.manifest.application_version.clone(),
+        release_sequence: verified.manifest.release_sequence,
+        imported_capsule_dir: enclave_capsule_dir.clone(),
+    };
+    save_imported_capsule_record(enclave_dir, &verified.manifest_sha256, &inv_record)?;
+
+    Ok(ImportedCapsuleSummary {
+        enclave_capsule_dir,
+        capsule_digest: verified.capsule_digest.clone(),
+        application_id: verified.manifest.application_id.clone(),
+        vendor_id: verified.manifest.vendor_id.clone(),
+        application_version: verified.manifest.application_version.clone(),
+        release_sequence: verified.manifest.release_sequence,
+    })
+}
+
+/// Resolves an already-imported, enclave-bound enterprise-approved capsule by `capsule_digest`
+/// from `<enclave_dir>/capsules/`, verifies local enclave instance identity, dual-authority
+/// approval + attestation, stages verified payloads into a private staging directory, executes
+/// `runtime`, records synthetic metering, and crash-consistently commits both
+/// [`ActiveDeploymentRecord`] and the active release floor.
+///
+/// Never executes directly from an unimported transfer directory and never accepts approvals
+/// bound to foreign enclaves, legacy unbound schemas, or stale identity generations.
+#[allow(clippy::too_many_arguments)]
+pub fn deploy_capsule(
+    capsule_digest: &str,
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+    identity_provider: &dyn EnclaveIdentityProvider,
+    attestation_provider: &dyn AttestationProvider,
+    anti_rollback: &dyn AntiRollbackStore,
+    runtime: &dyn WorkloadRuntime,
+) -> Result<DeploymentSummary> {
+    deploy_capsule_internal(
+        capsule_digest,
+        enclave_dir,
+        trust_store,
+        identity_provider,
+        attestation_provider,
+        anti_rollback,
+        runtime,
+        &ResourceLimits::default(),
+        #[cfg(test)]
+        None,
+    )
+}
+
+/// Resolves and deploys `capsule_digest` inside an initialized local software enclave workspace
+/// (`enclave_dir`) under one continuous exclusive enclave advisory lock, preventing races with
+/// identity rotation, concurrent imports, deployments, updates, or recovery.
+pub fn deploy_for_local_enclave(
+    capsule_digest: &str,
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+    expected_enclave_id: Option<&str>,
+    runtime: &dyn WorkloadRuntime,
+) -> Result<DeploymentSummary> {
+    let limits = ResourceLimits::default();
+    limits.validate()?;
+    let _ = parse_capsule_digest(capsule_digest)?;
+    if let Some(cli_id) = expected_enclave_id {
+        validate_non_empty_identifier("enclave_id", cli_id)?;
+    }
+    match fs::symlink_metadata(enclave_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(NsepError::TrustViolation(format!(
+                "enclave directory `{}` does not exist; initialize enclave identity first",
+                enclave_dir.display()
+            )));
+        }
+        Err(e) => return Err(NsepError::Io(e)),
+        Ok(_) => {}
+    }
+    let _ = open_dir_nofollow(enclave_dir)?;
+    let lock = acquire_enclave_lock(enclave_dir, LockMode::Exclusive, default_lock_wait())?;
+    let identity_provider = LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir_locked(
+        &lock.proof(),
+        enclave_dir,
+    )?;
+    let identity = identity_provider.instance_identity()?;
+    if let Some(cli_enclave_id) = expected_enclave_id {
+        if cli_enclave_id != identity.enclave_id {
+            return Err(NsepError::TrustViolation(format!(
+                "CLI --enclave-id `{cli_enclave_id}` cannot override persisted enclave identity `{}`",
+                identity.enclave_id
+            )));
+        }
+    }
+    let attestation = SimulatedAttestationProvider::for_enclave(&identity)?;
+    let anti_rb = FileAntiRollbackStore::new(enclave_dir.join("anti_rollback"))?;
+    deploy_capsule_locked(
+        &lock,
+        capsule_digest,
+        enclave_dir,
+        trust_store,
+        &identity_provider,
+        &attestation,
+        &anti_rb,
+        runtime,
+        &limits,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn deploy_capsule_internal(
+    capsule_digest: &str,
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+    identity_provider: &dyn EnclaveIdentityProvider,
+    attestation_provider: &dyn AttestationProvider,
+    anti_rollback: &dyn AntiRollbackStore,
+    runtime: &dyn WorkloadRuntime,
+    limits: &ResourceLimits,
+    #[cfg(test)] activation_fault: Option<ActivationFaultPoint>,
+) -> Result<DeploymentSummary> {
+    limits.validate()?;
+    let _ = parse_capsule_digest(capsule_digest)?;
+    match fs::symlink_metadata(enclave_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(NsepError::IntegrityFailure(format!(
+                "enclave directory `{}` does not exist; import a capsule first",
+                enclave_dir.display()
+            )));
+        }
+        Err(e) => return Err(NsepError::Io(e)),
+        Ok(_) => {}
+    }
+    ensure_dir_nofollow(enclave_dir)?;
+    let lock = acquire_enclave_lock(enclave_dir, LockMode::Exclusive, default_lock_wait())?;
+    deploy_capsule_locked(
+        &lock,
+        capsule_digest,
+        enclave_dir,
+        trust_store,
+        identity_provider,
+        attestation_provider,
+        anti_rollback,
+        runtime,
+        limits,
+        #[cfg(test)]
+        activation_fault,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deploy_capsule_locked(
+    lock: &EnclaveLockGuard,
+    capsule_digest: &str,
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+    identity_provider: &dyn EnclaveIdentityProvider,
+    attestation_provider: &dyn AttestationProvider,
+    anti_rollback: &dyn AntiRollbackStore,
+    runtime: &dyn WorkloadRuntime,
+    limits: &ResourceLimits,
+    #[cfg(test)] activation_fault: Option<ActivationFaultPoint>,
+) -> Result<DeploymentSummary> {
+    let lock_proof = lock.proof();
+    if !lock_proof.is_exclusive() {
+        return Err(NsepError::LockError(
+            "internal error: deploy_capsule_locked requires exclusive enclave lock".to_string(),
+        ));
+    }
+    limits.validate()?;
+    let local_identity = validate_enclave_identity_and_challenge_locked(
+        Some(lock_proof),
+        identity_provider,
+        Some(enclave_dir),
+        None,
+    )?;
+    let (expected_sha256, expected_digest) = parse_capsule_digest(capsule_digest)?;
+    let enclave_capsule_dir = resolve_enclave_capsule_dir(enclave_dir, &expected_sha256)?;
+
+    let verified = verify_capsule_with_enclave_lock(
+        &lock_proof,
+        &enclave_capsule_dir,
+        trust_store,
+        Some(&local_identity),
+        true,
+        limits,
+    )?;
+    if verified.manifest_sha256 != expected_sha256 || verified.capsule_digest != expected_digest {
+        return Err(NsepError::IntegrityFailure(format!(
+            "stored capsule at `{}` has digest `{}` instead of requested `{expected_digest}`",
+            enclave_capsule_dir.display(),
+            verified.capsule_digest
+        )));
+    }
+    if verified.verified_approvals.is_empty() {
+        return Err(NsepError::ApprovalRequired(format!(
+            "imported capsule `{expected_digest}` lacks a valid enterprise approval bound to enclave `{}`",
+            local_identity.enclave_id
+        )));
+    }
+    for (approval, _) in &verified.verified_approvals {
+        if approval.capsule_digest != expected_digest
+            || approval.release_sequence != verified.manifest.release_sequence
+        {
+            return Err(NsepError::ApprovalRequired(format!(
+                "enterprise approval `{}` does not match capsule `{expected_digest}`",
+                approval.capsule_digest
+            )));
+        }
+        approval.validate_for_enclave(
+            &verified.manifest,
+            &verified.manifest_sha256,
+            &local_identity,
+        )?;
+    }
+
+    enforce_active_release_floor_locked(
+        &lock_proof,
+        enclave_dir,
+        &verified,
+        Some(&local_identity),
+        anti_rollback,
+    )?;
+
+    let reqs = &verified.manifest.execution_requirements;
+    let runtime_caps = runtime.capabilities();
+    if runtime.is_simulated() != (runtime_caps.simulation == RuntimeSimulationKind::Simulated) {
+        return Err(NsepError::RuntimeError(format!(
+            "runtime `{}` reports contradictory simulation classification",
+            runtime_caps.runtime_id
+        )));
+    }
+    if let Some(expected_enclave) = &runtime_caps.expected_enclave_id {
+        if expected_enclave != &local_identity.enclave_id {
+            return Err(NsepError::AttestationFailed(format!(
+                "runtime expected_enclave_id `{expected_enclave}` does not match local enclave identity `{}`",
+                local_identity.enclave_id
+            )));
+        }
+    }
+
+    let provider_assurance = attestation_provider.assurance_level();
+    if attestation_provider.is_simulated()
+        != (provider_assurance == AttestationAssurance::Simulated)
+    {
+        return Err(NsepError::AttestationFailed(
+            "attestation provider reports contradictory simulation classification".to_string(),
+        ));
+    }
+
+    let effective_assurance = if !reqs.requires_attestation
+        && runtime_caps.simulation == RuntimeSimulationKind::NonSimulated
+        && provider_assurance == AttestationAssurance::Simulated
+    {
+        None
+    } else {
+        Some(provider_assurance)
+    };
+
+    validate_runtime_capabilities_for_requirements(reqs, &runtime_caps, effective_assurance)?;
+
+    let challenge = build_deployment_challenge(&verified.capsule_digest, &runtime_caps.runtime_id)?;
+    let _ = validate_enclave_identity_and_challenge_locked(
+        Some(lock_proof),
+        identity_provider,
+        Some(enclave_dir),
+        Some(&challenge),
+    )?;
+    let attestation = if effective_assurance.is_some() {
+        let evidence = attestation_provider.attest(&challenge)?;
+        attestation_provider.verify_attestation(&evidence, &challenge)?;
+        if evidence.assurance != provider_assurance
+            || evidence.simulated != (evidence.assurance == AttestationAssurance::Simulated)
+        {
+            return Err(NsepError::AttestationFailed(
+                "attestation evidence assurance disagrees with provider classification".to_string(),
+            ));
+        }
+        let expected_challenge_hex = hex::encode(&challenge);
+        if evidence.challenge_hex != expected_challenge_hex {
+            return Err(NsepError::AttestationFailed(
+                "attestation evidence challenge mismatch against deployment challenge".to_string(),
+            ));
+        }
+        if evidence.enclave_id != local_identity.enclave_id {
+            return Err(NsepError::AttestationFailed(format!(
+                "attestation enclave_id `{}` does not match local enclave identity `{}`",
+                evidence.enclave_id, local_identity.enclave_id
+            )));
+        }
+        if let Some(expected_enclave) = &runtime_caps.expected_enclave_id {
+            if &evidence.enclave_id != expected_enclave {
+                return Err(NsepError::AttestationFailed(format!(
+                    "attestation enclave_id `{}` does not match expected runtime enclave `{expected_enclave}`",
+                    evidence.enclave_id
+                )));
+            }
+        }
+        validate_runtime_capabilities_for_requirements(
+            reqs,
+            &runtime_caps,
+            Some(evidence.assurance),
+        )?;
+        Some(evidence)
+    } else {
+        None
+    };
+
+    let staged = stage_verified_payloads(&enclave_capsule_dir, enclave_dir, &verified)?;
+
+    let spec = DeploymentSpec {
+        application_id: verified.manifest.application_id.clone(),
+        vendor_id: verified.manifest.vendor_id.clone(),
+        application_version: verified.manifest.application_version.clone(),
+        capsule_digest: verified.capsule_digest.clone(),
+        staged_capsule_digest: staged.capsule_digest().to_string(),
+        staging_dir: staged.path().to_path_buf(),
+        expected_payloads: staged.expected_payloads().clone(),
+        execution_requirements: reqs.clone(),
+        authenticated_manifest_cbor: verified.manifest_bytes.clone(),
+        deployment_challenge: challenge,
+        attestation,
+    };
+    let execution = runtime.deploy_and_run(&spec)?;
+    if execution.exit_code != 0 {
+        return Err(NsepError::RuntimeError(format!(
+            "workload runtime exited with non-zero status {}; activation aborted",
+            execution.exit_code
+        )));
+    }
+
+    migrate_legacy_metering_if_present_locked(&lock_proof, enclave_dir, anti_rollback)?;
+    let ledger = UsageLedger::open_scoped_locked(
+        &lock_proof,
+        enclave_dir,
+        &verified.manifest.vendor_id,
+        &verified.manifest.application_id,
+    )?;
+    let usage_event = ledger.record_event_under_enclave_lock(
+        lock,
+        anti_rollback,
+        &verified.capsule_digest,
+        &verified.manifest.application_id,
+        &verified.manifest.vendor_id,
+        "synthetic_demo_runs",
+        execution.synthetic_usage_units.max(1),
+    )?;
+
+    let record = commit_activation_internal_locked(
+        &lock_proof,
+        enclave_dir,
+        anti_rollback,
+        &verified,
+        &enclave_capsule_dir,
+        &local_identity,
+        #[cfg(test)]
+        activation_fault,
+    )?;
+
+    Ok(DeploymentSummary {
+        deployment: record,
+        execution,
+        usage_event,
+    })
+}
+
+/// Processes a disconnected software update against an active deployment inside an initialized
+/// local software enclave workspace under one continuous exclusive enclave lock.
+pub fn update_for_local_enclave(
+    update_capsule_dir: &Path,
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+    expected_enclave_id: Option<&str>,
+    runtime: &dyn WorkloadRuntime,
+) -> Result<DeploymentSummary> {
+    if let Some(cli_id) = expected_enclave_id {
+        validate_non_empty_identifier("enclave_id", cli_id)?;
+    }
+    ensure_regular_dir_no_symlink(update_capsule_dir)?;
+    match fs::symlink_metadata(enclave_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(NsepError::TrustViolation(format!(
+                "enclave directory `{}` does not exist; initialize enclave identity first",
+                enclave_dir.display()
+            )));
+        }
+        Err(e) => return Err(NsepError::Io(e)),
+        Ok(_) => {}
+    }
+    let _ = open_dir_nofollow(enclave_dir)?;
+    let lock = acquire_enclave_lock(enclave_dir, LockMode::Exclusive, default_lock_wait())?;
+    let identity_provider = LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir_locked(
+        &lock.proof(),
+        enclave_dir,
+    )?;
+    let identity = identity_provider.instance_identity()?;
+    if let Some(cli_enclave_id) = expected_enclave_id {
+        if cli_enclave_id != identity.enclave_id {
+            return Err(NsepError::TrustViolation(format!(
+                "CLI --enclave-id `{cli_enclave_id}` cannot override persisted enclave identity `{}`",
+                identity.enclave_id
+            )));
+        }
+    }
+    let attestation = SimulatedAttestationProvider::for_enclave(&identity)?;
+    let anti_rb = FileAntiRollbackStore::new(enclave_dir.join("anti_rollback"))?;
+    update_capsule_locked(
+        &lock,
+        update_capsule_dir,
+        enclave_dir,
+        trust_store,
+        &identity_provider,
+        &attestation,
+        &anti_rb,
+        runtime,
+    )
+}
+
+/// Processes a disconnected software update against an active deployment under an exclusive
+/// enclave lock spanning check, import, execution, and activation commit.
+#[allow(clippy::too_many_arguments)]
+pub fn update_capsule(
+    update_capsule_dir: &Path,
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+    identity_provider: &dyn EnclaveIdentityProvider,
+    attestation_provider: &dyn AttestationProvider,
+    anti_rollback: &dyn AntiRollbackStore,
+    runtime: &dyn WorkloadRuntime,
+) -> Result<DeploymentSummary> {
+    ensure_regular_dir_no_symlink(update_capsule_dir)?;
+    match fs::symlink_metadata(enclave_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(NsepError::TrustViolation(format!(
+                "enclave directory `{}` does not exist; initialize enclave identity first",
+                enclave_dir.display()
+            )));
+        }
+        Err(e) => return Err(NsepError::Io(e)),
+        Ok(_) => {}
+    }
+    ensure_dir_nofollow(enclave_dir)?;
+    let lock = acquire_enclave_lock(enclave_dir, LockMode::Exclusive, default_lock_wait())?;
+    update_capsule_locked(
+        &lock,
+        update_capsule_dir,
+        enclave_dir,
+        trust_store,
+        identity_provider,
+        attestation_provider,
+        anti_rollback,
+        runtime,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_capsule_locked(
+    lock: &EnclaveLockGuard,
+    update_capsule_dir: &Path,
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+    identity_provider: &dyn EnclaveIdentityProvider,
+    attestation_provider: &dyn AttestationProvider,
+    anti_rollback: &dyn AntiRollbackStore,
+    runtime: &dyn WorkloadRuntime,
+) -> Result<DeploymentSummary> {
+    let lock_proof = lock.proof();
+    let limits = ResourceLimits::default();
+    let local_identity = validate_enclave_identity_and_challenge_locked(
+        Some(lock_proof),
+        identity_provider,
+        Some(enclave_dir),
+        None,
+    )?;
+
+    let ext_cap_guard = if detect_enclave_root_for_capsule(update_capsule_dir).is_none() {
+        acquire_external_capsule_read_lock(update_capsule_dir, default_lock_wait())?
+    } else {
+        None
+    };
+
+    let candidate = verify_capsule_internal(
+        update_capsule_dir,
+        trust_store,
+        Some(&local_identity),
+        true,
+        &limits,
+        #[cfg(test)]
+        None,
+    )?;
+    let reconciled = reconcile_activation_state_locked(
+        &lock_proof,
+        enclave_dir,
+        anti_rollback,
+        Some(&local_identity),
+        &candidate.manifest.vendor_id,
+        &candidate.manifest.application_id,
+    )?;
+    let active = reconciled.active_deployment.ok_or_else(|| {
+        NsepError::UpdateRejected(format!(
+            "no active deployment found for {}/{} to update",
+            candidate.manifest.vendor_id, candidate.manifest.application_id
+        ))
+    })?;
+
+    if candidate.manifest.release_sequence <= active.release_sequence {
+        return Err(NsepError::UpdateRejected(format!(
+            "downgrade or replay rejected: candidate release_sequence {} <= active release_sequence {}",
+            candidate.manifest.release_sequence, active.release_sequence
+        )));
+    }
+    if candidate.capsule_digest == active.capsule_digest {
+        return Err(NsepError::UpdateRejected(
+            "candidate capsule is identical to already active capsule".to_string(),
+        ));
+    }
+
+    let _imported = import_capsule_locked(
+        &lock_proof,
+        update_capsule_dir,
+        enclave_dir,
+        trust_store,
+        anti_rollback,
+        &candidate,
+        &limits,
+        #[cfg(test)]
+        None,
+        None,
+    )?;
+    drop(ext_cap_guard);
+
+    deploy_capsule_locked(
+        lock,
+        &candidate.capsule_digest,
+        enclave_dir,
+        trust_store,
+        identity_provider,
+        attestation_provider,
+        anti_rollback,
+        runtime,
+        &limits,
+        #[cfg(test)]
+        None,
+    )
+}
+
+/// Stages all payloads of an already-verified enclave capsule into a fresh, private (`0o700`)
+/// staging directory inside `<enclave_dir>/staging/`, streaming each file without following
+/// symlinks and verifying destination byte counts and SHA-256 digests.
+///
+/// If any payload fails validation or copying, the temporary staging directory is cleaned up
+/// automatically when the internal `TempDir` drops without affecting unrelated directories.
+pub fn stage_verified_payloads(
+    capsule_dir: &Path,
+    enclave_dir: &Path,
+    verified: &VerifiedCapsule,
+) -> Result<StagedWorkload> {
+    stage_verified_payloads_with_hook(capsule_dir, enclave_dir, verified, None)
+}
+
+pub(crate) fn stage_verified_payloads_with_hook(
+    capsule_dir: &Path,
+    enclave_dir: &Path,
+    verified: &VerifiedCapsule,
+    write_hook: Option<WriteCorruptionHook<'_>>,
+) -> Result<StagedWorkload> {
+    verified.manifest.validate()?;
+    if let Some(entrypoint) = &verified.manifest.execution_requirements.entrypoint {
+        let norm_entry = normalize_relative_path(entrypoint)?;
+        if &norm_entry != entrypoint
+            || !verified
+                .manifest
+                .payloads
+                .iter()
+                .any(|p| &p.logical_path == entrypoint)
+        {
+            return Err(NsepError::InvalidManifest(format!(
+                "entrypoint `{entrypoint}` is not an authenticated capsule payload"
+            )));
+        }
+    }
+
+    let _ = open_dir_nofollow(capsule_dir)?;
+    let _ = open_dir_nofollow(enclave_dir)?;
+    let staging_root = enclave_dir.join("staging");
+    if !staging_root.exists() {
+        fs::create_dir(&staging_root)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&staging_root, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    let _ = open_dir_nofollow(&staging_root)?;
+
+    let temp_dir = Builder::new().prefix("stage-").tempdir_in(&staging_root)?;
+    verify_private_staging_dir(temp_dir.path())?;
+
+    let limits = ResourceLimits::default();
+    if verified.manifest.payloads.len() > limits.max_capsule_payload_count {
+        return Err(NsepError::InvalidManifest(format!(
+            "capsule payload count {} exceeds staging maximum ({})",
+            verified.manifest.payloads.len(),
+            limits.max_capsule_payload_count
+        )));
+    }
+    let mut expected_payloads = BTreeMap::new();
+    let mut staged_total_bytes = 0u64;
+    for entry in &verified.manifest.payloads {
+        validate_single_payload_size(
+            entry.size,
+            limits.max_capsule_payload_file_bytes,
+            &entry.logical_path,
+        )?;
+        staged_total_bytes = checked_accumulate_payload_bytes(
+            staged_total_bytes,
+            entry.size,
+            limits.max_capsule_total_bytes,
+            &entry.logical_path,
+        )?;
+        let norm_path = normalize_relative_path(&entry.logical_path)?;
+        if norm_path != entry.logical_path {
+            return Err(NsepError::UnsafePath(format!(
+                "non-canonical payload path `{}`",
+                entry.logical_path
+            )));
+        }
+        validate_sha256_hex(&entry.sha256)?;
+        let expected_addr = format!("sha256/{}", entry.sha256);
+        if entry.content_address != expected_addr {
+            return Err(NsepError::InvalidManifest(format!(
+                "payload `{}` content_address mismatch",
+                entry.logical_path
+            )));
+        }
+
+        let src_rel = format!("payload/{}", entry.content_address);
+        let mut src_file = open_regular_file_nofollow(capsule_dir, &src_rel)?;
+        let mut dst_file = create_staged_file_nofollow(temp_dir.path(), &entry.logical_path)?;
+
+        stream_copy_and_verify_with_hook(
+            &mut src_file,
+            &mut dst_file,
+            entry.size,
+            &entry.sha256,
+            &entry.logical_path,
+            write_hook,
+        )?;
+
+        let is_executable = Some(&entry.logical_path)
+            == verified.manifest.execution_requirements.entrypoint.as_ref()
+            || entry.media_type == "application/x-sh";
+        set_staged_file_permissions(&dst_file, is_executable)?;
+
+        expected_payloads.insert(
+            entry.logical_path.clone(),
+            StagedPayloadExpectation {
+                size: entry.size,
+                sha256: entry.sha256.clone(),
+            },
+        );
+    }
+
+    Ok(StagedWorkload {
+        dir: temp_dir,
+        capsule_digest: verified.capsule_digest.clone(),
+        expected_payloads,
+    })
+}
+
+/// Derives an unambiguous, collision-resistant `AntiRollbackStore` release scope identifier
+/// from validated `(vendor_id, application_id)` pairs using canonical CBOR + SHA-256.
+pub fn release_scope_id(vendor_id: &str, application_id: &str) -> Result<String> {
+    validate_non_empty_identifier("vendor_id", vendor_id)?;
+    validate_non_empty_identifier("application_id", application_id)?;
+    let canonical = to_canonical_cbor(&("nsep-release-scope-v1", vendor_id, application_id))?;
+    Ok(format!("rel-{}", sha256_hex(&canonical)))
+}
+
+fn legacy_release_scope_id(vendor_id: &str, application_id: &str) -> Option<String> {
+    if vendor_id.contains("__") || application_id.contains("__") {
+        None
+    } else {
+        Some(format!("release__{vendor_id}__{application_id}"))
+    }
+}
+
+/// Loads the active deployment record for `(vendor_id, application_id)`, if present, under a
+/// shared enclave advisory lock.
+///
+/// Fails closed if an interrupted activation commit journal is still present for this scope
+/// (`recover_active_deployment` / `deploy_capsule` / `update_capsule` must reconcile it first).
+pub fn load_active_deployment(
+    enclave_dir: &Path,
+    vendor_id: &str,
+    application_id: &str,
+) -> Result<Option<ActiveDeploymentRecord>> {
+    let scope_id = release_scope_id(vendor_id, application_id)?;
+    match fs::symlink_metadata(enclave_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(NsepError::Io(e)),
+        Ok(_) => {}
+    }
+    ensure_dir_nofollow(enclave_dir)?;
+    let _lock = acquire_enclave_lock(enclave_dir, LockMode::Shared, default_lock_wait())?;
+    load_active_deployment_unlocked_inner(enclave_dir, &scope_id, vendor_id, application_id)
+}
+
+fn load_active_deployment_unlocked_inner(
+    enclave_dir: &Path,
+    scope_id: &str,
+    vendor_id: &str,
+    application_id: &str,
+) -> Result<Option<ActiveDeploymentRecord>> {
+    let pending_path = pending_activation_path(enclave_dir, scope_id)?;
+    match fs::symlink_metadata(&pending_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            return Err(NsepError::RuntimeError(format!(
+                "interrupted deployment activation pending recovery for `{vendor_id}/{application_id}` (`{}`)",
+                pending_path.display()
+            )));
+        }
+        Err(e) => return Err(NsepError::Io(e)),
+    }
+    read_active_deployment_raw(enclave_dir, vendor_id, application_id)
+}
+
+/// Loads the active deployment record for `(vendor_id, application_id)` **and** validates
+/// local enclave instance identity, enclave binding on the active record, and current v2
+/// enterprise approval validity on the referenced imported capsule under one consistent enclave
+/// advisory lock.
+pub fn load_active_deployment_for_enclave(
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+    identity_provider: &dyn EnclaveIdentityProvider,
+    vendor_id: &str,
+    application_id: &str,
+) -> Result<Option<ActiveDeploymentRecord>> {
+    let scope_id = release_scope_id(vendor_id, application_id)?;
+    let enclave_lock = if identity_provider.is_simulated() {
+        LocalSoftwareEnclaveIdentityProvider::acquire_enclave_lock_for_identity_load(enclave_dir)?
+    } else {
+        ensure_dir_nofollow(enclave_dir)?;
+        acquire_enclave_lock(enclave_dir, LockMode::Shared, default_lock_wait())?
+    };
+    let lock_proof = enclave_lock.proof();
+    let local_identity = validate_enclave_identity_and_challenge_locked(
+        Some(lock_proof),
+        identity_provider,
+        Some(enclave_dir),
+        None,
+    )?;
+    let Some(active) =
+        load_active_deployment_unlocked_inner(enclave_dir, &scope_id, vendor_id, application_id)?
+    else {
+        return Ok(None);
+    };
+    validate_active_record_for_enclave_locked(&lock_proof, &active, trust_store, &local_identity)?;
+    Ok(Some(active))
+}
+
+/// Reconciles any interrupted activation commit journal for `(vendor_id, application_id)`
+/// against `anti_rollback`, validates local enclave identity state, rejects pending transactions
+/// created under a changed or foreign enclave identity, and revalidates any recovered active
+/// deployment's capsule and enclave-bound enterprise approval against `trust_store` and
+/// `identity_provider` under the exclusive enclave advisory lock.
+pub fn recover_active_deployment(
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+    identity_provider: &dyn EnclaveIdentityProvider,
+    anti_rollback: &dyn AntiRollbackStore,
+    vendor_id: &str,
+    application_id: &str,
+) -> Result<ActivationRecoveryReport> {
+    let _scope_id = release_scope_id(vendor_id, application_id)?;
+    match fs::symlink_metadata(enclave_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(NsepError::TrustViolation(format!(
+                "enclave directory `{}` does not exist; initialize enclave identity first",
+                enclave_dir.display()
+            )));
+        }
+        Err(e) => return Err(NsepError::Io(e)),
+        Ok(_) => {}
+    }
+    ensure_dir_nofollow(enclave_dir)?;
+    let lock = acquire_enclave_lock(enclave_dir, LockMode::Exclusive, default_lock_wait())?;
+    let lock_proof = lock.proof();
+    let local_identity = validate_enclave_identity_and_challenge_locked(
+        Some(lock_proof),
+        identity_provider,
+        Some(enclave_dir),
+        None,
+    )?;
+    let report = reconcile_activation_state_locked(
+        &lock_proof,
+        enclave_dir,
+        anti_rollback,
+        Some(&local_identity),
+        vendor_id,
+        application_id,
+    )?;
+    if let Some(ref active) = report.active_deployment {
+        validate_active_record_for_enclave_locked(
+            &lock_proof,
+            active,
+            trust_store,
+            &local_identity,
+        )?;
+    }
+    Ok(report)
+}
+
+/// Returns the committed active release floor (`0` when no release has been activated) after
+/// reconciling any interrupted activation commit journal under an exclusive enclave lock (when
+/// `enclave_dir` exists).
+pub fn active_release_floor(
+    enclave_dir: &Path,
+    anti_rollback: &dyn AntiRollbackStore,
+    vendor_id: &str,
+    application_id: &str,
+) -> Result<u64> {
+    let _scope_id = release_scope_id(vendor_id, application_id)?;
+    let report = match fs::symlink_metadata(enclave_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => reconcile_activation_state_inner(
+            enclave_dir,
+            anti_rollback,
+            None,
+            vendor_id,
+            application_id,
+        )?,
+        Err(e) => return Err(NsepError::Io(e)),
+        Ok(_) => {
+            ensure_dir_nofollow(enclave_dir)?;
+            let lock = acquire_enclave_lock(enclave_dir, LockMode::Exclusive, default_lock_wait())?;
+            reconcile_activation_state_locked(
+                &lock.proof(),
+                enclave_dir,
+                anti_rollback,
+                None,
+                vendor_id,
+                application_id,
+            )?
+        }
+    };
+    Ok(report.active_release_floor)
+}
+
+/// Loads the non-authoritative imported inventory record for `capsule_digest`, if present, under
+/// a shared enclave advisory lock.
+pub fn load_imported_capsule(
+    enclave_dir: &Path,
+    capsule_digest: &str,
+) -> Result<Option<ImportedCapsuleRecord>> {
+    let (hex_sha, canonical_digest) = parse_capsule_digest(capsule_digest)?;
+    match fs::symlink_metadata(enclave_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(NsepError::Io(e)),
+        Ok(_) => {}
+    }
+    ensure_dir_nofollow(enclave_dir)?;
+    let _lock = acquire_enclave_lock(enclave_dir, LockMode::Shared, default_lock_wait())?;
+    let path = imported_inventory_path(enclave_dir, &hex_sha)?;
+    read_optional_imported_record(&path, Some(&canonical_digest))
+}
+
+/// Lists all valid imported capsule inventory records under `<enclave_dir>/imports/` under a
+/// shared enclave advisory lock.
+pub fn list_imported_capsules(enclave_dir: &Path) -> Result<Vec<ImportedCapsuleRecord>> {
+    match fs::symlink_metadata(enclave_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(NsepError::Io(e)),
+        Ok(_) => {}
+    }
+    ensure_dir_nofollow(enclave_dir)?;
+    let _lock = acquire_enclave_lock(enclave_dir, LockMode::Shared, default_lock_wait())?;
+    let imports_dir = imports_root_dir(enclave_dir);
+    if !imports_dir.exists() {
+        return Ok(Vec::new());
+    }
+    ensure_dir_nofollow(&imports_dir)?;
+
+    let mut records = Vec::new();
+    for entry in fs::read_dir(&imports_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(NsepError::UnsafePath(format!(
+                "refusing symlink or non-regular file `{}` in imports/",
+                path.display()
+            )));
+        }
+        if name.starts_with(".tmp-") {
+            continue;
+        }
+        let Some(hex_stem) = name.strip_suffix(".json") else {
+            return Err(NsepError::IntegrityFailure(format!(
+                "unexpected non-json artifact `{}` in imports/",
+                path.display()
+            )));
+        };
+        validate_sha256_hex(hex_stem)?;
+        let expected_digest = format!("sha256:{hex_stem}");
+        if let Some(rec) = read_optional_imported_record(&path, Some(&expected_digest))? {
+            records.push(rec);
+        }
+    }
+    records.sort_by(|a, b| a.capsule_digest.cmp(&b.capsule_digest));
+    Ok(records)
+}
+
+/// Cleans abandoned import temporary staging artifacts under `<enclave_dir>/capsules/` and
+/// `<enclave_dir>/imports/`, verifies all published `<sha256>` capsule directories against
+/// `trust_store`, and reconciles any missing [`ImportedCapsuleRecord`] inventory metadata left
+/// behind by an interruption after atomic capsule publication, all under the exclusive enclave
+/// advisory lock.
+///
+/// Never deletes pre-existing valid or unrecognized capsule directories; corrupt capsules or
+/// orphaned/corrupt inventory records fail closed.
+pub fn recover_imported_capsules(
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+) -> Result<ImportRecoveryReport> {
+    let mut report = ImportRecoveryReport::default();
+    match fs::symlink_metadata(enclave_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(report),
+        Err(e) => return Err(NsepError::Io(e)),
+        Ok(_) => {}
+    }
+    ensure_dir_nofollow(enclave_dir)?;
+    let active_lock = acquire_enclave_lock(enclave_dir, LockMode::Exclusive, default_lock_wait())?;
+    let active_proof = active_lock.proof();
+    let limits = ResourceLimits::default();
+
+    let imports_dir = imports_root_dir(enclave_dir);
+    let mut existing_inventory: BTreeMap<String, PathBuf> = BTreeMap::new();
+    if imports_dir.exists() {
+        ensure_dir_nofollow(&imports_dir)?;
+        for entry in fs::read_dir(&imports_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(NsepError::UnsafePath(format!(
+                    "refusing symlink or non-regular entry `{}` in imports/",
+                    path.display()
+                )));
+            }
+            if name.starts_with(".tmp-") {
+                remove_regular_file_nofollow(&path)?;
+                report.removed_temp_files += 1;
+                continue;
+            }
+            let Some(hex_stem) = name.strip_suffix(".json") else {
+                return Err(NsepError::IntegrityFailure(format!(
+                    "unexpected file `{}` in imports/",
+                    path.display()
+                )));
+            };
+            validate_sha256_hex(hex_stem)?;
+            existing_inventory.insert(hex_stem.to_string(), path);
+        }
+    }
+
+    let capsules_dir = capsules_root_dir(enclave_dir);
+    if capsules_dir.exists() {
+        ensure_dir_nofollow(&capsules_dir)?;
+        let mut entries: Vec<_> =
+            fs::read_dir(&capsules_dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                return Err(NsepError::UnsafePath(format!(
+                    "refusing symlink `{}` in capsules/",
+                    path.display()
+                )));
+            }
+            if name.starts_with(IMPORT_TMP_PREFIX) {
+                if meta.is_dir() {
+                    fs::remove_dir_all(&path)?;
+                    report.removed_temp_dirs += 1;
+                } else if meta.is_file() {
+                    remove_regular_file_nofollow(&path)?;
+                    report.removed_temp_files += 1;
+                } else {
+                    return Err(NsepError::UnsafePath(format!(
+                        "refusing non-regular temp entry `{}` in capsules/",
+                        path.display()
+                    )));
+                }
+                sync_dir_nofollow(&capsules_dir)?;
+                continue;
+            }
+            if !meta.is_dir() {
+                return Err(NsepError::UnsafePath(format!(
+                    "refusing non-directory entry `{}` in capsules/",
+                    path.display()
+                )));
+            }
+            validate_sha256_hex(&name)?;
+            let verified = verify_capsule_with_enclave_lock(
+                &active_proof,
+                &path,
+                trust_store,
+                None,
+                false,
+                &limits,
+            )?;
+            if verified.manifest_sha256 != name {
+                return Err(NsepError::IntegrityFailure(format!(
+                    "capsule `{}` manifest_sha256 `{}` does not match directory `{name}`",
+                    path.display(),
+                    verified.manifest_sha256
+                )));
+            }
+            report.verified_capsules += 1;
+
+            let expected_rec = ImportedCapsuleRecord {
+                format_version: IMPORTED_CAPSULE_FORMAT_VERSION.to_string(),
+                capsule_digest: verified.capsule_digest.clone(),
+                vendor_id: verified.manifest.vendor_id.clone(),
+                application_id: verified.manifest.application_id.clone(),
+                application_version: verified.manifest.application_version.clone(),
+                release_sequence: verified.manifest.release_sequence,
+                imported_capsule_dir: path,
+            };
+            if let Some(inv_path) = existing_inventory.remove(&name) {
+                let stored =
+                    read_optional_imported_record(&inv_path, Some(&verified.capsule_digest))?
+                        .ok_or_else(|| {
+                            NsepError::IntegrityFailure(format!(
+                                "inventory record `{}` missing unexpectedly",
+                                inv_path.display()
+                            ))
+                        })?;
+                if stored != expected_rec {
+                    return Err(NsepError::IntegrityFailure(format!(
+                        "imported inventory record `{}` disagrees with verified capsule `{}`",
+                        inv_path.display(),
+                        verified.capsule_digest
+                    )));
+                }
+            } else {
+                save_imported_capsule_record(enclave_dir, &name, &expected_rec)?;
+                report.reconciled_records += 1;
+            }
+        }
+    }
+
+    if let Some((orphan_sha, orphan_path)) = existing_inventory.into_iter().next() {
+        return Err(NsepError::IntegrityFailure(format!(
+            "orphaned imported inventory record `{}` references missing capsule `sha256:{orphan_sha}`",
+            orphan_path.display()
+        )));
+    }
+
+    Ok(report)
+}
+
+fn read_optional_imported_record(
+    path: &Path,
+    expected_digest: Option<&str>,
+) -> Result<Option<ImportedCapsuleRecord>> {
+    let Some(bytes) = read_optional_bounded_regular_file_nofollow(
+        path,
+        MAX_ACTIVE_DEPLOYMENT_BYTES,
+        BoundedReadKind::ImportedCapsuleRecord,
+    )?
+    else {
+        return Ok(None);
+    };
+    let rec: ImportedCapsuleRecord = serde_json::from_slice(&bytes)?;
+    if rec.format_version != IMPORTED_CAPSULE_FORMAT_VERSION {
+        return Err(NsepError::IntegrityFailure(format!(
+            "unsupported imported inventory format_version `{}`",
+            rec.format_version
+        )));
+    }
+    validate_non_empty_identifier("vendor_id", &rec.vendor_id)?;
+    validate_non_empty_identifier("application_id", &rec.application_id)?;
+    if rec.application_version.trim().is_empty() || rec.release_sequence == 0 {
+        return Err(NsepError::IntegrityFailure(
+            "invalid metadata inside imported capsule inventory record".to_string(),
+        ));
+    }
+    let (_, canonical) = parse_capsule_digest(&rec.capsule_digest)?;
+    if let Some(exp) = expected_digest {
+        if canonical != exp {
+            return Err(NsepError::IntegrityFailure(format!(
+                "imported inventory capsule_digest `{canonical}` does not match expected `{exp}`"
+            )));
+        }
+    }
+    Ok(Some(rec))
+}
+
+fn save_imported_capsule_record(
+    enclave_dir: &Path,
+    manifest_sha256: &str,
+    record: &ImportedCapsuleRecord,
+) -> Result<()> {
+    validate_sha256_hex(manifest_sha256)?;
+    ensure_dir_nofollow(enclave_dir)?;
+    let imports_dir = imports_root_dir(enclave_dir);
+    ensure_private_dir_nofollow(&imports_dir)?;
+    let path = imported_inventory_path(enclave_dir, manifest_sha256)?;
+    let bytes = serde_json::to_vec_pretty(record)?;
+    if bytes.len() > MAX_ACTIVE_DEPLOYMENT_BYTES {
+        return Err(NsepError::IntegrityFailure(format!(
+            "imported capsule inventory record exceeds maximum size ({MAX_ACTIVE_DEPLOYMENT_BYTES} bytes)"
+        )));
+    }
+    write_atomic_replace_nofollow(&path, &bytes)?;
+    Ok(())
+}
+
+fn read_active_deployment_raw(
+    enclave_dir: &Path,
+    vendor_id: &str,
+    application_id: &str,
+) -> Result<Option<ActiveDeploymentRecord>> {
+    let path = deployment_record_path(enclave_dir, vendor_id, application_id)?;
+    let bytes = if let Some(scoped_bytes) = read_optional_bounded_regular_file_nofollow(
+        &path,
+        MAX_ACTIVE_DEPLOYMENT_BYTES,
+        BoundedReadKind::ActiveDeployment,
+    )? {
+        scoped_bytes
+    } else if let Some(legacy_path) =
+        legacy_deployment_record_path(enclave_dir, vendor_id, application_id)?
+    {
+        let Some(legacy_bytes) = read_optional_bounded_regular_file_nofollow(
+            &legacy_path,
+            MAX_ACTIVE_DEPLOYMENT_BYTES,
+            BoundedReadKind::ActiveDeployment,
+        )?
+        else {
+            return Ok(None);
+        };
+        legacy_bytes
+    } else {
+        return Ok(None);
+    };
+    let rec: ActiveDeploymentRecord = serde_json::from_slice(&bytes)?;
+    validate_active_record_scope(&rec, vendor_id, application_id)?;
+    Ok(Some(rec))
+}
+
+fn save_active_deployment_raw(enclave_dir: &Path, record: &ActiveDeploymentRecord) -> Result<()> {
+    validate_active_record_scope(record, &record.vendor_id, &record.application_id)?;
+    ensure_dir_nofollow(enclave_dir)?;
+    ensure_private_dir_nofollow(&enclave_dir.join("deployments"))?;
+    let path = deployment_record_path(enclave_dir, &record.vendor_id, &record.application_id)?;
+    let bytes = serde_json::to_vec_pretty(record)?;
+    if bytes.len() > MAX_ACTIVE_DEPLOYMENT_BYTES {
+        return Err(NsepError::RuntimeError(format!(
+            "active deployment record exceeds maximum size ({MAX_ACTIVE_DEPLOYMENT_BYTES} bytes)"
+        )));
+    }
+    write_atomic_replace_nofollow(&path, &bytes)?;
+    Ok(())
+}
+
+fn active_record_matches_identity(
+    rec: &ActiveDeploymentRecord,
+    identity: &EnclaveInstanceIdentity,
+) -> Result<()> {
+    identity.validate()?;
+    if rec.enclave_id != identity.enclave_id
+        || rec.enclave_identity_key_id != identity.identity_key_id
+        || rec.enclave_identity_public_key_sha256 != identity.identity_public_key_sha256
+        || rec.enclave_identity_generation != identity.identity_generation
+        || rec.enclave_identity_assurance != identity.assurance
+    {
+        return Err(NsepError::ApprovalRequired(format!(
+            "deployment record is bound to enclave `{}` (id key `{}`, gen {}) instead of current enclave `{}` (id key `{}`, gen {})",
+            rec.enclave_id,
+            rec.enclave_identity_key_id,
+            rec.enclave_identity_generation,
+            identity.enclave_id,
+            identity.identity_key_id,
+            identity.identity_generation
+        )));
+    }
+    Ok(())
+}
+
+fn validate_active_record_for_enclave_locked(
+    lock_proof: &EnclaveLockProof<'_>,
+    rec: &ActiveDeploymentRecord,
+    trust_store: &TrustStore,
+    local_identity: &EnclaveInstanceIdentity,
+) -> Result<()> {
+    active_record_matches_identity(rec, local_identity)?;
+    let verified = verify_capsule_with_enclave_lock(
+        lock_proof,
+        &rec.imported_capsule_dir,
+        trust_store,
+        Some(local_identity),
+        true,
+        &ResourceLimits::default(),
+    )?;
+    if verified.capsule_digest != rec.capsule_digest
+        || verified.manifest.vendor_id != rec.vendor_id
+        || verified.manifest.application_id != rec.application_id
+        || verified.manifest.release_sequence != rec.release_sequence
+        || verified.manifest.application_version != rec.application_version
+    {
+        return Err(NsepError::IntegrityFailure(format!(
+            "active deployment record `{}` disagrees with verified capsule `{}`",
+            rec.capsule_digest, verified.capsule_digest
+        )));
+    }
+    Ok(())
+}
+
+fn validate_active_record_scope(
+    rec: &ActiveDeploymentRecord,
+    vendor_id: &str,
+    application_id: &str,
+) -> Result<()> {
+    validate_non_empty_identifier("vendor_id", &rec.vendor_id)?;
+    validate_non_empty_identifier("application_id", &rec.application_id)?;
+    validate_non_empty_identifier("enclave_id", &rec.enclave_id)?;
+    validate_non_empty_identifier("enclave_identity_key_id", &rec.enclave_identity_key_id)?;
+    let fp_hex = rec
+        .enclave_identity_public_key_sha256
+        .strip_prefix("sha256:")
+        .ok_or_else(|| {
+            NsepError::TrustViolation(
+                "active deployment record has invalid enclave_identity_public_key_sha256"
+                    .to_string(),
+            )
+        })?;
+    validate_sha256_hex(fp_hex)?;
+    if rec.enclave_identity_generation == 0 {
+        return Err(NsepError::TrustViolation(
+            "active deployment record enclave_identity_generation must be >= 1".to_string(),
+        ));
+    }
+    if rec.vendor_id != vendor_id || rec.application_id != application_id {
+        return Err(NsepError::AntiRollbackViolation(format!(
+            "active deployment record identity {}/{} does not match expected {vendor_id}/{application_id}",
+            rec.vendor_id, rec.application_id
+        )));
+    }
+    if rec.release_sequence == 0 || rec.application_version.trim().is_empty() {
+        return Err(NsepError::AntiRollbackViolation(
+            "active deployment record has invalid release_sequence or version".to_string(),
+        ));
+    }
+    let _ = parse_capsule_digest(&rec.capsule_digest)?;
+    Ok(())
+}
+
+fn deployment_record_path(
+    enclave_dir: &Path,
+    vendor_id: &str,
+    application_id: &str,
+) -> Result<PathBuf> {
+    let scope_id = release_scope_id(vendor_id, application_id)?;
+    Ok(enclave_dir
+        .join("deployments")
+        .join(format!("{scope_id}.json")))
+}
+
+fn legacy_deployment_record_path(
+    enclave_dir: &Path,
+    vendor_id: &str,
+    application_id: &str,
+) -> Result<Option<PathBuf>> {
+    validate_non_empty_identifier("vendor_id", vendor_id)?;
+    validate_non_empty_identifier("application_id", application_id)?;
+    if vendor_id.contains("__") || application_id.contains("__") {
+        return Ok(None);
+    }
+    Ok(Some(
+        enclave_dir
+            .join("deployments")
+            .join(format!("{vendor_id}__{application_id}.json")),
+    ))
+}
+
+fn pending_activation_path(enclave_dir: &Path, scope_id: &str) -> Result<PathBuf> {
+    validate_non_empty_identifier("release_scope_id", scope_id)?;
+    Ok(enclave_dir
+        .join("deployments")
+        .join(format!("{scope_id}.pending_activation.json")))
+}
+
+fn capsules_root_dir(enclave_dir: &Path) -> PathBuf {
+    enclave_dir.join("capsules")
+}
+
+fn imports_root_dir(enclave_dir: &Path) -> PathBuf {
+    enclave_dir.join("imports")
+}
+
+fn imported_capsule_path(enclave_dir: &Path, manifest_sha256: &str) -> Result<PathBuf> {
+    validate_sha256_hex(manifest_sha256)?;
+    Ok(capsules_root_dir(enclave_dir).join(manifest_sha256))
+}
+
+fn imported_inventory_path(enclave_dir: &Path, manifest_sha256: &str) -> Result<PathBuf> {
+    validate_sha256_hex(manifest_sha256)?;
+    Ok(imports_root_dir(enclave_dir).join(format!("{manifest_sha256}.json")))
+}
+
+fn resolve_enclave_capsule_dir(enclave_dir: &Path, expected_sha256: &str) -> Result<PathBuf> {
+    validate_sha256_hex(expected_sha256)?;
+    if !enclave_dir.exists() {
+        return Err(NsepError::IntegrityFailure(format!(
+            "enclave directory `{}` does not exist; import a capsule first",
+            enclave_dir.display()
+        )));
+    }
+    let _ = open_dir_nofollow(enclave_dir)?;
+    let capsules_root = capsules_root_dir(enclave_dir);
+    if !capsules_root.exists() {
+        return Err(NsepError::IntegrityFailure(format!(
+            "capsule `sha256:{expected_sha256}` is not imported in enclave `{}`",
+            enclave_dir.display()
+        )));
+    }
+    let _ = open_dir_nofollow(&capsules_root)?;
+    let capsule_dir = capsules_root.join(expected_sha256);
+    if !capsule_dir.exists() {
+        return Err(NsepError::IntegrityFailure(format!(
+            "capsule `sha256:{expected_sha256}` is not imported in enclave `{}`",
+            enclave_dir.display()
+        )));
+    }
+    let _ = open_dir_nofollow(&capsule_dir)?;
+    Ok(capsule_dir)
+}
+
+fn cleanup_deployments_temp_files(enclave_dir: &Path) -> Result<usize> {
+    let deployments_dir = enclave_dir.join("deployments");
+    if !deployments_dir.exists() {
+        return Ok(0);
+    }
+    ensure_dir_nofollow(&deployments_dir)?;
+    let mut cleaned = 0usize;
+    for entry in fs::read_dir(&deployments_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(".tmp-") {
+            remove_regular_file_nofollow(&path)?;
+            cleaned += 1;
+        }
+    }
+    Ok(cleaned)
+}
+
+fn read_optional_pending_activation(
+    pending_path: &Path,
+    scope_id: &str,
+    vendor_id: &str,
+    application_id: &str,
+) -> Result<Option<PendingActivationTx>> {
+    let Some(bytes) = read_optional_bounded_regular_file_nofollow(
+        pending_path,
+        MAX_PENDING_TX_JOURNAL_BYTES,
+        BoundedReadKind::PendingActivation,
+    )?
+    else {
+        return Ok(None);
+    };
+    let tx: PendingActivationTx = serde_json::from_slice(&bytes)?;
+    if tx.format_version != PENDING_ACTIVATION_FORMAT_VERSION
+        || tx.scope_id != scope_id
+        || tx.vendor_id != vendor_id
+        || tx.application_id != application_id
+    {
+        return Err(NsepError::AntiRollbackViolation(format!(
+            "pending activation journal `{}` identity or format mismatch",
+            pending_path.display()
+        )));
+    }
+    validate_active_record_scope(&tx.target_record, vendor_id, application_id)?;
+    if tx.target_record.release_sequence < tx.prev_release_sequence {
+        return Err(NsepError::AntiRollbackViolation(
+            "pending activation journal attempts release sequence rollback".to_string(),
+        ));
+    }
+    if tx.advance_anti_rollback
+        && (tx.next_anti_rollback_state.last_sequence != tx.expected_anti_rollback_seq + 1
+            || tx.next_anti_rollback_state.min_release_sequence
+                != tx.target_record.release_sequence
+            || tx.next_anti_rollback_state.tail_hash != tx.target_record.capsule_digest)
+    {
+        return Err(NsepError::AntiRollbackViolation(
+            "pending activation journal anti-rollback transition invariants failed".to_string(),
+        ));
+    }
+    Ok(Some(tx))
+}
+
+fn active_matches_prev(active: &Option<ActiveDeploymentRecord>, tx: &PendingActivationTx) -> bool {
+    match (active, tx.prev_release_sequence, &tx.prev_active_digest) {
+        (None, 0, None) => true,
+        (Some(act), seq, Some(dig)) if seq >= 1 => {
+            act.release_sequence == seq && &act.capsule_digest == dig
+        }
+        _ => false,
+    }
+}
+
+fn store_matches_prev(stored: &Option<AntiRollbackState>, tx: &PendingActivationTx) -> bool {
+    match (
+        stored,
+        tx.expected_anti_rollback_seq,
+        tx.prev_release_sequence,
+        &tx.prev_active_digest,
+    ) {
+        (None, 0, 0, None) => true,
+        (Some(st), exp_seq, prev_rel, Some(prev_dig)) if exp_seq >= 1 && prev_rel >= 1 => {
+            st.last_sequence == exp_seq
+                && st.min_release_sequence == prev_rel
+                && &st.tail_hash == prev_dig
+        }
+        _ => false,
+    }
+}
+
+fn reconcile_activation_state_locked(
+    lock: &EnclaveLockProof<'_>,
+    enclave_dir: &Path,
+    anti_rollback: &dyn AntiRollbackStore,
+    expected_identity: Option<&EnclaveInstanceIdentity>,
+    vendor_id: &str,
+    application_id: &str,
+) -> Result<ActivationRecoveryReport> {
+    if !lock.is_exclusive() {
+        return Err(NsepError::LockError(
+            "internal error: reconcile_activation_state_locked requires exclusive enclave lock"
+                .to_string(),
+        ));
+    }
+    reconcile_activation_state_inner(
+        enclave_dir,
+        anti_rollback,
+        expected_identity,
+        vendor_id,
+        application_id,
+    )
+}
+
+fn reconcile_activation_state_inner(
+    enclave_dir: &Path,
+    anti_rollback: &dyn AntiRollbackStore,
+    expected_identity: Option<&EnclaveInstanceIdentity>,
+    vendor_id: &str,
+    application_id: &str,
+) -> Result<ActivationRecoveryReport> {
+    let scope_id = release_scope_id(vendor_id, application_id)?;
+    let cleaned_temp_files = if enclave_dir.exists() {
+        ensure_dir_nofollow(enclave_dir)?;
+        cleanup_deployments_temp_files(enclave_dir)?
+    } else {
+        0
+    };
+
+    let pending_path = pending_activation_path(enclave_dir, &scope_id)?;
+    let mut stored_state = anti_rollback.load_state(&scope_id)?;
+    let mut active_rec = read_active_deployment_raw(enclave_dir, vendor_id, application_id)?;
+    let pending_tx =
+        read_optional_pending_activation(&pending_path, &scope_id, vendor_id, application_id)?;
+
+    let mut rolled_forward = false;
+    let mut aborted_uncommitted = false;
+
+    if let Some(tx) = pending_tx {
+        if let Some(exp_id) = expected_identity {
+            active_record_matches_identity(&tx.target_record, exp_id)?;
+        }
+        if tx.advance_anti_rollback {
+            if stored_state
+                .as_ref()
+                .is_some_and(|st| st == &tx.next_anti_rollback_state)
+            {
+                if active_rec.as_ref() == Some(&tx.target_record)
+                    || active_matches_prev(&active_rec, &tx)
+                {
+                    save_active_deployment_raw(enclave_dir, &tx.target_record)?;
+                    remove_regular_file_nofollow(&pending_path)?;
+                    active_rec = Some(tx.target_record);
+                    rolled_forward = true;
+                } else {
+                    return Err(NsepError::AntiRollbackViolation(
+                        "contradictory active deployment during forward activation recovery"
+                            .to_string(),
+                    ));
+                }
+            } else if store_matches_prev(&stored_state, &tx)
+                && active_matches_prev(&active_rec, &tx)
+            {
+                remove_regular_file_nofollow(&pending_path)?;
+                aborted_uncommitted = true;
+            } else {
+                return Err(NsepError::AntiRollbackViolation(
+                    "pending activation journal disagrees with stored anti-rollback/deployment state"
+                        .to_string(),
+                ));
+            }
+        } else if stored_state.as_ref().is_some_and(|st| {
+            st.min_release_sequence == tx.target_record.release_sequence
+                && st.tail_hash == tx.target_record.capsule_digest
+        }) && (active_rec.as_ref() == Some(&tx.target_record)
+            || active_matches_prev(&active_rec, &tx))
+        {
+            save_active_deployment_raw(enclave_dir, &tx.target_record)?;
+            remove_regular_file_nofollow(&pending_path)?;
+            active_rec = Some(tx.target_record);
+            rolled_forward = true;
+        } else {
+            return Err(NsepError::AntiRollbackViolation(
+                "non-advancing pending activation journal inconsistent with store".to_string(),
+            ));
+        }
+    }
+
+    // Verify persistent consistency between committed ActiveDeploymentRecord and AntiRollbackState.
+    match (&active_rec, &stored_state) {
+        (None, None) => {}
+        (Some(act), Some(st)) => {
+            if st.min_release_sequence != act.release_sequence || st.tail_hash != act.capsule_digest
+            {
+                return Err(NsepError::AntiRollbackViolation(format!(
+                    "contradictory active deployment (seq={}, digest={}) vs release floor (seq={}, digest={})",
+                    act.release_sequence, act.capsule_digest, st.min_release_sequence, st.tail_hash
+                )));
+            }
+        }
+        (None, Some(st)) => {
+            if st.min_release_sequence > 0 {
+                return Err(NsepError::AntiRollbackViolation(format!(
+                    "anti-rollback release floor {} exists without matching active deployment record",
+                    st.min_release_sequence
+                )));
+            }
+        }
+        (Some(act), None) => {
+            let legacy_matches = legacy_release_scope_id(vendor_id, application_id)
+                .and_then(|leg| anti_rollback.load_state(&leg).transpose())
+                .transpose()?
+                .filter(|st| {
+                    st.min_release_sequence == act.release_sequence
+                        && st.tail_hash == act.capsule_digest
+                });
+            if let Some(leg_st) = legacy_matches {
+                let migrated = AntiRollbackState {
+                    last_sequence: 1,
+                    last_exported_sequence: 0,
+                    min_release_sequence: leg_st.min_release_sequence,
+                    tail_hash: leg_st.tail_hash,
+                    simulated: anti_rollback.is_simulated(),
+                };
+                anti_rollback.advance_state(&scope_id, 0, migrated.clone())?;
+                stored_state = Some(migrated);
+            } else {
+                return Err(NsepError::AntiRollbackViolation(format!(
+                    "active deployment record exists at release {} without corresponding anti-rollback floor",
+                    act.release_sequence
+                )));
+            }
+        }
+    }
+
+    let floor = stored_state.as_ref().map_or(0, |s| s.min_release_sequence);
+    Ok(ActivationRecoveryReport {
+        scope_id,
+        rolled_forward,
+        aborted_uncommitted,
+        cleaned_temp_files,
+        active_deployment: active_rec,
+        active_release_floor: floor,
+    })
+}
+
+fn enforce_active_release_floor_locked(
+    lock: &EnclaveLockProof<'_>,
+    enclave_dir: &Path,
+    verified: &VerifiedCapsule,
+    expected_identity: Option<&EnclaveInstanceIdentity>,
+    anti_rollback: &dyn AntiRollbackStore,
+) -> Result<()> {
+    let report = reconcile_activation_state_locked(
+        lock,
+        enclave_dir,
+        anti_rollback,
+        expected_identity,
+        &verified.manifest.vendor_id,
+        &verified.manifest.application_id,
+    )?;
+    if let Some(active) = &report.active_deployment {
+        if verified.manifest.release_sequence < active.release_sequence {
+            return Err(NsepError::AntiRollbackViolation(format!(
+                "capsule release_sequence {} is below active release floor {}",
+                verified.manifest.release_sequence, active.release_sequence
+            )));
+        }
+        if verified.manifest.release_sequence == active.release_sequence
+            && verified.capsule_digest != active.capsule_digest
+        {
+            return Err(NsepError::AntiRollbackViolation(format!(
+                "conflicting capsule digest `{}` for already-activated release_sequence {} (expected `{}`)",
+                verified.capsule_digest, active.release_sequence, active.capsule_digest
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn commit_activation_internal_locked(
+    lock: &EnclaveLockProof<'_>,
+    enclave_dir: &Path,
+    anti_rollback: &dyn AntiRollbackStore,
+    verified: &VerifiedCapsule,
+    enclave_capsule_dir: &Path,
+    local_identity: &EnclaveInstanceIdentity,
+    #[cfg(test)] fault: Option<ActivationFaultPoint>,
+) -> Result<ActiveDeploymentRecord> {
+    let vendor_id = &verified.manifest.vendor_id;
+    let application_id = &verified.manifest.application_id;
+    let reconciled = reconcile_activation_state_locked(
+        lock,
+        enclave_dir,
+        anti_rollback,
+        Some(local_identity),
+        vendor_id,
+        application_id,
+    )?;
+
+    let scope_id = reconciled.scope_id;
+    let prev_active = reconciled.active_deployment;
+    let stored_state = anti_rollback.load_state(&scope_id)?;
+
+    let target_record = ActiveDeploymentRecord {
+        vendor_id: vendor_id.clone(),
+        application_id: application_id.clone(),
+        application_version: verified.manifest.application_version.clone(),
+        release_sequence: verified.manifest.release_sequence,
+        capsule_digest: verified.capsule_digest.clone(),
+        imported_capsule_dir: enclave_capsule_dir.to_path_buf(),
+        enclave_id: local_identity.enclave_id.clone(),
+        enclave_identity_key_id: local_identity.identity_key_id.clone(),
+        enclave_identity_public_key_sha256: local_identity.identity_public_key_sha256.clone(),
+        enclave_identity_generation: local_identity.identity_generation,
+        enclave_identity_assurance: local_identity.assurance,
+    };
+
+    if let (Some(prev), Some(st)) = (&prev_active, &stored_state) {
+        if prev == &target_record
+            && st.min_release_sequence == target_record.release_sequence
+            && st.tail_hash == target_record.capsule_digest
+        {
+            return Ok(target_record);
+        }
+        if verified.manifest.release_sequence < prev.release_sequence {
+            return Err(NsepError::AntiRollbackViolation(format!(
+                "capsule release_sequence {} is below active release floor {}",
+                verified.manifest.release_sequence, prev.release_sequence
+            )));
+        }
+        if verified.manifest.release_sequence == prev.release_sequence
+            && verified.capsule_digest != prev.capsule_digest
+        {
+            return Err(NsepError::AntiRollbackViolation(format!(
+                "conflicting capsule digest `{}` for active release_sequence {}",
+                verified.capsule_digest, prev.release_sequence
+            )));
+        }
+    }
+
+    let expected_seq = stored_state.as_ref().map_or(0, |s| s.last_sequence);
+    let prev_floor = stored_state.as_ref().map_or(0, |s| s.min_release_sequence);
+    let advance_anti_rollback =
+        stored_state.is_none() || verified.manifest.release_sequence > prev_floor;
+
+    let next_state = if advance_anti_rollback {
+        AntiRollbackState {
+            last_sequence: expected_seq + 1,
+            last_exported_sequence: 0,
+            min_release_sequence: verified.manifest.release_sequence,
+            tail_hash: verified.capsule_digest.clone(),
+            simulated: anti_rollback.is_simulated(),
+        }
+    } else {
+        stored_state
+            .clone()
+            .expect("non-advancing commit requires existing anti-rollback state")
+    };
+
+    let tx = PendingActivationTx {
+        format_version: PENDING_ACTIVATION_FORMAT_VERSION.to_string(),
+        scope_id: scope_id.clone(),
+        vendor_id: vendor_id.clone(),
+        application_id: application_id.clone(),
+        target_record: target_record.clone(),
+        prev_release_sequence: prev_active.as_ref().map_or(0, |p| p.release_sequence),
+        prev_active_digest: prev_active.as_ref().map(|p| p.capsule_digest.clone()),
+        expected_anti_rollback_seq: expected_seq,
+        next_anti_rollback_state: next_state.clone(),
+        advance_anti_rollback,
+    };
+    let tx_bytes = serde_json::to_vec_pretty(&tx)?;
+    if tx_bytes.len() > MAX_PENDING_TX_JOURNAL_BYTES {
+        return Err(NsepError::RuntimeError(format!(
+            "pending activation journal exceeds maximum size ({MAX_PENDING_TX_JOURNAL_BYTES} bytes)"
+        )));
+    }
+
+    #[cfg(test)]
+    if matches!(fault, Some(ActivationFaultPoint::BeforePendingTxWrite)) {
+        return Err(NsepError::Io(std::io::Error::other(
+            "injected fault before pending activation journal write",
+        )));
+    }
+
+    ensure_dir_nofollow(enclave_dir)?;
+    ensure_private_dir_nofollow(&enclave_dir.join("deployments"))?;
+    let pending_path = pending_activation_path(enclave_dir, &scope_id)?;
+    write_atomic_replace_nofollow(&pending_path, &tx_bytes)?;
+
+    #[cfg(test)]
+    if matches!(
+        fault,
+        Some(ActivationFaultPoint::AfterPendingTxBeforeAdvanceStore)
+    ) {
+        return Err(NsepError::Io(std::io::Error::other(
+            "injected fault after pending activation journal write before AntiRollbackStore advance",
+        )));
+    }
+
+    if advance_anti_rollback {
+        // Authoritative atomic commit point for active release floor + digest.
+        anti_rollback.advance_state(&scope_id, expected_seq, next_state)?;
+    }
+
+    #[cfg(test)]
+    if matches!(
+        fault,
+        Some(ActivationFaultPoint::AfterAdvanceStoreBeforeSaveActive)
+    ) {
+        return Err(NsepError::Io(std::io::Error::other(
+            "injected fault after AntiRollbackStore advance before ActiveDeploymentRecord save",
+        )));
+    }
+
+    save_active_deployment_raw(enclave_dir, &target_record)?;
+
+    #[cfg(test)]
+    if matches!(
+        fault,
+        Some(ActivationFaultPoint::AfterSaveActiveBeforeDeletePendingTx)
+    ) {
+        return Err(NsepError::Io(std::io::Error::other(
+            "injected fault after ActiveDeploymentRecord save before pending activation cleanup",
+        )));
+    }
+
+    remove_regular_file_nofollow(&pending_path)?;
+    Ok(target_record)
+}
+
+fn copy_verified_capsule_internal(
+    src_dir: &Path,
+    dest_dir: &Path,
+    verified: &VerifiedCapsule,
+    trust_store: &TrustStore,
+    limits: &ResourceLimits,
+    #[cfg(test)] fault: Option<ImportFaultPoint>,
+    write_hook: Option<WriteCorruptionHook<'_>>,
+) -> Result<()> {
+    limits.validate()?;
+    verified.manifest.validate()?;
+    if sha256_prefixed(&verified.manifest_bytes) != verified.capsule_digest {
+        return Err(NsepError::IntegrityFailure(
+            "verified manifest bytes do not match authenticated capsule_digest".to_string(),
+        ));
+    }
+    ensure_regular_dir_no_symlink(src_dir)?;
+
+    // Never overwrite existing destinations; verify identical valid capsules idempotently and fail
+    // closed on any corrupt, mismatched, or unexpected existing entry.
+    match fs::symlink_metadata(dest_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(NsepError::UnsafePath(format!(
+                    "refusing destination `{}`: must be a regular directory (not a symlink or non-directory)",
+                    dest_dir.display()
+                )));
+            }
+            open_dir_nofollow(dest_dir)?;
+            let existing = verify_capsule_internal(
+                dest_dir,
+                trust_store,
+                None,
+                false,
+                limits,
+                #[cfg(test)]
+                None,
+            )?;
+            if existing.manifest_sha256 != verified.manifest_sha256
+                || existing.capsule_digest != verified.capsule_digest
+            {
+                return Err(NsepError::IntegrityFailure(format!(
+                    "existing capsule at `{}` has digest `{}` (expected `{}`); refusing overwrite",
+                    dest_dir.display(),
+                    existing.capsule_digest,
+                    verified.capsule_digest
+                )));
+            }
+            return Ok(());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(NsepError::Io(e)),
+    }
+
+    let dest_parent = dest_dir.parent().ok_or_else(|| {
+        NsepError::UnsafePath(format!(
+            "destination `{}` must have a parent capsules directory",
+            dest_dir.display()
+        ))
+    })?;
+    ensure_private_dir_nofollow(dest_parent)?;
+
+    #[cfg(test)]
+    if matches!(fault, Some(ImportFaultPoint::BeforeCreateTempDirs)) {
+        return Err(NsepError::Io(std::io::Error::other(
+            "injected fault before creating import temp staging directory",
+        )));
+    }
+
+    let stage_tmp = Builder::new()
+        .prefix(IMPORT_TMP_PREFIX)
+        .tempdir_in(dest_parent)?;
+    let stage_root = stage_tmp.path();
+    verify_private_staging_dir(stage_root)?;
+
+    let payload_dir = stage_root.join("payload");
+    let payload_sha_dir = payload_dir.join("sha256");
+    let sig_dir = stage_root.join("signatures");
+    let approvals_dir = stage_root.join("approvals");
+    ensure_private_dir_nofollow(&payload_dir)?;
+    ensure_private_dir_nofollow(&payload_sha_dir)?;
+    ensure_private_dir_nofollow(&sig_dir)?;
+    ensure_private_dir_nofollow(&approvals_dir)?;
+    verify_private_staging_dir(&payload_dir)?;
+    verify_private_staging_dir(&payload_sha_dir)?;
+    verify_private_staging_dir(&sig_dir)?;
+    verify_private_staging_dir(&approvals_dir)?;
+
+    #[cfg(test)]
+    if matches!(fault, Some(ImportFaultPoint::FailDuringCreateDirs)) {
+        return Err(NsepError::Io(std::io::Error::other(
+            "injected fault during staged capsule directory creation",
+        )));
+    }
+
+    write_atomic_noclobber_nofollow(
+        &stage_root.join("manifest.cbor"),
+        &verified.manifest_bytes,
+        false,
+    )?;
+
+    let sig_file = open_regular_file_nofollow(src_dir, "signatures/vendor.dsse.json")?;
+    let sig_bytes = read_bounded_opened_file(
+        &sig_file,
+        "signatures/vendor.dsse.json",
+        limits.max_dsse_envelope_bytes,
+        BoundedReadKind::DsseEnvelope,
+    )?;
+    write_atomic_noclobber_nofollow(&sig_dir.join("vendor.dsse.json"), &sig_bytes, false)?;
+
+    #[cfg(test)]
+    if matches!(
+        fault,
+        Some(ImportFaultPoint::AfterCopyManifestBeforePayloads)
+    ) {
+        return Err(NsepError::Io(std::io::Error::other(
+            "injected fault after copying manifest before streaming payloads",
+        )));
+    }
+
+    copy_payloads_to_stage(
+        src_dir,
+        stage_root,
+        verified,
+        limits,
+        #[cfg(test)]
+        fault,
+        write_hook,
+    )?;
+
+    copy_approvals_to_stage(src_dir, &approvals_dir, limits)?;
+
+    #[cfg(test)]
+    if matches!(
+        fault,
+        Some(ImportFaultPoint::CrashLeavingTempDirAfterCopyPayloads)
+    ) {
+        let _ = stage_tmp.keep();
+        return Err(NsepError::Io(std::io::Error::other(
+            "simulated abrupt crash leaving .import-tmp-* staging dir behind",
+        )));
+    }
+
+    #[cfg(test)]
+    if matches!(
+        fault,
+        Some(ImportFaultPoint::AfterStagePayloadsBeforeSelfVerify)
+    ) {
+        return Err(NsepError::Io(std::io::Error::other(
+            "injected fault before staged capsule self-verification",
+        )));
+    }
+
+    // Verify complete internal consistency & expected capsule digest BEFORE publication.
+    let staged_verified = verify_capsule_internal(
+        stage_root,
+        trust_store,
+        None,
+        false,
+        limits,
+        #[cfg(test)]
+        None,
+    )?;
+    if staged_verified.manifest_sha256 != verified.manifest_sha256
+        || staged_verified.capsule_digest != verified.capsule_digest
+        || staged_verified.manifest != verified.manifest
+    {
+        return Err(NsepError::IntegrityFailure(format!(
+            "staged capsule `{}` failed pre-publish digest consistency check (got `{}`)",
+            verified.capsule_digest, staged_verified.capsule_digest
+        )));
+    }
+
+    #[cfg(test)]
+    if matches!(fault, Some(ImportFaultPoint::AfterSelfVerifyBeforeSync)) {
+        return Err(NsepError::Io(std::io::Error::other(
+            "injected fault after staged verification before directory sync",
+        )));
+    }
+
+    sync_dir_nofollow(&payload_sha_dir)?;
+    sync_dir_nofollow(&payload_dir)?;
+    sync_dir_nofollow(&sig_dir)?;
+    sync_dir_nofollow(&approvals_dir)?;
+    sync_dir_nofollow(stage_root)?;
+
+    #[cfg(test)]
+    if matches!(fault, Some(ImportFaultPoint::AfterSyncBeforePublish)) {
+        return Err(NsepError::Io(std::io::Error::other(
+            "injected fault after sync before atomic publication",
+        )));
+    }
+
+    #[cfg(test)]
+    if matches!(fault, Some(ImportFaultPoint::FailAtPublish)) {
+        return Err(NsepError::Io(std::io::Error::other(
+            "injected failure during final capsule publication",
+        )));
+    }
+
+    match publish_dir_noclobber_nofollow(stage_root, dest_dir) {
+        Ok(()) => {
+            let _ = stage_tmp.keep();
+            sync_dir_nofollow(dest_parent)?;
+            Ok(())
+        }
+        Err(NsepError::Io(ref e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if let Ok(existing) = verify_capsule_internal(
+                dest_dir,
+                trust_store,
+                None,
+                false,
+                limits,
+                #[cfg(test)]
+                None,
+            ) {
+                if existing.manifest_sha256 == verified.manifest_sha256
+                    && existing.capsule_digest == verified.capsule_digest
+                {
+                    return Ok(());
+                }
+            }
+            Err(NsepError::IntegrityFailure(format!(
+                "destination `{}` exists or appeared concurrently without matching verified capsule; refusing overwrite",
+                dest_dir.display()
+            )))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn copy_payloads_to_stage(
+    src_dir: &Path,
+    stage_root: &Path,
+    verified: &VerifiedCapsule,
+    limits: &ResourceLimits,
+    #[cfg(test)] fault: Option<ImportFaultPoint>,
+    write_hook: Option<WriteCorruptionHook<'_>>,
+) -> Result<()> {
+    if verified.manifest.payloads.len() > limits.max_capsule_payload_count {
+        return Err(NsepError::InvalidManifest(format!(
+            "capsule payload count {} exceeds maximum ({})",
+            verified.manifest.payloads.len(),
+            limits.max_capsule_payload_count
+        )));
+    }
+
+    let mut total_bytes = 0u64;
+    let mut copied_blobs: BTreeMap<String, (u64, String)> = BTreeMap::new();
+    for entry in &verified.manifest.payloads {
+        validate_single_payload_size(
+            entry.size,
+            limits.max_capsule_payload_file_bytes,
+            &entry.logical_path,
+        )?;
+        total_bytes = checked_accumulate_payload_bytes(
+            total_bytes,
+            entry.size,
+            limits.max_capsule_total_bytes,
+            &entry.logical_path,
+        )?;
+        let norm_path = normalize_relative_path(&entry.logical_path)?;
+        if norm_path != entry.logical_path {
+            return Err(NsepError::UnsafePath(format!(
+                "non-canonical payload path `{}`",
+                entry.logical_path
+            )));
+        }
+        validate_sha256_hex(&entry.sha256)?;
+        let expected_addr = format!("sha256/{}", entry.sha256);
+        if entry.content_address != expected_addr {
+            return Err(NsepError::InvalidManifest(format!(
+                "payload `{}` content_address mismatch",
+                entry.logical_path
+            )));
+        }
+
+        if let Some((prev_size, prev_sha)) = copied_blobs.get(&entry.content_address) {
+            if *prev_size != entry.size || prev_sha != &entry.sha256 {
+                return Err(NsepError::IntegrityFailure(format!(
+                    "conflicting duplicate content_address `{}`",
+                    entry.content_address
+                )));
+            }
+            continue;
+        }
+
+        let src_rel = format!("payload/{}", entry.content_address);
+        let mut src_blob = open_regular_file_nofollow(src_dir, &src_rel)?;
+        let mut dst_blob = create_staged_file_nofollow(stage_root, &src_rel)?;
+
+        #[cfg(test)]
+        if matches!(fault, Some(ImportFaultPoint::FailDuringPayloadCopy)) {
+            return Err(NsepError::Io(std::io::Error::other(
+                "injected fault while copying capsule payload",
+            )));
+        }
+
+        stream_copy_and_verify_with_hook(
+            &mut src_blob,
+            &mut dst_blob,
+            entry.size,
+            &entry.sha256,
+            &entry.logical_path,
+            write_hook,
+        )?;
+        set_staged_file_permissions(&dst_blob, false)?;
+        copied_blobs.insert(
+            entry.content_address.clone(),
+            (entry.size, entry.sha256.clone()),
+        );
+    }
+
+    #[cfg(not(test))]
+    let _ = ();
+
+    Ok(())
+}
+
+fn copy_approvals_to_stage(
+    src_dir: &Path,
+    approvals_dest: &Path,
+    limits: &ResourceLimits,
+) -> Result<()> {
+    let approvals_src = src_dir.join("approvals");
+    if !approvals_src.exists() {
+        return Ok(());
+    }
+    ensure_dir_nofollow(&approvals_src)?;
+
+    let mut entries: Vec<_> =
+        fs::read_dir(&approvals_src)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for (copied_approvals, entry) in entries.into_iter().enumerate() {
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(NsepError::UnsafePath(format!(
+                "refusing non-regular or symlink approval `{}`",
+                path.display()
+            )));
+        }
+        if path.extension().is_none_or(|e| e != "json") {
+            return Err(NsepError::ApprovalRequired(format!(
+                "unexpected non-json approval artifact `{}`",
+                path.display()
+            )));
+        }
+        if copied_approvals >= limits.max_approval_files_per_capsule {
+            return Err(NsepError::ApprovalRequired(format!(
+                "approvals/ exceeds maximum file limit ({})",
+                limits.max_approval_files_per_capsule
+            )));
+        }
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if file_name.is_empty()
+            || file_name == "."
+            || file_name == ".."
+            || file_name.contains('/')
+            || file_name.contains('\\')
+        {
+            return Err(NsepError::UnsafePath(format!(
+                "unsafe approval filename `{file_name}`"
+            )));
+        }
+        let rel = format!("approvals/{file_name}");
+        let file = open_regular_file_nofollow(src_dir, &rel)?;
+        let app_bytes = read_bounded_opened_file(
+            &file,
+            &rel,
+            limits.max_enterprise_approval_bytes,
+            BoundedReadKind::EnterpriseApproval,
+        )?;
+        write_atomic_noclobber_nofollow(&approvals_dest.join(file_name), &app_bytes, false)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capsule::{approve_capsule, pack_capsule, verify_capsule_for_enclave, PackRequest};
+    use crate::manifest::ExecutionRequirements;
+    use crate::providers::{
+        FileAntiRollbackStore, LocalSoftwareEnclaveIdentityProvider, LocalSoftwareKeyProvider,
+    };
+    use crate::trust::{KeyRole, TrustDomain};
+
+    #[test]
+    fn mid_stream_write_corruption_triggers_destination_digest_failure_and_cleans_up_staging() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        let vendor = LocalSoftwareKeyProvider::generate(
+            "v1",
+            TrustDomain::Vendor,
+            KeyRole::VendorRelease,
+            "vendor-x",
+        )
+        .unwrap();
+        let ent = LocalSoftwareKeyProvider::generate(
+            "e1",
+            TrustDomain::Enterprise,
+            KeyRole::EnterpriseApproval,
+            "ent-x",
+        )
+        .unwrap();
+        let mut store = TrustStore::new();
+        store.add_key(vendor.trusted_record()).unwrap();
+        store.add_key(ent.trusted_record()).unwrap();
+
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("run.sh"), b"#!/bin/sh\necho ok\n").unwrap();
+        let cap = root.join("cap");
+        pack_capsule(
+            &PackRequest {
+                source_dir: src,
+                output_dir: cap.clone(),
+                application_id: "app-x".to_string(),
+                vendor_id: "vendor-x".to_string(),
+                application_version: "0.1.0".to_string(),
+                release_sequence: 1,
+                execution_requirements: ExecutionRequirements::simulated_demo(Some(
+                    "run.sh".to_string(),
+                )),
+            },
+            &vendor,
+        )
+        .unwrap();
+        let enclave_dir = root.join("enclave");
+        let enclave_id =
+            LocalSoftwareEnclaveIdentityProvider::initialize(&enclave_dir, "ent-x", "enclave-x")
+                .unwrap();
+        let target_id = enclave_id.instance_identity().unwrap();
+        approve_capsule(&cap, &store, &ent, &target_id, "ok").unwrap();
+
+        let anti_rb = FileAntiRollbackStore::new(enclave_dir.join("anti_rollback")).unwrap();
+        let imp = import_capsule(&cap, &enclave_dir, &store, &anti_rb).unwrap();
+        let verified =
+            verify_capsule_for_enclave(&imp.enclave_capsule_dir, &store, &enclave_id, true)
+                .unwrap();
+
+        // Pre-create an unrelated directory in staging to confirm cleanup does not touch it.
+        let staging_root = enclave_dir.join("staging");
+        fs::create_dir_all(staging_root.join("unrelated-existing")).unwrap();
+
+        // Simulate deterministic write corruption during streaming copy.
+        let corrupt_hook = |buf: &mut [u8]| {
+            if !buf.is_empty() {
+                buf[0] ^= 0x5A;
+            }
+        };
+        let err = stage_verified_payloads_with_hook(
+            &imp.enclave_capsule_dir,
+            &enclave_dir,
+            &verified,
+            Some(&corrupt_hook),
+        )
+        .expect_err("destination corruption must be rejected");
+        assert!(matches!(err, NsepError::IntegrityFailure(_)));
+
+        // Staging root must have only `unrelated-existing`, no leftover `stage-*` partial dir.
+        let entries: Vec<String> = fs::read_dir(&staging_root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["unrelated-existing".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod audit_008_tests {
+    use super::*;
+    use crate::capsule::{
+        approve_capsule, pack_capsule, verify_capsule, verify_capsule_for_enclave, PackRequest,
+    };
+    use crate::manifest::ExecutionRequirements;
+    use crate::providers::{
+        AntiRollbackState, FileAntiRollbackStore, LocalSoftwareEnclaveIdentityProvider,
+        LocalSoftwareKeyProvider, SimulatedAttestationProvider, SimulatedWorkloadRuntime,
+    };
+    use crate::trust::{KeyRole, TrustDomain};
+
+    fn setup_fixture() -> (
+        TempDir,
+        PathBuf,
+        LocalSoftwareKeyProvider,
+        LocalSoftwareKeyProvider,
+        TrustStore,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        let vendor = LocalSoftwareKeyProvider::generate(
+            "vendor-008-k1",
+            TrustDomain::Vendor,
+            KeyRole::VendorRelease,
+            "vendor-008",
+        )
+        .unwrap();
+        let ent = LocalSoftwareKeyProvider::generate(
+            "ent-008-k1",
+            TrustDomain::Enterprise,
+            KeyRole::EnterpriseApproval,
+            "enclave-008",
+        )
+        .unwrap();
+        let mut store = TrustStore::new();
+        store.add_key(vendor.trusted_record()).unwrap();
+        store.add_key(ent.trusted_record()).unwrap();
+        (tmp, root, vendor, ent, store)
+    }
+
+    fn build_cap(
+        root: &Path,
+        name: &str,
+        vendor: &LocalSoftwareKeyProvider,
+        ent: Option<(
+            &TrustStore,
+            &LocalSoftwareKeyProvider,
+            &EnclaveInstanceIdentity,
+        )>,
+        seq: u64,
+    ) -> (PathBuf, String) {
+        let src = root.join(format!("src-{name}"));
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("run.sh"),
+            format!("#!/bin/sh\necho \"audit-008-{name}-seq-{seq}\"\n"),
+        )
+        .unwrap();
+        fs::write(
+            src.join("weights.bin"),
+            vec![(seq & 0xFF) as u8; 128 * 1024],
+        )
+        .unwrap();
+        let cap = root.join(format!("cap-{name}"));
+        let packed = pack_capsule(
+            &PackRequest {
+                source_dir: src,
+                output_dir: cap.clone(),
+                application_id: "app-008".to_string(),
+                vendor_id: "vendor-008".to_string(),
+                application_version: format!("0.{seq}.0"),
+                release_sequence: seq,
+                execution_requirements: ExecutionRequirements::simulated_demo(Some(
+                    "run.sh".to_string(),
+                )),
+            },
+            vendor,
+        )
+        .unwrap();
+        if let Some((store, signer, target_id)) = ent {
+            approve_capsule(&cap, store, signer, target_id, "approved").unwrap();
+        }
+        (cap, packed.capsule_digest)
+    }
+
+    #[test]
+    fn import_fault_points_leave_no_partial_capsule_and_preserve_existing_capsules() {
+        let (_tmp, root, vendor, ent, store) = setup_fixture();
+        let enclave = root.join("enclave");
+        let enclave_id = LocalSoftwareEnclaveIdentityProvider::initialize(
+            &enclave,
+            "enclave-008",
+            "enclave-008",
+        )
+        .unwrap();
+        let target_id = enclave_id.instance_identity().unwrap();
+        let anti_rb = FileAntiRollbackStore::new(enclave.join("anti_rollback")).unwrap();
+
+        // Import baseline valid capsule A cleanly first.
+        let (cap_a, dig_a) = build_cap(&root, "a", &vendor, Some((&store, &ent, &target_id)), 1);
+        let imp_a = import_capsule(&cap_a, &enclave, &store, &anti_rb).unwrap();
+        assert!(imp_a.enclave_capsule_dir.exists());
+
+        // Package distinct capsule B (seq = 2) and inject every non-crash failure point.
+        let (cap_b, dig_b) = build_cap(&root, "b", &vendor, Some((&store, &ent, &target_id)), 2);
+        let b_sha = dig_b.strip_prefix("sha256:").unwrap();
+        let b_dest = enclave.join("capsules").join(b_sha);
+        let b_inv = enclave.join("imports").join(format!("{b_sha}.json"));
+
+        for fault in [
+            ImportFaultPoint::BeforeCreateTempDirs,
+            ImportFaultPoint::FailDuringCreateDirs,
+            ImportFaultPoint::AfterCopyManifestBeforePayloads,
+            ImportFaultPoint::FailDuringPayloadCopy,
+            ImportFaultPoint::AfterStagePayloadsBeforeSelfVerify,
+            ImportFaultPoint::AfterSelfVerifyBeforeSync,
+            ImportFaultPoint::AfterSyncBeforePublish,
+            ImportFaultPoint::FailAtPublish,
+        ] {
+            let err = import_capsule_internal(
+                &cap_b,
+                &enclave,
+                &store,
+                &anti_rb,
+                &ResourceLimits::default(),
+                Some(fault),
+                None,
+            )
+            .expect_err("fault point must fail import");
+            let _ = err;
+            assert!(
+                !b_dest.exists(),
+                "no incomplete capsule dir visible after {fault:?}"
+            );
+            assert!(
+                !b_inv.exists(),
+                "no inventory record visible after {fault:?}"
+            );
+            // No leftover .import-tmp-* directories remain after normal error cleanup.
+            let caps_entries: Vec<String> = fs::read_dir(enclave.join("capsules"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            let a_sha = dig_a.strip_prefix("sha256:").unwrap().to_string();
+            assert_eq!(caps_entries, vec![a_sha]);
+        }
+
+        // Write-hook stream corruption during import fails verification/copy and leaves clean store.
+        let corrupt_hook = |buf: &mut [u8]| {
+            if !buf.is_empty() {
+                buf[0] ^= 0x55;
+            }
+        };
+        let hook_err = import_capsule_internal(
+            &cap_b,
+            &enclave,
+            &store,
+            &anti_rb,
+            &ResourceLimits::default(),
+            None,
+            Some(&corrupt_hook),
+        )
+        .expect_err("stream corruption during import must fail");
+        assert!(matches!(hook_err, NsepError::IntegrityFailure(_)));
+        assert!(!b_dest.exists());
+        assert!(!b_inv.exists());
+
+        // Pre-existing valid capsule A remains 100% verifiable and intact.
+        verify_capsule(&imp_a.enclave_capsule_dir, &store, true).unwrap();
+        verify_capsule_for_enclave(&imp_a.enclave_capsule_dir, &store, &enclave_id, true).unwrap();
+    }
+
+    #[test]
+    fn import_interruption_recovery_and_temp_isolation() {
+        let (_tmp, root, vendor, ent, store) = setup_fixture();
+        let enclave = root.join("enclave");
+        let enclave_id = LocalSoftwareEnclaveIdentityProvider::initialize(
+            &enclave,
+            "enclave-008",
+            "enclave-008",
+        )
+        .unwrap();
+        let target_id = enclave_id.instance_identity().unwrap();
+        let anti_rb = FileAntiRollbackStore::new(enclave.join("anti_rollback")).unwrap();
+        let att = SimulatedAttestationProvider::for_enclave(&target_id).unwrap();
+        let rt = SimulatedWorkloadRuntime;
+        let (cap_v1, dig_v1) = build_cap(&root, "v1", &vendor, Some((&store, &ent, &target_id)), 1);
+        let v1_sha = dig_v1.strip_prefix("sha256:").unwrap();
+
+        // Transition 1: Abrupt crash before publication leaves `.import-tmp-*` in `capsules/`.
+        import_capsule_internal(
+            &cap_v1,
+            &enclave,
+            &store,
+            &anti_rb,
+            &ResourceLimits::default(),
+            Some(ImportFaultPoint::CrashLeavingTempDirAfterCopyPayloads),
+            None,
+        )
+        .unwrap_err();
+
+        let leftover: Vec<_> = fs::read_dir(enclave.join("capsules"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftover.len(), 1);
+        assert!(leftover[0].starts_with(IMPORT_TMP_PREFIX));
+
+        // Abandoned temp directory cannot be mistaken for an imported capsule or deployed.
+        assert!(load_imported_capsule(&enclave, &dig_v1).unwrap().is_none());
+        assert!(list_imported_capsules(&enclave).unwrap().is_empty());
+        assert!(matches!(
+            deploy_capsule(&dig_v1, &enclave, &store, &enclave_id, &att, &anti_rb, &rt)
+                .unwrap_err(),
+            NsepError::IntegrityFailure(_)
+        ));
+        assert_eq!(
+            active_release_floor(&enclave, &anti_rb, "vendor-008", "app-008").unwrap(),
+            0
+        );
+
+        // Recovery cleans abandoned temp dir cleanly.
+        let rep1 = recover_imported_capsules(&enclave, &store).unwrap();
+        assert_eq!(rep1.removed_temp_dirs, 1);
+        assert_eq!(rep1.verified_capsules, 0);
+        assert_eq!(fs::read_dir(enclave.join("capsules")).unwrap().count(), 0);
+
+        // Transition 2: Crash AFTER atomic capsule publication, BEFORE inventory write.
+        import_capsule_internal(
+            &cap_v1,
+            &enclave,
+            &store,
+            &anti_rb,
+            &ResourceLimits::default(),
+            Some(ImportFaultPoint::AfterPublishBeforeInventoryWrite),
+            None,
+        )
+        .unwrap_err();
+
+        assert!(enclave.join("capsules").join(v1_sha).exists());
+        assert!(load_imported_capsule(&enclave, &dig_v1).unwrap().is_none());
+
+        // Recovery reconciles missing inventory metadata from the verified capsule dir.
+        let rep2 = recover_imported_capsules(&enclave, &store).unwrap();
+        assert_eq!(rep2.verified_capsules, 1);
+        assert_eq!(rep2.reconciled_records, 1);
+        let inv = load_imported_capsule(&enclave, &dig_v1)
+            .unwrap()
+            .expect("inventory backfilled by recovery");
+        assert_eq!(inv.release_sequence, 1);
+        assert_eq!(inv.capsule_digest, dig_v1);
+    }
+
+    #[test]
+    fn activation_commit_crash_recovery_guarantees_floor_and_active_consistency() {
+        let (_tmp, root, vendor, ent, store) = setup_fixture();
+        let enclave = root.join("enclave");
+        let enclave_id = LocalSoftwareEnclaveIdentityProvider::initialize(
+            &enclave,
+            "enclave-008",
+            "enclave-008",
+        )
+        .unwrap();
+        let target_id = enclave_id.instance_identity().unwrap();
+        let anti_rb = FileAntiRollbackStore::new(enclave.join("anti_rollback")).unwrap();
+        let att = SimulatedAttestationProvider::for_enclave(&target_id).unwrap();
+        let rt = SimulatedWorkloadRuntime;
+
+        let (cap_v1, dig_v1) = build_cap(&root, "v1", &vendor, Some((&store, &ent, &target_id)), 1);
+        let (cap_v2, dig_v2) = build_cap(&root, "v2", &vendor, Some((&store, &ent, &target_id)), 2);
+        import_capsule(&cap_v1, &enclave, &store, &anti_rb).unwrap();
+        import_capsule(&cap_v2, &enclave, &store, &anti_rb).unwrap();
+
+        // 1. Initial deployment crash BEFORE pending journal or BEFORE AntiRollbackStore commit.
+        for fault in [
+            ActivationFaultPoint::BeforePendingTxWrite,
+            ActivationFaultPoint::AfterPendingTxBeforeAdvanceStore,
+        ] {
+            deploy_capsule_internal(
+                &dig_v1,
+                &enclave,
+                &store,
+                &enclave_id,
+                &att,
+                &anti_rb,
+                &rt,
+                &ResourceLimits::default(),
+                Some(fault),
+            )
+            .unwrap_err();
+
+            if matches!(
+                fault,
+                ActivationFaultPoint::AfterPendingTxBeforeAdvanceStore
+            ) {
+                assert!(
+                    load_active_deployment(&enclave, "vendor-008", "app-008").is_err(),
+                    "unresolved journal must block silent stale active reads"
+                );
+                let rep = recover_active_deployment(
+                    &enclave,
+                    &store,
+                    &enclave_id,
+                    &anti_rb,
+                    "vendor-008",
+                    "app-008",
+                )
+                .unwrap();
+                assert!(rep.aborted_uncommitted);
+                assert!(!rep.rolled_forward);
+                assert_eq!(rep.active_release_floor, 0);
+                assert!(rep.active_deployment.is_none());
+            } else {
+                assert_eq!(
+                    active_release_floor(&enclave, &anti_rb, "vendor-008", "app-008").unwrap(),
+                    0
+                );
+            }
+        }
+
+        // 2. Crash AFTER AntiRollbackStore commit BEFORE saving ActiveDeploymentRecord (0 -> 1).
+        deploy_capsule_internal(
+            &dig_v1,
+            &enclave,
+            &store,
+            &enclave_id,
+            &att,
+            &anti_rb,
+            &rt,
+            &ResourceLimits::default(),
+            Some(ActivationFaultPoint::AfterAdvanceStoreBeforeSaveActive),
+        )
+        .unwrap_err();
+
+        // Pending activation blocks stale read cleanly, then recovery rolls forward to v1 atomically.
+        assert!(load_active_deployment(&enclave, "vendor-008", "app-008").is_err());
+        let rec1 = recover_active_deployment(
+            &enclave,
+            &store,
+            &enclave_id,
+            &anti_rb,
+            "vendor-008",
+            "app-008",
+        )
+        .unwrap();
+        assert!(rec1.rolled_forward);
+        assert_eq!(rec1.active_release_floor, 1);
+        assert_eq!(rec1.active_deployment.unwrap().capsule_digest, dig_v1);
+
+        // 3. Upgrade 1 -> 2 crash AFTER AntiRollbackStore commit BEFORE ActiveDeploymentRecord save:
+        // Attempting rollback to v1 immediately automatically reconciles forward to v2 and rejects v1!
+        deploy_capsule_internal(
+            &dig_v2,
+            &enclave,
+            &store,
+            &enclave_id,
+            &att,
+            &anti_rb,
+            &rt,
+            &ResourceLimits::default(),
+            Some(ActivationFaultPoint::AfterAdvanceStoreBeforeSaveActive),
+        )
+        .unwrap_err();
+        let rb_err = deploy_capsule(&dig_v1, &enclave, &store, &enclave_id, &att, &anti_rb, &rt)
+            .expect_err(
+                "rollback after committed floor must fail even if crash interrupted save_active",
+            );
+        assert!(matches!(rb_err, NsepError::AntiRollbackViolation(_)));
+        let active_v2 = load_active_deployment(&enclave, "vendor-008", "app-008")
+            .unwrap()
+            .expect("active rolled forward to v2");
+        assert_eq!(active_v2.release_sequence, 2);
+        assert_eq!(active_v2.capsule_digest, dig_v2);
+
+        // 4. Crash AfterSaveActiveBeforeDeletePendingTx on v3 also cleans up idempotently.
+        let (cap_v3, dig_v3) = build_cap(&root, "v3", &vendor, Some((&store, &ent, &target_id)), 3);
+        import_capsule(&cap_v3, &enclave, &store, &anti_rb).unwrap();
+        deploy_capsule_internal(
+            &dig_v3,
+            &enclave,
+            &store,
+            &enclave_id,
+            &att,
+            &anti_rb,
+            &rt,
+            &ResourceLimits::default(),
+            Some(ActivationFaultPoint::AfterSaveActiveBeforeDeletePendingTx),
+        )
+        .unwrap_err();
+        let rec3 = recover_active_deployment(
+            &enclave,
+            &store,
+            &enclave_id,
+            &anti_rb,
+            "vendor-008",
+            "app-008",
+        )
+        .unwrap();
+        assert!(rec3.rolled_forward);
+        assert_eq!(rec3.active_release_floor, 3);
+        assert_eq!(rec3.active_deployment.unwrap().capsule_digest, dig_v3);
+
+        // 5. Contradictory state without pending journal (store ahead without matching active) fails closed.
+        let bad_enclave = root.join("bad-contradictory");
+        let bad_id = LocalSoftwareEnclaveIdentityProvider::initialize(
+            &bad_enclave,
+            "enclave-008",
+            "enclave-008",
+        )
+        .unwrap();
+        let bad_rb = FileAntiRollbackStore::new(bad_enclave.join("anti_rollback")).unwrap();
+        let scope = release_scope_id("vendor-008", "app-008").unwrap();
+        bad_rb
+            .advance_state(
+                &scope,
+                0,
+                AntiRollbackState {
+                    last_sequence: 1,
+                    last_exported_sequence: 0,
+                    min_release_sequence: 2,
+                    tail_hash: dig_v2,
+                    simulated: true,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            recover_active_deployment(
+                &bad_enclave,
+                &store,
+                &bad_id,
+                &bad_rb,
+                "vendor-008",
+                "app-008"
+            )
+            .unwrap_err(),
+            NsepError::AntiRollbackViolation(_)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod audit_010_recovery_tests {
+    use super::*;
+    use crate::capsule::{approve_capsule, pack_capsule, PackRequest};
+    use crate::manifest::ExecutionRequirements;
+    use crate::providers::{
+        FileAntiRollbackStore, LocalSoftwareEnclaveIdentityProvider, LocalSoftwareKeyProvider,
+        SimulatedAttestationProvider, SimulatedWorkloadRuntime,
+    };
+    use crate::trust::{KeyRole, TrustDomain};
+
+    #[test]
+    fn recovery_rejects_pending_activation_and_active_record_after_identity_rotation() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        let vendor = LocalSoftwareKeyProvider::generate(
+            "v-rec-1",
+            TrustDomain::Vendor,
+            KeyRole::VendorRelease,
+            "vendor-rec",
+        )
+        .unwrap();
+        let ent = LocalSoftwareKeyProvider::generate(
+            "e-rec-1",
+            TrustDomain::Enterprise,
+            KeyRole::EnterpriseApproval,
+            "ent-rec",
+        )
+        .unwrap();
+        let mut store = TrustStore::new();
+        store.add_key(vendor.trusted_record()).unwrap();
+        store.add_key(ent.trusted_record()).unwrap();
+
+        let enclave = root.join("enclave-rec");
+        let id1 = LocalSoftwareEnclaveIdentityProvider::initialize(&enclave, "ent-rec", "enc-rec")
+            .unwrap();
+        let pub1 = id1.instance_identity().unwrap();
+        let anti_rb = FileAntiRollbackStore::new(enclave.join("anti_rollback")).unwrap();
+        let att = SimulatedAttestationProvider::for_enclave(&pub1).unwrap();
+        let rt = SimulatedWorkloadRuntime;
+
+        let src = root.join("src-v1");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("run.sh"), b"#!/bin/sh\necho rec\n").unwrap();
+        let cap1 = root.join("cap-v1");
+        let packed1 = pack_capsule(
+            &PackRequest {
+                source_dir: src.clone(),
+                output_dir: cap1.clone(),
+                application_id: "app-rec".to_string(),
+                vendor_id: "vendor-rec".to_string(),
+                application_version: "0.1.0".to_string(),
+                release_sequence: 1,
+                execution_requirements: ExecutionRequirements::simulated_demo(Some(
+                    "run.sh".to_string(),
+                )),
+            },
+            &vendor,
+        )
+        .unwrap();
+        approve_capsule(&cap1, &store, &ent, &pub1, "approved for g1").unwrap();
+        import_capsule(&cap1, &enclave, &store, &anti_rb).unwrap();
+
+        // Scenario A: Crash AFTER AntiRollbackStore advance BEFORE ActiveDeploymentRecord save,
+        // then rotate identity g1 -> g2 before recovery!
+        deploy_capsule_internal(
+            &packed1.capsule_digest,
+            &enclave,
+            &store,
+            &id1,
+            &att,
+            &anti_rb,
+            &rt,
+            &ResourceLimits::default(),
+            Some(ActivationFaultPoint::AfterAdvanceStoreBeforeSaveActive),
+        )
+        .unwrap_err();
+
+        let id2 = LocalSoftwareEnclaveIdentityProvider::rotate_identity(
+            &enclave,
+            &store,
+            &ent,
+            "rotation during pending activation",
+        )
+        .unwrap();
+
+        // Recovery under g2 MUST fail closed rather than silently rolling forward g1's pending tx!
+        assert!(matches!(
+            recover_active_deployment(&enclave, &store, &id2, &anti_rb, "vendor-rec", "app-rec")
+                .unwrap_err(),
+            NsepError::ApprovalRequired(_) | NsepError::TrustViolation(_)
+        ));
+        assert!(load_active_deployment(&enclave, "vendor-rec", "app-rec").is_err());
+
+        // Also even re-approving cap1 for g2 must still fail deploy if stale g1 pending journal
+        // remains unresolved (fail-closed pending identity continuity)!
+        let imp_cap1_dir = enclave
+            .join("capsules")
+            .join(packed1.capsule_digest.strip_prefix("sha256:").unwrap());
+        let pub2 = id2.instance_identity().unwrap();
+        approve_capsule(&imp_cap1_dir, &store, &ent, &pub2, "reapproved g2").unwrap();
+        assert!(matches!(
+            deploy_capsule(
+                &packed1.capsule_digest,
+                &enclave,
+                &store,
+                &id2,
+                &att,
+                &anti_rb,
+                &rt
+            )
+            .unwrap_err(),
+            NsepError::ApprovalRequired(_) | NsepError::TrustViolation(_)
+        ));
+
+        // Scenario B: Clean committed activation under g1 followed by rotation g1 -> g2 ->
+        // recover_active_deployment MUST fail closed until re-approved or updated under g2!
+        let enclave_b = root.join("enclave-clean-rot");
+        let bid1 = LocalSoftwareEnclaveIdentityProvider::initialize(&enclave_b, "ent-rec", "enc-b")
+            .unwrap();
+        let bpub1 = bid1.instance_identity().unwrap();
+        let b_arb = FileAntiRollbackStore::new(enclave_b.join("anti_rollback")).unwrap();
+        let b_att = SimulatedAttestationProvider::for_enclave(&bpub1).unwrap();
+        let cap_b1 = root.join("cap-b1");
+        let packed_b1 = pack_capsule(
+            &PackRequest {
+                source_dir: src,
+                output_dir: cap_b1.clone(),
+                application_id: "app-rec-b".to_string(),
+                vendor_id: "vendor-rec".to_string(),
+                application_version: "0.1.0".to_string(),
+                release_sequence: 1,
+                execution_requirements: ExecutionRequirements::simulated_demo(Some(
+                    "run.sh".to_string(),
+                )),
+            },
+            &vendor,
+        )
+        .unwrap();
+        approve_capsule(&cap_b1, &store, &ent, &bpub1, "approved b1").unwrap();
+        import_capsule(&cap_b1, &enclave_b, &store, &b_arb).unwrap();
+        deploy_capsule(
+            &packed_b1.capsule_digest,
+            &enclave_b,
+            &store,
+            &bid1,
+            &b_att,
+            &b_arb,
+            &rt,
+        )
+        .unwrap();
+
+        let bid2 = LocalSoftwareEnclaveIdentityProvider::rotate_identity(
+            &enclave_b,
+            &store,
+            &ent,
+            "scheduled rotation",
+        )
+        .unwrap();
+        let bpub2 = bid2.instance_identity().unwrap();
+
+        // Active deployment recovery under g2 must fail closed while active record/approval are g1!
+        assert!(matches!(
+            recover_active_deployment(&enclave_b, &store, &bid2, &b_arb, "vendor-rec", "app-rec-b")
+                .unwrap_err(),
+            NsepError::ApprovalRequired(_)
+        ));
+
+        // Explicit re-approval + re-deploy under g2 updates ActiveDeploymentRecord to g2 cleanly,
+        // after which recovery succeeds!
+        let imp_b1_dir = enclave_b
+            .join("capsules")
+            .join(packed_b1.capsule_digest.strip_prefix("sha256:").unwrap());
+        approve_capsule(&imp_b1_dir, &store, &ent, &bpub2, "reapproved for g2").unwrap();
+        deploy_capsule(
+            &packed_b1.capsule_digest,
+            &enclave_b,
+            &store,
+            &bid2,
+            &b_att,
+            &b_arb,
+            &rt,
+        )
+        .unwrap();
+        let rec_ok =
+            recover_active_deployment(&enclave_b, &store, &bid2, &b_arb, "vendor-rec", "app-rec-b")
+                .unwrap();
+        assert_eq!(
+            rec_ok
+                .active_deployment
+                .unwrap()
+                .enclave_identity_generation,
+            2
+        );
+    }
+}

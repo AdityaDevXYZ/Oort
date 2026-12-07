@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nsep-core",
+    "crates/oort-pkg",
+    "crates/oort-cp",
+    "examples/demo-workload",
+]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.88"
+version = "0.1.0"
+license = "Apache-2.0"
+authors = ["NECTRRA Engineering"]
+
+[workspace.dependencies]
+base64 = "0.23"
+clap = { version = "4.6", features = ["derive"] }
+dsse = { version = "0.1.7", features = ["ed25519"] }
+ed25519-dalek = { version = "3.0", features = ["zeroize"] }
+getrandom = "0.4"
+hex = "0.4"
+nsep-core = { path = "crates/nsep-core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_ipld_dagcbor = "0.7"
+serde_json = "1.0"
+sha2 = "0.11"
+tempfile = "3.27"
+thiserror = "2.0"
+zeroize = "1.9"

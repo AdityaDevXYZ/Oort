@@ -1,0 +1,25 @@
+[package]
+name = "nsep-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Core Nectrra Sealed Execution Protocol (NSEP) types, deterministic CBOR, DSSE signing, trust store, metering, and provider traits."
+
+[dependencies]
+base64.workspace = true
+dsse.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_ipld_dagcbor.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }

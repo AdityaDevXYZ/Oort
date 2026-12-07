@@ -1,0 +1,6 @@
+{
+  "model_name": "oort-demo-tiny-classifier",
+  "version": "0.1.0",
+  "simulated_parameters": 16,
+  "note": "Harmless synthetic demonstration asset for OORT Phase 1 MVP"
+}

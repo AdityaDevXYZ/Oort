@@ -1,0 +1,623 @@
+//! `oort-cp`: Enterprise-side air-gapped control plane CLI for OORT (NSEP v0.1).
+
+#![forbid(unsafe_code)]
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use nsep_core::capsule::{
+    approve_capsule, approve_capsule_for_local_enclave, ensure_existing_dir_nofollow,
+    inspect_path_strict, verify_capsule, verify_capsule_against_identity_with_limits,
+    verify_capsule_for_local_enclave,
+};
+use nsep_core::control_plane::{
+    deploy_for_local_enclave, import_capsule_to_local_enclave, update_for_local_enclave,
+};
+use nsep_core::error::NsepError;
+use nsep_core::limits::ResourceLimits;
+use nsep_core::metering::{
+    export_local_enclave_signed_receipt, recover_local_enclave_metering, verify_signed_receipt,
+    ReceiptVerifyOptions,
+};
+use nsep_core::providers::{
+    EnclaveIdentityProvider, EnclaveInstanceIdentity, LocalSoftwareEnclaveIdentityProvider,
+    LocalSoftwareKeyProvider, SimulatedWorkloadRuntime,
+};
+use nsep_core::trust::{KeyRole, TrustDomain, TrustStore};
+use nsep_core::SIMULATED_MARKER;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "oort-cp",
+    version,
+    about = "OORT Air-Gapped Enterprise Control Plane CLI (NSEP v0.1 — Phase 1 Local MVP)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Generate a local software Enterprise key (SIMULATED - NOT FOR PRODUCTION).
+    Keygen(KeygenArgs),
+    /// Manage the local OORT enclave instance cryptographic identity (SIMULATED - NOT FOR PRODUCTION).
+    Identity(IdentityCommand),
+    /// Inspect a Sealed Capsule directory or DSSE envelope as human-readable JSON.
+    Inspect(InspectArgs),
+    /// Verify a Sealed Capsule offline against a local TrustStore.
+    Verify(VerifyArgs),
+    /// Verify offline and import a Sealed Capsule into the local enclave directory.
+    Import(ImportArgs),
+    /// Sign an EnterpriseApproval authorization artifact for a verified capsule.
+    Approve(ApproveArgs),
+    /// Verify dual-authority approval + simulated attestation, deploy demo workload, and meter usage.
+    Deploy(DeployArgs),
+    /// Offline usage ledger and receipt export commands.
+    Usage(UsageCommand),
+    /// Offline receipt verification commands.
+    Receipt(ReceiptCommand),
+    /// Verify and activate a non-downgrade disconnected capsule update.
+    Update(UpdateArgs),
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum EnterpriseKeyRoleArg {
+    Approval,
+    Metering,
+}
+
+#[derive(Debug, Args)]
+struct KeygenArgs {
+    /// Key identifier written into DSSE hints and TrustStore.
+    #[arg(long)]
+    key_id: String,
+    /// Enterprise entity identifier bound to this key.
+    #[arg(long)]
+    enterprise_id: String,
+    /// Authorization role for the Enterprise key.
+    #[arg(long, value_enum)]
+    role: EnterpriseKeyRoleArg,
+    /// Output path for the local key JSON file.
+    #[arg(long)]
+    out: PathBuf,
+    /// Optional TrustStore JSON file to create or update with this public key.
+    #[arg(long)]
+    trust_store: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct InspectArgs {
+    /// Path to a Sealed Capsule directory or .dsse.json file.
+    path: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct IdentityCommand {
+    #[command(subcommand)]
+    action: IdentitySubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum IdentitySubcommand {
+    /// Initialize a persistent software enclave instance identity under `--enclave-dir`.
+    Init(IdentityInitArgs),
+    /// Show (and optionally export) the public enclave instance identity (never prints private key).
+    Show(IdentityShowArgs),
+    /// Rotate enclave instance identity to the next generation (`EnterpriseApproval` authenticated).
+    Rotate(IdentityRotateArgs),
+}
+
+#[derive(Debug, Args)]
+struct IdentityInitArgs {
+    /// Enterprise enclave state root directory.
+    #[arg(long)]
+    enclave_dir: PathBuf,
+    /// Owning enterprise identifier matching `EnterpriseApproval` TrustStore entity_id.
+    #[arg(long)]
+    enterprise_id: String,
+    /// Human-readable enclave instance identifier.
+    #[arg(long)]
+    enclave_id: String,
+}
+
+#[derive(Debug, Args)]
+struct IdentityShowArgs {
+    /// Enterprise enclave state root directory.
+    #[arg(long)]
+    enclave_dir: PathBuf,
+    /// Optional output path to write the public EnclaveInstanceIdentity JSON (zero secrets).
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Explicitly allow atomic replacement if `--out` already exists as a regular file.
+    #[arg(long, requires = "out", default_value_t = false)]
+    overwrite: bool,
+}
+
+#[derive(Debug, Args)]
+struct IdentityRotateArgs {
+    /// Enterprise enclave state root directory.
+    #[arg(long)]
+    enclave_dir: PathBuf,
+    /// Path to offline TrustStore JSON file.
+    #[arg(long)]
+    trust_store: PathBuf,
+    /// Path to EnterpriseApproval private key JSON authorizing rotation.
+    #[arg(long)]
+    key: PathBuf,
+    /// Operator audit reason included in the signed rotation statement.
+    #[arg(
+        long,
+        default_value = "Enterprise-authorized enclave identity rotation"
+    )]
+    reason: String,
+}
+
+#[derive(Debug, Args)]
+struct VerifyArgs {
+    /// Capsule directory to verify offline.
+    capsule: PathBuf,
+    /// Path to offline TrustStore JSON file.
+    #[arg(long)]
+    trust_store: PathBuf,
+    /// Require at least one valid enclave-bound Enterprise approval in approvals/.
+    #[arg(long, default_value_t = false)]
+    require_approval: bool,
+    /// Optional local enclave state root to validate enclave-bound approvals against.
+    #[arg(long, conflicts_with = "target_identity")]
+    enclave_dir: Option<PathBuf>,
+    /// Optional exported public EnclaveInstanceIdentity JSON to validate approvals against.
+    #[arg(long, conflicts_with = "enclave_dir")]
+    target_identity: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+#[group(required = true, multiple = false)]
+struct ApprovalTargetArgs {
+    /// Local enclave state root whose persisted identity should be authorized.
+    #[arg(long)]
+    enclave_dir: Option<PathBuf>,
+    /// Exported public EnclaveInstanceIdentity JSON identifying the target enclave instance.
+    #[arg(long)]
+    target_identity: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct ImportArgs {
+    /// Source Sealed Capsule directory to verify and import.
+    capsule: PathBuf,
+    /// Enterprise enclave state root directory.
+    #[arg(long)]
+    enclave_dir: PathBuf,
+    /// Path to offline TrustStore JSON file.
+    #[arg(long)]
+    trust_store: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct ApproveArgs {
+    /// Sealed Capsule directory (typically inside enclave store or transfer staging).
+    capsule: PathBuf,
+    /// Path to offline TrustStore JSON file.
+    #[arg(long)]
+    trust_store: PathBuf,
+    /// Path to EnterpriseApproval private key JSON.
+    #[arg(long)]
+    key: PathBuf,
+    #[command(flatten)]
+    target: ApprovalTargetArgs,
+    /// Operator audit note included in the signed EnterpriseApproval.
+    #[arg(long, default_value = "Approved for local Phase 1 demonstration")]
+    note: String,
+}
+
+#[derive(Debug, Args)]
+struct DeployArgs {
+    /// Imported capsule digest (`sha256:<hex>`) to deploy from `--enclave-dir`.
+    capsule_digest: String,
+    /// Enterprise enclave state root directory.
+    #[arg(long)]
+    enclave_dir: PathBuf,
+    /// Path to offline TrustStore JSON file.
+    #[arg(long)]
+    trust_store: PathBuf,
+    /// Optional assertion check; rejected if it differs from the initialized enclave identity.
+    #[arg(long)]
+    enclave_id: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct UsageCommand {
+    #[command(subcommand)]
+    action: UsageSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum UsageSubcommand {
+    /// Export unexported synthetic usage events into a strictly allowlisted signed receipt.
+    Export(UsageExportArgs),
+    /// Inspect and deterministically recover interrupted metering or receipt-export transactions.
+    Recover(UsageRecoverArgs),
+}
+
+#[derive(Debug, Args)]
+struct UsageRecoverArgs {
+    /// Enterprise enclave state root directory.
+    #[arg(long)]
+    enclave_dir: PathBuf,
+    /// Vendor identifier for the scoped metering ledger.
+    #[arg(long)]
+    vendor_id: String,
+    /// Application identifier for the scoped metering ledger.
+    #[arg(long)]
+    app_id: String,
+}
+
+#[derive(Debug, Args)]
+struct UsageExportArgs {
+    /// Enterprise enclave state root directory.
+    #[arg(long)]
+    enclave_dir: PathBuf,
+    /// Vendor identifier for the usage events being exported.
+    #[arg(long)]
+    vendor_id: String,
+    /// Application identifier for the usage events being exported.
+    #[arg(long)]
+    app_id: String,
+    /// Optional enclave identifier assertion (must match persisted enclave identity if provided).
+    #[arg(long)]
+    enclave_id: Option<String>,
+    /// Path to EnterpriseMetering private key JSON.
+    #[arg(long)]
+    key: PathBuf,
+    /// Output path for the signed receipt (.dsse.json).
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct ReceiptCommand {
+    #[command(subcommand)]
+    action: ReceiptSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum ReceiptSubcommand {
+    /// Verify a signed offline UsageReceipt against a TrustStore.
+    Verify(ReceiptVerifyArgs),
+}
+
+#[derive(Debug, Args)]
+struct ReceiptVerifyArgs {
+    /// Path to the signed receipt (.dsse.json).
+    receipt: PathBuf,
+    /// Path to offline TrustStore JSON file.
+    #[arg(long)]
+    trust_store: PathBuf,
+    /// Expected vendor identifier.
+    #[arg(long)]
+    vendor_id: Option<String>,
+    /// Expected capsule digest (`sha256:<hex>`).
+    #[arg(long)]
+    capsule_digest: Option<String>,
+    /// Minimum allowed seq_start for continuity verification.
+    #[arg(long)]
+    min_seq_start: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+struct UpdateArgs {
+    /// Candidate update Sealed Capsule directory (must carry valid Enterprise approval).
+    capsule: PathBuf,
+    /// Enterprise enclave state root directory.
+    #[arg(long)]
+    enclave_dir: PathBuf,
+    /// Path to offline TrustStore JSON file.
+    #[arg(long)]
+    trust_store: PathBuf,
+    /// Optional assertion check; rejected if it differs from the initialized enclave identity.
+    #[arg(long)]
+    enclave_id: Option<String>,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let code = exit_code_for(&err);
+            eprintln!("oort-cp error: {err}");
+            ExitCode::from(code)
+        }
+    }
+}
+
+fn exit_code_for(err: &NsepError) -> u8 {
+    err.cli_exit_code()
+}
+
+fn run(cli: Cli) -> nsep_core::error::Result<()> {
+    match cli.command {
+        Commands::Keygen(args) => {
+            let role = match args.role {
+                EnterpriseKeyRoleArg::Approval => KeyRole::EnterpriseApproval,
+                EnterpriseKeyRoleArg::Metering => KeyRole::EnterpriseMetering,
+            };
+            eprintln!("[{SIMULATED_MARKER}] Generating local software Enterprise key (no HSM).");
+            let _key = LocalSoftwareKeyProvider::generate_to_path_with_trust_store(
+                &args.key_id,
+                TrustDomain::Enterprise,
+                role,
+                &args.enterprise_id,
+                &args.out,
+                args.trust_store.as_deref(),
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "notice": SIMULATED_MARKER,
+                    "key_id": args.key_id,
+                    "domain": "enterprise",
+                    "role": role,
+                    "enterprise_id": args.enterprise_id,
+                    "key_file": args.out,
+                    "trust_store_updated": args.trust_store,
+                }))?
+            );
+            Ok(())
+        }
+        Commands::Identity(cmd) => match cmd.action {
+            IdentitySubcommand::Init(args) => {
+                eprintln!(
+                    "[{SIMULATED_MARKER}] Initializing local software enclave instance identity (vulnerable to host storage cloning)."
+                );
+                let provider = LocalSoftwareEnclaveIdentityProvider::initialize(
+                    &args.enclave_dir,
+                    &args.enterprise_id,
+                    &args.enclave_id,
+                )?;
+                let identity = provider.instance_identity()?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "notice": SIMULATED_MARKER,
+                        "initialized": true,
+                        "identity": identity,
+                    }))?
+                );
+                Ok(())
+            }
+            IdentitySubcommand::Show(args) => {
+                let identity =
+                    LocalSoftwareEnclaveIdentityProvider::load_and_export_public_identity(
+                        &args.enclave_dir,
+                        args.out.as_deref(),
+                        args.overwrite,
+                    )?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "notice": SIMULATED_MARKER,
+                        "identity": identity,
+                        "exported_public_file": args.out,
+                    }))?
+                );
+                Ok(())
+            }
+            IdentitySubcommand::Rotate(args) => {
+                eprintln!(
+                    "[{SIMULATED_MARKER}] Rotating software enclave instance identity with EnterpriseApproval authorization."
+                );
+                let store = TrustStore::load_from_path(&args.trust_store)?;
+                let key = LocalSoftwareKeyProvider::load_from_path(&args.key)?;
+                let provider = LocalSoftwareEnclaveIdentityProvider::rotate_identity(
+                    &args.enclave_dir,
+                    &store,
+                    &key,
+                    &args.reason,
+                )?;
+                let identity = provider.instance_identity()?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "notice": SIMULATED_MARKER,
+                        "rotated": true,
+                        "identity": identity,
+                    }))?
+                );
+                Ok(())
+            }
+        },
+        Commands::Inspect(args) => {
+            let inspected = inspect_path_strict(&args.path)?;
+            println!("{}", serde_json::to_string_pretty(&inspected)?);
+            Ok(())
+        }
+        Commands::Verify(args) => {
+            let store = TrustStore::load_from_path(&args.trust_store)?;
+            let verified = if let Some(enclave_dir) = &args.enclave_dir {
+                verify_capsule_for_local_enclave(
+                    &args.capsule,
+                    enclave_dir,
+                    &store,
+                    args.require_approval,
+                )?
+            } else if let Some(id_path) = &args.target_identity {
+                let target_id = EnclaveInstanceIdentity::load_public_from_path(id_path)?;
+                verify_capsule_against_identity_with_limits(
+                    &args.capsule,
+                    &store,
+                    &target_id,
+                    args.require_approval,
+                    &ResourceLimits::default(),
+                )?
+            } else if args.require_approval {
+                return Err(NsepError::ApprovalRequired(
+                    "oort-cp verify --require-approval requires --enclave-dir or --target-identity to verify local enclave binding"
+                        .to_string(),
+                ));
+            } else {
+                verify_capsule(&args.capsule, &store, false)?
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "verified": true,
+                    "capsule_digest": verified.capsule_digest,
+                    "application_id": verified.manifest.application_id,
+                    "vendor_id": verified.manifest.vendor_id,
+                    "application_version": verified.manifest.application_version,
+                    "release_sequence": verified.manifest.release_sequence,
+                    "enterprise_approvals": verified.verified_approvals.len(),
+                    "legacy_unbound_approvals": verified.legacy_unbound_approvals.len(),
+                }))?
+            );
+            Ok(())
+        }
+        Commands::Import(args) => {
+            eprintln!("[{SIMULATED_MARKER}] Using FileAntiRollbackStore to verify against active release floor (import does not advance floor).");
+            let store = TrustStore::load_from_path(&args.trust_store)?;
+            if std::fs::symlink_metadata(&args.enclave_dir).is_ok() {
+                ensure_existing_dir_nofollow(&args.enclave_dir)?;
+            }
+            let summary =
+                import_capsule_to_local_enclave(&args.capsule, &args.enclave_dir, &store)?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(())
+        }
+        Commands::Approve(args) => {
+            let store = TrustStore::load_from_path(&args.trust_store)?;
+            let key = LocalSoftwareKeyProvider::load_from_path(&args.key)?;
+            let (approval_path, target_identity) =
+                if let Some(enclave_dir) = &args.target.enclave_dir {
+                    approve_capsule_for_local_enclave(
+                        &args.capsule,
+                        enclave_dir,
+                        &store,
+                        &key,
+                        &args.note,
+                    )?
+                } else if let Some(id_path) = &args.target.target_identity {
+                    let target_identity = EnclaveInstanceIdentity::load_public_from_path(id_path)?;
+                    let approval_path =
+                        approve_capsule(&args.capsule, &store, &key, &target_identity, &args.note)?;
+                    (approval_path, target_identity)
+                } else {
+                    return Err(NsepError::ApprovalRequired(
+                        "approve requires --enclave-dir or --target-identity".to_string(),
+                    ));
+                };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "approved": true,
+                    "approval_file": approval_path,
+                    "approved_by_key_id": nsep_core::providers::KeyCustodyProvider::key_id(&key),
+                    "enterprise_id": target_identity.enterprise_id,
+                    "enclave_id": target_identity.enclave_id,
+                    "enclave_identity_key_id": target_identity.identity_key_id,
+                    "enclave_identity_public_key_sha256": target_identity.identity_public_key_sha256,
+                    "enclave_identity_generation": target_identity.identity_generation,
+                }))?
+            );
+            Ok(())
+        }
+        Commands::Deploy(args) => {
+            eprintln!(
+                "[{SIMULATED_MARKER}] Using LocalSoftwareEnclaveIdentityProvider, SimulatedAttestationProvider, FileAntiRollbackStore, and SimulatedWorkloadRuntime."
+            );
+            let store = TrustStore::load_from_path(&args.trust_store)?;
+            let runtime = SimulatedWorkloadRuntime;
+            let summary = deploy_for_local_enclave(
+                &args.capsule_digest,
+                &args.enclave_dir,
+                &store,
+                args.enclave_id.as_deref(),
+                &runtime,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(())
+        }
+        Commands::Usage(cmd) => match cmd.action {
+            UsageSubcommand::Export(args) => {
+                eprintln!(
+                    "[{SIMULATED_MARKER}] Exporting synthetic usage receipt backed by FileAntiRollbackStore."
+                );
+                let key = LocalSoftwareKeyProvider::load_from_path(&args.key)?;
+                let receipt = export_local_enclave_signed_receipt(
+                    &args.enclave_dir,
+                    &key,
+                    args.enclave_id.as_deref(),
+                    &args.vendor_id,
+                    &args.app_id,
+                    &args.out,
+                )?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "notice": SIMULATED_MARKER,
+                        "receipt_file": args.out,
+                        "receipt": receipt,
+                    }))?
+                );
+                Ok(())
+            }
+            UsageSubcommand::Recover(args) => {
+                eprintln!(
+                    "[{SIMULATED_MARKER}] Running deterministic metering crash recovery backed by FileAntiRollbackStore."
+                );
+                let report = recover_local_enclave_metering(
+                    &args.enclave_dir,
+                    &args.vendor_id,
+                    &args.app_id,
+                )?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "notice": SIMULATED_MARKER,
+                        "recovery": report,
+                    }))?
+                );
+                Ok(())
+            }
+        },
+        Commands::Receipt(cmd) => match cmd.action {
+            ReceiptSubcommand::Verify(args) => {
+                let store = TrustStore::load_from_path(&args.trust_store)?;
+                let opts = ReceiptVerifyOptions {
+                    expected_vendor_id: args.vendor_id,
+                    expected_capsule_digest: args.capsule_digest,
+                    expected_min_seq_start: args.min_seq_start,
+                };
+                let verified = verify_signed_receipt(&args.receipt, &store, &opts)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "verified": true,
+                        "notice": format!("{SIMULATED_MARKER}: receipt attests synthetic demonstration usage"),
+                        "receipt": verified.receipt,
+                        "signers": verified.signers.iter().map(|s| &s.key_id).collect::<Vec<_>>(),
+                    }))?
+                );
+                Ok(())
+            }
+        },
+        Commands::Update(args) => {
+            eprintln!(
+                "[{SIMULATED_MARKER}] Processing disconnected update with LocalSoftwareEnclaveIdentityProvider, SimulatedAttestationProvider & FileAntiRollbackStore."
+            );
+            let store = TrustStore::load_from_path(&args.trust_store)?;
+            let runtime = SimulatedWorkloadRuntime;
+            let summary = update_for_local_enclave(
+                &args.capsule,
+                &args.enclave_dir,
+                &store,
+                args.enclave_id.as_deref(),
+                &runtime,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(())
+        }
+    }
+}

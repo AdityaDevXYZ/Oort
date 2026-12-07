@@ -1,0 +1,1818 @@
+//! End-to-end CLI integration test exercising `oort-pkg` and `oort-cp` binaries locally.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use tempfile::TempDir;
+
+fn oort_cp_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_oort-cp"))
+}
+
+fn oort_pkg_bin() -> PathBuf {
+    static PKG_BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    PKG_BIN
+        .get_or_init(|| {
+            let status = Command::new("cargo")
+                .args(["build", "-p", "oort-pkg", "--bin", "oort-pkg", "--offline"])
+                .status()
+                .expect("build oort-pkg");
+            assert!(
+                status.success(),
+                "cargo build -p oort-pkg --bin oort-pkg --offline must succeed"
+            );
+            let cp = oort_cp_bin();
+            let dir = cp.parent().expect("bin parent dir");
+            let pkg = dir.join(format!("oort-pkg{}", std::env::consts::EXE_SUFFIX));
+            if pkg.exists() {
+                return pkg;
+            }
+            // Fallback if CARGO_TARGET_DIR layout places deps separately.
+            PathBuf::from("oort-pkg")
+        })
+        .clone()
+}
+
+fn run_ok(bin: &Path, args: &[&str]) -> Output {
+    let out = Command::new(bin)
+        .args(args)
+        .output()
+        .expect("execute CLI binary");
+    assert!(
+        out.status.success(),
+        "command `{}` {:?} failed (code={:?}):\nstdout: {}\nstderr: {}",
+        bin.display(),
+        args,
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    out
+}
+
+#[test]
+fn cli_full_mvp_lifecycle_and_tamper_exit_codes() {
+    let pkg = oort_pkg_bin();
+    let cp = oort_cp_bin();
+
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let trust_store = root.join("trust-store.json");
+    let vendor_key = root.join("keys").join("vendor.json");
+    let ent_app_key = root.join("keys").join("ent-approval.json");
+    let ent_meter_key = root.join("keys").join("ent-metering.json");
+    let enclave_dir = root.join("enclave");
+
+    // Generate keys + populate offline TrustStore.
+    run_ok(
+        &pkg,
+        &[
+            "keygen",
+            "--key-id",
+            "v-key-1",
+            "--vendor-id",
+            "acme-ai",
+            "--out",
+            vendor_key.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "keygen",
+            "--key-id",
+            "e-app-1",
+            "--enterprise-id",
+            "ent-alpha",
+            "--role",
+            "approval",
+            "--out",
+            ent_app_key.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "keygen",
+            "--key-id",
+            "e-meter-1",
+            "--enterprise-id",
+            "ent-alpha",
+            "--role",
+            "metering",
+            "--out",
+            ent_meter_key.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+
+    // Prepare demo source v1.
+    let src_v1 = root.join("src-v1");
+    fs::create_dir_all(&src_v1).unwrap();
+    fs::write(src_v1.join("run.sh"), "#!/bin/sh\necho cli-demo-v1\n").unwrap();
+    fs::write(src_v1.join("config.json"), "{\"v\":\"0.1.0\"}").unwrap();
+
+    let cap_v1 = root.join("transfer").join("capsule-v1");
+    run_ok(
+        &pkg,
+        &[
+            "pack",
+            "--source",
+            src_v1.to_str().unwrap(),
+            "--out",
+            cap_v1.to_str().unwrap(),
+            "--app-id",
+            "demo-workload",
+            "--vendor-id",
+            "acme-ai",
+            "--version",
+            "0.1.0",
+            "--sequence",
+            "1",
+            "--entrypoint",
+            "run.sh",
+            "--key",
+            vendor_key.to_str().unwrap(),
+        ],
+    );
+
+    // Inspect & Verify offline via both CLIs.
+    let inspect_out = run_ok(&pkg, &["inspect", cap_v1.to_str().unwrap()]);
+    let inspect_json: serde_json::Value =
+        serde_json::from_slice(&inspect_out.stdout).expect("json");
+    let capsule_digest = inspect_json["manifest_digest"]
+        .as_str()
+        .expect("manifest_digest")
+        .to_string();
+
+    run_ok(
+        &cp,
+        &[
+            "verify",
+            cap_v1.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+
+    // Import, initialize enclave identity, approve, deploy.
+    run_ok(
+        &cp,
+        &[
+            "identity",
+            "init",
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--enterprise-id",
+            "ent-alpha",
+            "--enclave-id",
+            "ent-alpha",
+        ],
+    );
+    let pub_id_path = root.join("transfer").join("enclave-alpha.pub.json");
+    let show_out = run_ok(
+        &cp,
+        &[
+            "identity",
+            "show",
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--out",
+            pub_id_path.to_str().unwrap(),
+        ],
+    );
+    let show_json: serde_json::Value = serde_json::from_slice(&show_out.stdout).expect("json");
+    assert_eq!(show_json["identity"]["identity_generation"], 1);
+    assert!(show_json["identity"]["secret_seed_b64"].is_null());
+
+    let imp_out = run_ok(
+        &cp,
+        &[
+            "import",
+            cap_v1.to_str().unwrap(),
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    let imp_json: serde_json::Value = serde_json::from_slice(&imp_out.stdout).expect("json");
+    let imported_dir = imp_json["enclave_capsule_dir"].as_str().unwrap();
+
+    run_ok(
+        &cp,
+        &[
+            "approve",
+            imported_dir,
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--key",
+            ent_app_key.to_str().unwrap(),
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--note",
+            "CLI E2E approval",
+        ],
+    );
+
+    // Passing conflicting --enclave-id override on deploy must fail with exit code 2.
+    let override_deploy = Command::new(&cp)
+        .args([
+            "deploy",
+            &capsule_digest,
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--enclave-id",
+            "spoofed-enclave",
+        ])
+        .output()
+        .expect("run overridden deploy");
+    assert_eq!(override_deploy.status.code(), Some(2));
+
+    // Deploying directly from an unimported transfer path must fail with exit code 2.
+    let unimported_deploy = Command::new(&cp)
+        .args([
+            "deploy",
+            cap_v1.to_str().unwrap(),
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--enclave-id",
+            "ent-alpha",
+        ])
+        .output()
+        .expect("run unimported deploy");
+    assert_eq!(unimported_deploy.status.code(), Some(2));
+
+    let dep_out = run_ok(
+        &cp,
+        &[
+            "deploy",
+            &capsule_digest,
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--enclave-id",
+            "ent-alpha",
+        ],
+    );
+    let dep_stdout = String::from_utf8_lossy(&dep_out.stdout);
+    assert!(dep_stdout.contains("SIMULATED - NOT FOR PRODUCTION"));
+    assert!(dep_stdout.contains("cli-demo-v1"));
+
+    // Usage recover (clean no-op) + usage export + receipt verify via both CLIs.
+    let rec_out = run_ok(
+        &cp,
+        &[
+            "usage",
+            "recover",
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--vendor-id",
+            "acme-ai",
+            "--app-id",
+            "demo-workload",
+        ],
+    );
+    let rec_json: serde_json::Value = serde_json::from_slice(&rec_out.stdout).expect("json");
+    assert_eq!(rec_json["recovery"]["committed_sequence"], 1);
+    assert_eq!(rec_json["recovery"]["exported_sequence"], 0);
+
+    let receipt_path = root.join("transfer").join("receipt-1.dsse.json");
+    run_ok(
+        &cp,
+        &[
+            "usage",
+            "export",
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--vendor-id",
+            "acme-ai",
+            "--app-id",
+            "demo-workload",
+            "--enclave-id",
+            "ent-alpha",
+            "--key",
+            ent_meter_key.to_str().unwrap(),
+            "--out",
+            receipt_path.to_str().unwrap(),
+        ],
+    );
+
+    run_ok(
+        &pkg,
+        &[
+            "receipt",
+            "verify",
+            receipt_path.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--vendor-id",
+            "acme-ai",
+            "--capsule-digest",
+            &capsule_digest,
+            "--min-seq-start",
+            "1",
+        ],
+    );
+
+    // Prepare, approve, and apply v2 update.
+    let src_v2 = root.join("src-v2");
+    fs::create_dir_all(&src_v2).unwrap();
+    fs::write(src_v2.join("run.sh"), "#!/bin/sh\necho cli-demo-v2\n").unwrap();
+    fs::write(src_v2.join("config.json"), "{\"v\":\"0.2.0\"}").unwrap();
+    let cap_v2 = root.join("transfer").join("capsule-v2");
+    run_ok(
+        &pkg,
+        &[
+            "pack",
+            "--source",
+            src_v2.to_str().unwrap(),
+            "--out",
+            cap_v2.to_str().unwrap(),
+            "--app-id",
+            "demo-workload",
+            "--vendor-id",
+            "acme-ai",
+            "--version",
+            "0.2.0",
+            "--sequence",
+            "2",
+            "--entrypoint",
+            "run.sh",
+            "--key",
+            vendor_key.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "approve",
+            cap_v2.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--key",
+            ent_app_key.to_str().unwrap(),
+            "--target-identity",
+            pub_id_path.to_str().unwrap(),
+        ],
+    );
+    let upd_out = run_ok(
+        &cp,
+        &[
+            "update",
+            cap_v2.to_str().unwrap(),
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--enclave-id",
+            "ent-alpha",
+        ],
+    );
+    let upd_stdout = String::from_utf8_lossy(&upd_out.stdout);
+    assert!(upd_stdout.contains("cli-demo-v2"));
+
+    // Negative CLI check: packing a capsule requiring hardware attestation / network isolation /
+    // memory enforcement / prohibit-simulated fails closed when deploying to Phase 1 SimulatedWorkloadRuntime.
+    let cap_strict = root.join("transfer").join("capsule-strict");
+    run_ok(
+        &pkg,
+        &[
+            "pack",
+            "--source",
+            src_v2.to_str().unwrap(),
+            "--out",
+            cap_strict.to_str().unwrap(),
+            "--app-id",
+            "strict-workload",
+            "--vendor-id",
+            "acme-ai",
+            "--version",
+            "0.1.0",
+            "--sequence",
+            "1",
+            "--entrypoint",
+            "run.sh",
+            "--simulation-policy",
+            "prohibit-simulated",
+            "--requires-attestation",
+            "--network-isolated",
+            "--min-memory-mb",
+            "64",
+            "--key",
+            vendor_key.to_str().unwrap(),
+        ],
+    );
+    let strict_inspect = run_ok(&pkg, &["inspect", cap_strict.to_str().unwrap()]);
+    let strict_json: serde_json::Value =
+        serde_json::from_slice(&strict_inspect.stdout).expect("json");
+    let strict_digest = strict_json["manifest_digest"]
+        .as_str()
+        .expect("strict manifest_digest")
+        .to_string();
+
+    run_ok(
+        &cp,
+        &[
+            "approve",
+            cap_strict.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--key",
+            ent_app_key.to_str().unwrap(),
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "import",
+            cap_strict.to_str().unwrap(),
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    let strict_deploy = Command::new(&cp)
+        .args([
+            "deploy",
+            &strict_digest,
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--enclave-id",
+            "ent-alpha",
+        ])
+        .output()
+        .expect("run strict deploy");
+    assert!(!strict_deploy.status.success());
+
+    // Verify downgrade back to v1 fails with exit code 2.
+    let downgrade_out = Command::new(&cp)
+        .args([
+            "update",
+            imported_dir,
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--enclave-id",
+            "ent-alpha",
+        ])
+        .output()
+        .expect("run downgrade");
+    assert_eq!(downgrade_out.status.code(), Some(2));
+}
+
+#[test]
+fn cli_enclave_identity_binding_rotation_and_cross_enclave_rejection() {
+    let pkg = oort_pkg_bin();
+    let cp = oort_cp_bin();
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+
+    let trust_store = root.join("trust-store.json");
+    let vendor_key = root.join("keys").join("vendor.json");
+    let ent_app_key = root.join("keys").join("ent-approval.json");
+
+    run_ok(
+        &pkg,
+        &[
+            "keygen",
+            "--key-id",
+            "vk-10",
+            "--vendor-id",
+            "acme-10",
+            "--out",
+            vendor_key.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "keygen",
+            "--key-id",
+            "ek-10",
+            "--enterprise-id",
+            "ent-10",
+            "--role",
+            "approval",
+            "--out",
+            ent_app_key.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("run.sh"), "#!/bin/sh\necho audit-010-cli\n").unwrap();
+    let cap_a = root.join("transfer").join("cap-a");
+    let pack_out = run_ok(
+        &pkg,
+        &[
+            "pack",
+            "--source",
+            src.to_str().unwrap(),
+            "--out",
+            cap_a.to_str().unwrap(),
+            "--app-id",
+            "app-10",
+            "--vendor-id",
+            "acme-10",
+            "--version",
+            "1.0.0",
+            "--sequence",
+            "1",
+            "--entrypoint",
+            "run.sh",
+            "--key",
+            vendor_key.to_str().unwrap(),
+        ],
+    );
+    let pack_json: serde_json::Value = serde_json::from_slice(&pack_out.stdout).unwrap();
+    let capsule_digest = pack_json["capsule_digest"].as_str().unwrap().to_string();
+
+    let enclave_uninit = root.join("enclave-uninit");
+    let enclave_a = root.join("enclave-a");
+    let enclave_b = root.join("enclave-b");
+
+    // 1. Deploy on uninitialized enclave must fail with exit code 2 (never auto-initializes).
+    run_ok(
+        &cp,
+        &[
+            "import",
+            cap_a.to_str().unwrap(),
+            "--enclave-dir",
+            enclave_uninit.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    let missing_id_deploy = Command::new(&cp)
+        .args([
+            "deploy",
+            &capsule_digest,
+            "--enclave-dir",
+            enclave_uninit.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(missing_id_deploy.status.code(), Some(2));
+    assert!(!enclave_uninit.join("identity").exists());
+
+    // 2. Initialize Enclave A and Enclave B (even using the SAME human-readable enclave_id!).
+    run_ok(
+        &cp,
+        &[
+            "identity",
+            "init",
+            "--enclave-dir",
+            enclave_a.to_str().unwrap(),
+            "--enterprise-id",
+            "ent-10",
+            "--enclave-id",
+            "shared-enclave-name",
+        ],
+    );
+    // Repeated init must fail closed!
+    let reinit = Command::new(&cp)
+        .args([
+            "identity",
+            "init",
+            "--enclave-dir",
+            enclave_a.to_str().unwrap(),
+            "--enterprise-id",
+            "ent-10",
+            "--enclave-id",
+            "shared-enclave-name",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(reinit.status.code(), Some(2));
+
+    run_ok(
+        &cp,
+        &[
+            "identity",
+            "init",
+            "--enclave-dir",
+            enclave_b.to_str().unwrap(),
+            "--enterprise-id",
+            "ent-10",
+            "--enclave-id",
+            "shared-enclave-name",
+        ],
+    );
+
+    let pub_a = root.join("enclave-a.pub.json");
+    run_ok(
+        &cp,
+        &[
+            "identity",
+            "show",
+            "--enclave-dir",
+            enclave_a.to_str().unwrap(),
+            "--out",
+            pub_a.to_str().unwrap(),
+        ],
+    );
+
+    // 3. Approve capsule specifically for Enclave A via exported public identity.
+    run_ok(
+        &cp,
+        &[
+            "approve",
+            cap_a.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--key",
+            ent_app_key.to_str().unwrap(),
+            "--target-identity",
+            pub_a.to_str().unwrap(),
+        ],
+    );
+
+    // Import into BOTH Enclave A and Enclave B.
+    run_ok(
+        &cp,
+        &[
+            "import",
+            cap_a.to_str().unwrap(),
+            "--enclave-dir",
+            enclave_a.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "import",
+            cap_a.to_str().unwrap(),
+            "--enclave-dir",
+            enclave_b.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+
+    // Enclave A verifies with `--require-approval --enclave-dir`, Enclave B rejects!
+    run_ok(
+        &cp,
+        &[
+            "verify",
+            cap_a.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--require-approval",
+            "--enclave-dir",
+            enclave_a.to_str().unwrap(),
+        ],
+    );
+    let foreign_verify = Command::new(&cp)
+        .args([
+            "verify",
+            cap_a.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--require-approval",
+            "--enclave-dir",
+            enclave_b.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(foreign_verify.status.code(), Some(2));
+
+    // Deploying Enclave A's approved capsule on Enclave B fails with exit code 2!
+    let foreign_deploy = Command::new(&cp)
+        .args([
+            "deploy",
+            &capsule_digest,
+            "--enclave-dir",
+            enclave_b.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(foreign_deploy.status.code(), Some(2));
+
+    // Deploying on Enclave A without CLI override succeeds!
+    run_ok(
+        &cp,
+        &[
+            "deploy",
+            &capsule_digest,
+            "--enclave-dir",
+            enclave_a.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+
+    // 4. Rotate Enclave A identity: g1 approval fails until re-approved for g2!
+    let rot_out = run_ok(
+        &cp,
+        &[
+            "identity",
+            "rotate",
+            "--enclave-dir",
+            enclave_a.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--key",
+            ent_app_key.to_str().unwrap(),
+            "--reason",
+            "CLI rotation check",
+        ],
+    );
+    let rot_json: serde_json::Value = serde_json::from_slice(&rot_out.stdout).unwrap();
+    assert_eq!(rot_json["identity"]["identity_generation"], 2);
+
+    let stale_deploy = Command::new(&cp)
+        .args([
+            "deploy",
+            &capsule_digest,
+            "--enclave-dir",
+            enclave_a.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(stale_deploy.status.code(), Some(2));
+
+    let imp_a_cap = enclave_a
+        .join("capsules")
+        .join(capsule_digest.strip_prefix("sha256:").unwrap());
+    run_ok(
+        &cp,
+        &[
+            "approve",
+            imp_a_cap.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--key",
+            ent_app_key.to_str().unwrap(),
+            "--enclave-dir",
+            enclave_a.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "deploy",
+            &capsule_digest,
+            "--enclave-dir",
+            enclave_a.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+}
+
+#[test]
+fn cli_output_file_safety_strict_layout_and_umask_isolation() {
+    let pkg = oort_pkg_bin();
+    let cp = oort_cp_bin();
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+
+    let trust_store = root.join("trust-store.json");
+    let vendor_key = root.join("umask-keys").join("vendor.json");
+    let ent_app_key = root.join("umask-keys").join("ent-app.json");
+    let ent_mtr_key = root.join("umask-keys").join("ent-mtr.json");
+    let enclave_dir = root.join("enclave-011");
+
+    // 1. Even under permissive umask 000, private keygen & identity init enforce owner-only perms
+    // (0700 dirs, 0600 files), never emit secret seeds to stdout/stderr, and return exit code 2
+    // on KeyError / corrupt TrustStore without leaving orphaned keys.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let run_umask0 = |bin: &Path, args: &[&str]| -> Output {
+            let out = Command::new("sh")
+                .arg("-c")
+                .arg("umask 000 && exec \"$@\"")
+                .arg("--")
+                .arg(bin)
+                .args(args)
+                .output()
+                .expect("execute command with umask 000");
+            assert!(
+                out.status.success(),
+                "umask-000 cmd {:?} {:?} failed: {}",
+                bin,
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out
+        };
+
+        let vk_out = run_umask0(
+            &pkg,
+            &[
+                "keygen",
+                "--key-id",
+                "vk-011-cli",
+                "--vendor-id",
+                "acme-011",
+                "--out",
+                vendor_key.to_str().unwrap(),
+                "--trust-store",
+                trust_store.to_str().unwrap(),
+            ],
+        );
+        let ek_out = run_umask0(
+            &cp,
+            &[
+                "keygen",
+                "--key-id",
+                "ek-011-cli",
+                "--enterprise-id",
+                "ent-011",
+                "--role",
+                "approval",
+                "--out",
+                ent_app_key.to_str().unwrap(),
+                "--trust-store",
+                trust_store.to_str().unwrap(),
+            ],
+        );
+        run_umask0(
+            &cp,
+            &[
+                "keygen",
+                "--key-id",
+                "em-011-cli",
+                "--enterprise-id",
+                "ent-011",
+                "--role",
+                "metering",
+                "--out",
+                ent_mtr_key.to_str().unwrap(),
+                "--trust-store",
+                trust_store.to_str().unwrap(),
+            ],
+        );
+        run_umask0(
+            &cp,
+            &[
+                "identity",
+                "init",
+                "--enclave-dir",
+                enclave_dir.to_str().unwrap(),
+                "--enterprise-id",
+                "ent-011",
+                "--enclave-id",
+                "enc-011",
+            ],
+        );
+
+        assert_eq!(
+            fs::symlink_metadata(vendor_key.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(&vendor_key)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::symlink_metadata(
+                enclave_dir
+                    .join("identity")
+                    .join("enclave_identity.key.json")
+            )
+            .unwrap()
+            .permissions()
+            .mode()
+                & 0o777,
+            0o600
+        );
+
+        let vk_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&vendor_key).unwrap()).unwrap();
+        let secret_seed = vk_json["secret_seed_b64"].as_str().unwrap();
+        assert!(!String::from_utf8_lossy(&vk_out.stdout).contains(secret_seed));
+        assert!(!String::from_utf8_lossy(&vk_out.stderr).contains(secret_seed));
+        assert!(!String::from_utf8_lossy(&ek_out.stdout).contains(secret_seed));
+
+        // Corrupt key permission (0644) -> pack / approve / load returns controlled exit code 2
+        // without leaking secret seed material.
+        fs::set_permissions(&vendor_key, fs::Permissions::from_mode(0o644)).unwrap();
+        let tmp_src = root.join("src-perm");
+        fs::create_dir_all(&tmp_src).unwrap();
+        fs::write(tmp_src.join("a.txt"), b"x").unwrap();
+        let bad_perm_pack = Command::new(&pkg)
+            .args([
+                "pack",
+                "--source",
+                tmp_src.to_str().unwrap(),
+                "--out",
+                root.join("cap-perm-fail").to_str().unwrap(),
+                "--app-id",
+                "app-011",
+                "--vendor-id",
+                "acme-011",
+                "--version",
+                "1.0.0",
+                "--sequence",
+                "1",
+                "--key",
+                vendor_key.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(bad_perm_pack.status.code(), Some(2));
+        assert!(!String::from_utf8_lossy(&bad_perm_pack.stderr).contains(secret_seed));
+        fs::set_permissions(&vendor_key, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[cfg(not(unix))]
+    {
+        run_ok(
+            &pkg,
+            &[
+                "keygen",
+                "--key-id",
+                "vk-011-cli",
+                "--vendor-id",
+                "acme-011",
+                "--out",
+                vendor_key.to_str().unwrap(),
+                "--trust-store",
+                trust_store.to_str().unwrap(),
+            ],
+        );
+        run_ok(
+            &cp,
+            &[
+                "keygen",
+                "--key-id",
+                "ek-011-cli",
+                "--enterprise-id",
+                "ent-011",
+                "--role",
+                "approval",
+                "--out",
+                ent_app_key.to_str().unwrap(),
+                "--trust-store",
+                trust_store.to_str().unwrap(),
+            ],
+        );
+        run_ok(
+            &cp,
+            &[
+                "keygen",
+                "--key-id",
+                "em-011-cli",
+                "--enterprise-id",
+                "ent-011",
+                "--role",
+                "metering",
+                "--out",
+                ent_mtr_key.to_str().unwrap(),
+                "--trust-store",
+                trust_store.to_str().unwrap(),
+            ],
+        );
+        run_ok(
+            &cp,
+            &[
+                "identity",
+                "init",
+                "--enclave-dir",
+                enclave_dir.to_str().unwrap(),
+                "--enterprise-id",
+                "ent-011",
+                "--enclave-id",
+                "enc-011",
+            ],
+        );
+    }
+
+    // 2. keygen with failing --trust-store fails with exit code 2 without creating --out key.
+    let bad_ts = root.join("bad-ts.json");
+    fs::write(&bad_ts, b"{corrupt").unwrap();
+    let orphan_out = root.join("orphan-keys").join("never-created.json");
+    let bad_keygen = Command::new(&cp)
+        .args([
+            "keygen",
+            "--key-id",
+            "ek-bad",
+            "--enterprise-id",
+            "ent-011",
+            "--role",
+            "approval",
+            "--out",
+            orphan_out.to_str().unwrap(),
+            "--trust-store",
+            bad_ts.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_keygen.status.code(), Some(2));
+    assert!(!orphan_out.exists());
+
+    // 3. `identity show --out` defaults to no-clobber (exit code 2) and supports `--overwrite`.
+    let pub_out = root.join("pub-export.json");
+    fs::write(&pub_out, b"do-not-clobber").unwrap();
+    let clobber_show = Command::new(&cp)
+        .args([
+            "identity",
+            "show",
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--out",
+            pub_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(clobber_show.status.code(), Some(2));
+    assert_eq!(fs::read(&pub_out).unwrap(), b"do-not-clobber");
+
+    let show_ok = run_ok(
+        &cp,
+        &[
+            "identity",
+            "show",
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--out",
+            pub_out.to_str().unwrap(),
+            "--overwrite",
+        ],
+    );
+    let show_stdout = String::from_utf8_lossy(&show_ok.stdout);
+    let priv_raw: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            enclave_dir
+                .join("identity")
+                .join("enclave_identity.key.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!show_stdout.contains(priv_raw["secret_seed_b64"].as_str().unwrap()));
+    assert!(!fs::read_to_string(&pub_out)
+        .unwrap()
+        .contains("secret_seed_b64"));
+
+    // 4. `usage recover` on missing enclave_dir or bad vendor_id fails without creating dirs.
+    let missing_enclave = root.join("missing-enclave");
+    let rec_missing = Command::new(&cp)
+        .args([
+            "usage",
+            "recover",
+            "--enclave-dir",
+            missing_enclave.to_str().unwrap(),
+            "--vendor-id",
+            "acme-011",
+            "--app-id",
+            "app-011",
+        ])
+        .output()
+        .unwrap();
+    assert!(!rec_missing.status.success());
+    assert!(!missing_enclave.exists());
+
+    let rec_bad_id = Command::new(&cp)
+        .args([
+            "usage",
+            "recover",
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--vendor-id",
+            "bad/vendor",
+            "--app-id",
+            "app-011",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(rec_bad_id.status.code(), Some(2));
+
+    // 5. Pack valid capsule, then verify inspect & verify both reject extra root entry,
+    // malformed DSSE, symlinked inspect path, and non-regular FIFOs without leaving partial import dirs.
+    let src_dir = root.join("src-011");
+    fs::create_dir_all(src_dir.join("bin")).unwrap();
+    fs::write(src_dir.join("bin").join("run.sh"), "#!/bin/sh\necho ok\n").unwrap();
+    let cap_dir = root.join("cap-011");
+    run_ok(
+        &pkg,
+        &[
+            "pack",
+            "--source",
+            src_dir.to_str().unwrap(),
+            "--out",
+            cap_dir.to_str().unwrap(),
+            "--app-id",
+            "app-011",
+            "--vendor-id",
+            "acme-011",
+            "--version",
+            "1.0.0",
+            "--sequence",
+            "1",
+            "--entrypoint",
+            "bin/run.sh",
+            "--key",
+            vendor_key.to_str().unwrap(),
+        ],
+    );
+
+    let bad_cap = root.join("cap-011-extra-root");
+    let cp_rc = Command::new("cp")
+        .args(["-r", cap_dir.to_str().unwrap(), bad_cap.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(cp_rc.success());
+    fs::write(bad_cap.join("unexpected-root.txt"), b"evil").unwrap();
+
+    for cli_bin in [&pkg, &cp] {
+        let insp_fail = Command::new(cli_bin)
+            .args(["inspect", bad_cap.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(insp_fail.status.code(), Some(2));
+
+        let ver_fail = Command::new(cli_bin)
+            .args([
+                "verify",
+                bad_cap.to_str().unwrap(),
+                "--trust-store",
+                trust_store.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(ver_fail.status.code(), Some(2));
+    }
+
+    // Importing malformed capsule into a fresh enclave dir must not leave anti_rollback/ behind.
+    let fresh_enclave = root.join("fresh-enclave-no-dir");
+    let imp_fail = Command::new(&cp)
+        .args([
+            "import",
+            bad_cap.to_str().unwrap(),
+            "--enclave-dir",
+            fresh_enclave.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(imp_fail.status.code(), Some(2));
+    assert!(!fresh_enclave.exists());
+
+    // Unix FIFO & symlink inspect tests (ensuring no blocking and controlled exit code 2).
+    #[cfg(unix)]
+    {
+        let fifo_path = root.join("fifo-node");
+        let mk = Command::new("mkfifo").arg(&fifo_path).status().unwrap();
+        assert!(mk.success());
+        for cli_bin in [&pkg, &cp] {
+            let fifo_insp = Command::new(cli_bin)
+                .args(["inspect", fifo_path.to_str().unwrap()])
+                .output()
+                .unwrap();
+            assert_eq!(fifo_insp.status.code(), Some(2));
+        }
+
+        let sym_cap = root.join("sym-cap-dir");
+        std::os::unix::fs::symlink(&cap_dir, &sym_cap).unwrap();
+        let sym_insp = Command::new(&pkg)
+            .args(["inspect", sym_cap.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(sym_insp.status.code(), Some(2));
+    }
+}
+
+#[test]
+fn cli_multiprocess_locks_prevent_races_and_interleaving() {
+    let pkg = oort_pkg_bin();
+    let cp = oort_cp_bin();
+
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let trust_store = root.join("trust-store.json");
+    let keys_dir = root.join("keys");
+    let enclave_dir = root.join("enclave");
+
+    // 1. Concurrent TrustStore RMW across oort-pkg + oort-cp keygen processes.
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+    let mut handles = Vec::new();
+    for i in 0..3 {
+        let b = std::sync::Arc::clone(&barrier);
+        let bin = pkg.clone();
+        let out_k = keys_dir.join(format!("pkg-{i}.json"));
+        let ts = trust_store.clone();
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            Command::new(bin)
+                .args([
+                    "keygen",
+                    "--key-id",
+                    &format!("pkg-k-{i}"),
+                    "--vendor-id",
+                    "acme-cli-012",
+                    "--out",
+                    out_k.to_str().unwrap(),
+                    "--trust-store",
+                    ts.to_str().unwrap(),
+                ])
+                .output()
+                .expect("spawn pkg keygen")
+        }));
+    }
+    for i in 0..3 {
+        let b = std::sync::Arc::clone(&barrier);
+        let bin = cp.clone();
+        let out_k = keys_dir.join(format!("cp-{i}.json"));
+        let ts = trust_store.clone();
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            Command::new(bin)
+                .args([
+                    "keygen",
+                    "--key-id",
+                    &format!("cp-k-{i}"),
+                    "--enterprise-id",
+                    "ent-cli-012",
+                    "--role",
+                    "approval",
+                    "--out",
+                    out_k.to_str().unwrap(),
+                    "--trust-store",
+                    ts.to_str().unwrap(),
+                ])
+                .output()
+                .expect("spawn cp keygen")
+        }));
+    }
+    for h in handles {
+        let out = h.join().expect("join keygen");
+        assert!(
+            out.status.success(),
+            "concurrent keygen failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let ts_raw = fs::read_to_string(&trust_store).expect("read ts");
+    let ts_json: serde_json::Value = serde_json::from_str(&ts_raw).expect("parse ts json");
+    assert_eq!(ts_json["keys"].as_array().expect("keys array").len(), 6);
+
+    // Add primary signing keys used for the remaining workflow.
+    let vendor_key = keys_dir.join("vendor.json");
+    let ent_app_key = keys_dir.join("ent-app.json");
+    let ent_meter_key = keys_dir.join("ent-meter.json");
+    run_ok(
+        &pkg,
+        &[
+            "keygen",
+            "--key-id",
+            "v-main",
+            "--vendor-id",
+            "acme-cli-012",
+            "--out",
+            vendor_key.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "keygen",
+            "--key-id",
+            "e-app-main",
+            "--enterprise-id",
+            "ent-cli-012",
+            "--role",
+            "approval",
+            "--out",
+            ent_app_key.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "keygen",
+            "--key-id",
+            "e-meter-main",
+            "--enterprise-id",
+            "ent-cli-012",
+            "--role",
+            "metering",
+            "--out",
+            ent_meter_key.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+
+    // 2. Concurrent `identity init`: exactly 1 succeeds, 3 fail cleanly with exit code 2.
+    let init_barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let mut init_handles = Vec::new();
+    for _ in 0..4 {
+        let b = std::sync::Arc::clone(&init_barrier);
+        let bin = cp.clone();
+        let enc = enclave_dir.clone();
+        init_handles.push(std::thread::spawn(move || {
+            b.wait();
+            Command::new(bin)
+                .args([
+                    "identity",
+                    "init",
+                    "--enclave-dir",
+                    enc.to_str().unwrap(),
+                    "--enterprise-id",
+                    "ent-cli-012",
+                    "--enclave-id",
+                    "enc-cli-012",
+                ])
+                .output()
+                .expect("spawn identity init")
+        }));
+    }
+    let mut init_ok = 0usize;
+    let mut init_err = 0usize;
+    for h in init_handles {
+        let out = h.join().expect("join init");
+        if out.status.success() {
+            init_ok += 1;
+        } else {
+            assert_eq!(out.status.code(), Some(2));
+            init_err += 1;
+        }
+    }
+    assert_eq!(init_ok, 1);
+    assert_eq!(init_err, 3);
+
+    // 3. Concurrent `identity rotate` + `identity show`.
+    let rot_barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+    let mut rot_handles = Vec::new();
+    for i in 0..3 {
+        let b = std::sync::Arc::clone(&rot_barrier);
+        let bin = cp.clone();
+        let enc = enclave_dir.clone();
+        let ts = trust_store.clone();
+        let k = ent_app_key.clone();
+        rot_handles.push(std::thread::spawn(move || {
+            b.wait();
+            (
+                true,
+                Command::new(bin)
+                    .args([
+                        "identity",
+                        "rotate",
+                        "--enclave-dir",
+                        enc.to_str().unwrap(),
+                        "--trust-store",
+                        ts.to_str().unwrap(),
+                        "--key",
+                        k.to_str().unwrap(),
+                        "--reason",
+                        &format!("cli-rot-{i}"),
+                    ])
+                    .output()
+                    .expect("spawn rotate"),
+            )
+        }));
+    }
+    for _ in 0..3 {
+        let b = std::sync::Arc::clone(&rot_barrier);
+        let bin = cp.clone();
+        let enc = enclave_dir.clone();
+        rot_handles.push(std::thread::spawn(move || {
+            b.wait();
+            (
+                false,
+                Command::new(bin)
+                    .args(["identity", "show", "--enclave-dir", enc.to_str().unwrap()])
+                    .output()
+                    .expect("spawn show"),
+            )
+        }));
+    }
+    for h in rot_handles {
+        let (is_rot, out) = h.join().expect("join rotate/show");
+        assert!(
+            out.status.success(),
+            "rotate/show ({is_rot}) failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid json");
+        let gen_num = parsed["identity"]["identity_generation"]
+            .as_u64()
+            .expect("gen u64");
+        assert!((1..=4).contains(&gen_num));
+    }
+    let show_final = run_ok(
+        &cp,
+        &[
+            "identity",
+            "show",
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+        ],
+    );
+    let show_final_json: serde_json::Value = serde_json::from_slice(&show_final.stdout).unwrap();
+    assert_eq!(show_final_json["identity"]["identity_generation"], 4);
+
+    // Prepare v1 (seq=1) and v2 (seq=2) approved capsules bound to gen=4 enclave identity.
+    let src_v1 = root.join("src-cli-v1");
+    fs::create_dir_all(&src_v1).unwrap();
+    fs::write(src_v1.join("run.sh"), "#!/bin/sh\necho cli-mp-v1\n").unwrap();
+    let cap_v1 = root.join("transfer").join("cap-v1");
+    run_ok(
+        &pkg,
+        &[
+            "pack",
+            "--source",
+            src_v1.to_str().unwrap(),
+            "--out",
+            cap_v1.to_str().unwrap(),
+            "--app-id",
+            "app-cli-012",
+            "--vendor-id",
+            "acme-cli-012",
+            "--version",
+            "1.0.0",
+            "--sequence",
+            "1",
+            "--entrypoint",
+            "run.sh",
+            "--key",
+            vendor_key.to_str().unwrap(),
+        ],
+    );
+    let dig_v1: String = serde_json::from_slice::<serde_json::Value>(
+        &run_ok(&pkg, &["inspect", cap_v1.to_str().unwrap()]).stdout,
+    )
+    .unwrap()["manifest_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run_ok(
+        &cp,
+        &[
+            "approve",
+            cap_v1.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--key",
+            ent_app_key.to_str().unwrap(),
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+        ],
+    );
+
+    let src_v2 = root.join("src-cli-v2");
+    fs::create_dir_all(&src_v2).unwrap();
+    fs::write(src_v2.join("run.sh"), "#!/bin/sh\necho cli-mp-v2\n").unwrap();
+    let cap_v2 = root.join("transfer").join("cap-v2");
+    run_ok(
+        &pkg,
+        &[
+            "pack",
+            "--source",
+            src_v2.to_str().unwrap(),
+            "--out",
+            cap_v2.to_str().unwrap(),
+            "--app-id",
+            "app-cli-012",
+            "--vendor-id",
+            "acme-cli-012",
+            "--version",
+            "2.0.0",
+            "--sequence",
+            "2",
+            "--entrypoint",
+            "run.sh",
+            "--key",
+            vendor_key.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "approve",
+            cap_v2.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--key",
+            ent_app_key.to_str().unwrap(),
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+        ],
+    );
+
+    // 4. Concurrent `oort-cp import` processes for v1 & v2.
+    let imp_barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
+    let mut imp_handles = Vec::new();
+    for i in 0..5 {
+        let b = std::sync::Arc::clone(&imp_barrier);
+        let bin = cp.clone();
+        let cap = if i < 3 {
+            cap_v1.clone()
+        } else {
+            cap_v2.clone()
+        };
+        let enc = enclave_dir.clone();
+        let ts = trust_store.clone();
+        imp_handles.push(std::thread::spawn(move || {
+            b.wait();
+            Command::new(bin)
+                .args([
+                    "import",
+                    cap.to_str().unwrap(),
+                    "--enclave-dir",
+                    enc.to_str().unwrap(),
+                    "--trust-store",
+                    ts.to_str().unwrap(),
+                ])
+                .output()
+                .expect("spawn import")
+        }));
+    }
+    for h in imp_handles {
+        let out = h.join().expect("join import");
+        assert!(
+            out.status.success(),
+            "concurrent import failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 5. Concurrent `oort-cp deploy` processes serialize cleanly and advance metered ledger to seq=4.
+    let dep_barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let mut dep_handles = Vec::new();
+    for _ in 0..4 {
+        let b = std::sync::Arc::clone(&dep_barrier);
+        let bin = cp.clone();
+        let dig = dig_v1.clone();
+        let enc = enclave_dir.clone();
+        let ts = trust_store.clone();
+        dep_handles.push(std::thread::spawn(move || {
+            b.wait();
+            Command::new(bin)
+                .args([
+                    "deploy",
+                    &dig,
+                    "--enclave-dir",
+                    enc.to_str().unwrap(),
+                    "--trust-store",
+                    ts.to_str().unwrap(),
+                    "--enclave-id",
+                    "enc-cli-012",
+                ])
+                .output()
+                .expect("spawn deploy")
+        }));
+    }
+    for h in dep_handles {
+        let out = h.join().expect("join deploy");
+        assert!(
+            out.status.success(),
+            "concurrent deploy failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 6. Concurrent `usage export` + `usage recover`: exactly one exporter wins seqs 1..=4, others fail cleanly.
+    let exp_barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let mut exp_handles = Vec::new();
+    for i in 0..3 {
+        let b = std::sync::Arc::clone(&exp_barrier);
+        let bin = cp.clone();
+        let enc = enclave_dir.clone();
+        let k = ent_meter_key.clone();
+        let out_p = root
+            .join("transfer")
+            .join(format!("receipt-race-{i}.dsse.json"));
+        exp_handles.push(std::thread::spawn(move || {
+            b.wait();
+            (
+                true,
+                Command::new(bin)
+                    .args([
+                        "usage",
+                        "export",
+                        "--enclave-dir",
+                        enc.to_str().unwrap(),
+                        "--vendor-id",
+                        "acme-cli-012",
+                        "--app-id",
+                        "app-cli-012",
+                        "--enclave-id",
+                        "enc-cli-012",
+                        "--key",
+                        k.to_str().unwrap(),
+                        "--out",
+                        out_p.to_str().unwrap(),
+                    ])
+                    .output()
+                    .expect("spawn export"),
+            )
+        }));
+    }
+    {
+        let b = std::sync::Arc::clone(&exp_barrier);
+        let bin = cp.clone();
+        let enc = enclave_dir.clone();
+        exp_handles.push(std::thread::spawn(move || {
+            b.wait();
+            (
+                false,
+                Command::new(bin)
+                    .args([
+                        "usage",
+                        "recover",
+                        "--enclave-dir",
+                        enc.to_str().unwrap(),
+                        "--vendor-id",
+                        "acme-cli-012",
+                        "--app-id",
+                        "app-cli-012",
+                    ])
+                    .output()
+                    .expect("spawn recover"),
+            )
+        }));
+    }
+    let mut exp_wins = 0usize;
+    for h in exp_handles {
+        let (is_export, out) = h.join().expect("join export/recover");
+        if is_export {
+            if out.status.success() {
+                exp_wins += 1;
+            } else {
+                assert_eq!(out.status.code(), Some(2));
+            }
+        } else {
+            assert!(
+                out.status.success(),
+                "concurrent usage recover failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    assert_eq!(exp_wins, 1);
+
+    let post_rec = run_ok(
+        &cp,
+        &[
+            "usage",
+            "recover",
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--vendor-id",
+            "acme-cli-012",
+            "--app-id",
+            "app-cli-012",
+        ],
+    );
+    let post_rec_json: serde_json::Value = serde_json::from_slice(&post_rec.stdout).unwrap();
+    assert_eq!(post_rec_json["recovery"]["committed_sequence"], 4);
+    assert_eq!(post_rec_json["recovery"]["exported_sequence"], 4);
+
+    // 7. Concurrent `update` (v2) processes + post-update downgrade rejection + deterministic `OORT_LOCK_TIMEOUT_MS` exit code 1.
+    let upd_barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut upd_handles = Vec::new();
+    for _ in 0..2 {
+        let b = std::sync::Arc::clone(&upd_barrier);
+        let bin = cp.clone();
+        let c = cap_v2.clone();
+        let enc = enclave_dir.clone();
+        let ts = trust_store.clone();
+        upd_handles.push(std::thread::spawn(move || {
+            b.wait();
+            Command::new(bin)
+                .args([
+                    "update",
+                    c.to_str().unwrap(),
+                    "--enclave-dir",
+                    enc.to_str().unwrap(),
+                    "--trust-store",
+                    ts.to_str().unwrap(),
+                    "--enclave-id",
+                    "enc-cli-012",
+                ])
+                .output()
+                .expect("spawn update")
+        }));
+    }
+    let mut upd_ok = 0usize;
+    let mut upd_err = 0usize;
+    for h in upd_handles {
+        let out = h.join().expect("join update");
+        if out.status.success() {
+            upd_ok += 1;
+        } else {
+            assert_eq!(out.status.code(), Some(2));
+            let err_s = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err_s.contains("downgrade or replay rejected"),
+                "unexpected concurrent update stderr: {err_s}"
+            );
+            upd_err += 1;
+        }
+    }
+    assert_eq!(upd_ok, 1);
+    assert_eq!(upd_err, 1);
+    let downgrade_deploy = Command::new(&cp)
+        .args([
+            "deploy",
+            &dig_v1,
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--enclave-id",
+            "enc-cli-012",
+        ])
+        .output()
+        .expect("spawn downgrade deploy");
+    assert_eq!(downgrade_deploy.status.code(), Some(2));
+
+    let dig_v2: String = serde_json::from_slice::<serde_json::Value>(
+        &run_ok(&pkg, &["inspect", cap_v2.to_str().unwrap()]).stdout,
+    )
+    .unwrap()["manifest_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Hold enclave lock in-process while spawning `oort-cp deploy` with short timeout -> exit code 1.
+    let held_guard = nsep_core::lock::acquire_enclave_lock(
+        &enclave_dir,
+        nsep_core::lock::LockMode::Exclusive,
+        nsep_core::lock::LockWait::NonBlocking,
+    )
+    .expect("acquire enclave lock in test");
+    let blocked_deploy = Command::new(&cp)
+        .env(nsep_core::lock::ENV_LOCK_TIMEOUT_MS, "50")
+        .args([
+            "deploy",
+            &dig_v2,
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--enclave-id",
+            "enc-cli-012",
+        ])
+        .output()
+        .expect("spawn blocked deploy");
+    assert_eq!(blocked_deploy.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&blocked_deploy.stderr).contains("lock error"),
+        "expected lock error stderr, got: {}",
+        String::from_utf8_lossy(&blocked_deploy.stderr)
+    );
+    drop(held_guard);
+
+    // After releasing the lock, deploying v2 succeeds cleanly.
+    run_ok(
+        &cp,
+        &[
+            "deploy",
+            &dig_v2,
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--enclave-id",
+            "enc-cli-012",
+        ],
+    );
+}
