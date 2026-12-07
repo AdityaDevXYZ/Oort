@@ -223,6 +223,36 @@ impl Default for TrustStore {
     }
 }
 
+/// Validated [`TrustStore`] snapshot paired with a live Level-0 `Shared` `TsLock` guard.
+///
+/// Keeping this guard alive prevents concurrent [`TrustStore::update_at_path`] writers from
+/// mutating on-disk keys until the guarded operation finishes (`TsLock(0) -> L1(1) -> L2(2) -> L3(3)`).
+#[derive(Debug)]
+pub struct LockedTrustStore {
+    store: TrustStore,
+    _guard: Option<TrustStoreLockGuard>,
+}
+
+impl LockedTrustStore {
+    /// Borrows the validated [`TrustStore`] protected by this read lock.
+    pub fn store(&self) -> &TrustStore {
+        &self.store
+    }
+
+    /// Consumes the lock guard and returns the owned [`TrustStore`] snapshot.
+    pub fn into_inner(self) -> TrustStore {
+        self.store
+    }
+}
+
+impl std::ops::Deref for LockedTrustStore {
+    type Target = TrustStore;
+
+    fn deref(&self) -> &Self::Target {
+        &self.store
+    }
+}
+
 impl TrustStore {
     /// Creates an empty offline `TrustStore` with default NECTRRA protocol identity.
     pub fn new() -> Self {
@@ -316,26 +346,35 @@ impl TrustStore {
         Self::load_from_path_with_limits(path, &ResourceLimits::default())
     }
 
-    /// Loads and centrally validates a `TrustStore` from a JSON file cleanly within `limits`
-    /// under a shared OS advisory lock (when the lock exists or directory is writable).
-    pub fn load_from_path_with_limits(path: &Path, limits: &ResourceLimits) -> Result<Self> {
+    /// Loads and validates a `TrustStore` while returning an RAII [`LockedTrustStore`] guard that
+    /// holds the Level-0 `Shared` `TsLock` continuously until dropped.
+    ///
+    /// Keeping this guard alive across enclave operations (`TsLock(0) -> L1(1) -> L2(2) -> L3(3)`)
+    /// prevents concurrent `TrustStore` updates from invalidating an in-flight snapshot.
+    pub fn open_locked(path: &Path) -> Result<LockedTrustStore> {
+        Self::open_locked_with_limits(path, &ResourceLimits::default())
+    }
+
+    /// Bounded variant of [`Self::open_locked`].
+    pub fn open_locked_with_limits(
+        path: &Path,
+        limits: &ResourceLimits,
+    ) -> Result<LockedTrustStore> {
         limits.validate()?;
         validate_output_target_and_ancestors_nofollow(path)?;
         match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // If a writer has created the companion lock file concurrently while creating
-                // this store for the first time, synchronize under the Shared lock before reading.
                 let lock_path = trust_store_lock_path(path)?;
-                match std::fs::symlink_metadata(&lock_path) {
-                    Ok(_) => {
-                        let _lock = acquire_trust_store_read_lock(path, default_lock_wait())?;
-                        return Self::load_from_path_unlocked_inner(path, limits);
-                    }
-                    Err(le) if le.kind() == std::io::ErrorKind::NotFound => {
-                        return Self::load_from_path_unlocked_inner(path, limits);
-                    }
+                let guard = match std::fs::symlink_metadata(&lock_path) {
+                    Ok(_) => acquire_trust_store_read_lock(path, default_lock_wait())?,
+                    Err(le) if le.kind() == std::io::ErrorKind::NotFound => None,
                     Err(le) => return Err(NsepError::Io(le)),
-                }
+                };
+                let store = Self::load_from_path_unlocked_inner(path, limits)?;
+                return Ok(LockedTrustStore {
+                    store,
+                    _guard: guard,
+                });
             }
             Err(e) => return Err(NsepError::Io(e)),
             Ok(meta) => {
@@ -347,8 +386,18 @@ impl TrustStore {
                 }
             }
         }
-        let _lock = acquire_trust_store_read_lock(path, default_lock_wait())?;
-        Self::load_from_path_unlocked_inner(path, limits)
+        let guard = acquire_trust_store_read_lock(path, default_lock_wait())?;
+        let store = Self::load_from_path_unlocked_inner(path, limits)?;
+        Ok(LockedTrustStore {
+            store,
+            _guard: guard,
+        })
+    }
+
+    /// Loads and centrally validates a `TrustStore` from a JSON file cleanly within `limits`
+    /// under a shared OS advisory lock (when the lock exists or directory is writable).
+    pub fn load_from_path_with_limits(path: &Path, limits: &ResourceLimits) -> Result<Self> {
+        Ok(Self::open_locked_with_limits(path, limits)?.into_inner())
     }
 
     pub(crate) fn load_from_path_locked(
@@ -387,30 +436,6 @@ impl TrustStore {
                     )));
                 }
                 Self::load_from_path_locked(lock, path, &ResourceLimits::default())
-            }
-        }
-    }
-
-    /// Loads an existing offline `TrustStore` if `path` exists as a regular file, or returns a
-    /// fresh empty `TrustStore` if `path` does not exist yet (validating parent directory and
-    /// rejecting symlinks or non-regular objects without following `Path::exists()`).
-    ///
-    /// For concurrent cross-process read-modify-write updates, prefer [`Self::update_at_path`] or
-    /// [`crate::providers::LocalSoftwareKeyProvider::generate_to_path_with_trust_store`], which
-    /// hold an exclusive advisory lock across both read and write.
-    pub fn load_or_init_for_update(path: &Path) -> Result<Self> {
-        validate_output_target_and_ancestors_nofollow(path)?;
-        match std::fs::symlink_metadata(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::new()),
-            Err(e) => Err(NsepError::Io(e)),
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Err(NsepError::UnsafePath(format!(
-                        "TrustStore path `{}` must be a regular non-symlink file",
-                        path.display()
-                    )));
-                }
-                Self::load_from_path(path)
             }
         }
     }

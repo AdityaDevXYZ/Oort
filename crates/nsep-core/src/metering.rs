@@ -17,14 +17,14 @@ use serde::{Deserialize, Serialize};
 use crate::cbor::{from_canonical_cbor, sha256_hex, sha256_prefixed, to_canonical_cbor};
 use crate::error::{NsepError, Result};
 use crate::fs_safe::{
-    ensure_dir_nofollow, ensure_dir_tree_nofollow, ensure_private_dir_nofollow,
-    open_or_create_append_file_nofollow, open_regular_file_path_nofollow,
-    open_regular_file_rw_nofollow, read_bounded_regular_file_nofollow,
-    read_optional_bounded_regular_file_nofollow, stream_copy_regular_to_atomic_replace_nofollow,
-    sync_dir_nofollow, validate_new_dir_output_path_syntax,
-    validate_output_target_and_ancestors_nofollow, validate_regular_file_path_syntax,
-    write_atomic_noclobber_nofollow, write_atomic_replace_nofollow, write_public_export_nofollow,
-    BoundedReadKind,
+    check_no_intermediate_user_symlinks, ensure_dir_nofollow, ensure_dir_tree_nofollow,
+    ensure_private_dir_nofollow, open_or_create_append_file_nofollow,
+    open_regular_file_path_nofollow, open_regular_file_rw_nofollow, path_parent_or_dot,
+    read_bounded_regular_file_nofollow, read_optional_bounded_regular_file_nofollow,
+    stream_copy_regular_to_atomic_replace_nofollow, sync_dir_nofollow,
+    validate_new_dir_output_path_syntax, validate_output_target_and_ancestors_nofollow,
+    validate_regular_file_path_syntax, write_atomic_noclobber_nofollow,
+    write_atomic_replace_nofollow, write_public_export_nofollow, BoundedReadKind,
 };
 use crate::limits::ResourceLimits;
 use crate::lock::{
@@ -519,6 +519,7 @@ pub struct UsageLedger {
     expected_scope: Option<(String, String)>,
     meta_path: Option<PathBuf>,
     enclave_root: Option<PathBuf>,
+    read_only: bool,
 }
 
 /// Summary of crash recovery actions performed for an application-scoped metering store.
@@ -591,12 +592,15 @@ struct PendingExportTx {
 }
 
 #[cfg(test)]
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RecordFaultPoint {
     BeforePendingRecordWrite,
     AfterPendingRecordBeforeAppend,
+    PauseAfterPendingBeforeAppend,
     PartialLedgerAppendNoNewline,
     AfterLedgerAppendBeforeAdvanceState,
+    PauseAfterLedgerAppendBeforeAdvanceState,
     AfterAdvanceStateBeforeDeletePendingRecord,
 }
 
@@ -644,22 +648,79 @@ struct RecordEventInput<'a> {
     units: u64,
 }
 
-impl UsageLedger {
-    /// Opens or creates a usage ledger at an explicit file `path`.
-    pub fn new(path: impl Into<PathBuf>) -> Result<Self> {
-        let path = path.into();
-        validate_regular_file_path_syntax(&path)?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                ensure_dir_tree_nofollow(parent, false)?;
-                ensure_dir_nofollow(parent)?;
+fn reject_enclave_storage_path(path: &Path) -> Result<()> {
+    for comp in path.components() {
+        if let std::path::Component::Normal(os) = comp {
+            if let Some(s) = os.to_str() {
+                if matches!(
+                    s,
+                    "metering"
+                        | "anti_rollback"
+                        | "identity"
+                        | "deployments"
+                        | "capsules"
+                        | "staging"
+                        | ".locks"
+                ) {
+                    return Err(NsepError::UnsafePath(format!(
+                        "standalone read-only ledger path `{}` must not reside inside enclave component `{s}`",
+                        path.display()
+                    )));
+                }
             }
         }
+    }
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        if dir.join(".locks").join("enclave.lock").exists()
+            || (dir.join("metering").is_dir() && dir.join("anti_rollback").is_dir())
+            || (dir.join("identity").is_dir() && dir.join("anti_rollback").is_dir())
+            || dir.join("metering").join("ledgers").is_dir()
+        {
+            return Err(NsepError::UnsafePath(format!(
+                "standalone read-only ledger path `{}` must not target files inside enclave workspace `{}`",
+                path.display(),
+                dir.display()
+            )));
+        }
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
+impl UsageLedger {
+    /// Internal constructor for legacy migration inspection of unscoped ledger paths.
+    pub(crate) fn open_unscoped_internal(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        validate_regular_file_path_syntax(&path)?;
         Ok(Self {
             path,
             expected_scope: None,
             meta_path: None,
             enclave_root: None,
+            read_only: false,
+        })
+    }
+
+    /// Opens an existing standalone (non-enclave) ledger file strictly for read-only verification.
+    ///
+    /// Refuses paths targeting any enclave storage tree or directory and refuses mutation
+    /// operations (`record_event`, `export_signed_receipt`).
+    pub fn open_standalone_readonly(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        validate_regular_file_path_syntax(&path)?;
+        check_no_intermediate_user_symlinks(path_parent_or_dot(&path))?;
+        reject_enclave_storage_path(&path)?;
+        let _file = open_regular_file_path_nofollow(&path)?;
+        Ok(Self {
+            path,
+            expected_scope: None,
+            meta_path: None,
+            enclave_root: None,
+            read_only: true,
         })
     }
 
@@ -722,6 +783,7 @@ impl UsageLedger {
             expected_scope: Some((vendor_id.to_string(), application_id.to_string())),
             meta_path: Some(meta_path),
             enclave_root: Some(enclave_dir.to_path_buf()),
+            read_only: false,
         };
         ledger.validate_meta_if_present(&ResourceLimits::default())?;
         Ok(ledger)
@@ -1323,7 +1385,8 @@ impl UsageLedger {
     }
 
     /// Appends a new synthetic usage event using [`ResourceLimits::default`].
-    pub fn record_event(
+    #[cfg(test)]
+    pub(crate) fn record_event(
         &self,
         anti_rollback: &dyn AntiRollbackStore,
         capsule_digest: &str,
@@ -1345,8 +1408,9 @@ impl UsageLedger {
 
     /// Appends a new synthetic usage event under explicit `limits` and advances `anti_rollback`
     /// state using a crash-consistent write-ahead journal.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    pub fn record_event_with_limits(
+    pub(crate) fn record_event_with_limits(
         &self,
         anti_rollback: &dyn AntiRollbackStore,
         capsule_digest: &str,
@@ -1366,7 +1430,6 @@ impl UsageLedger {
                 units,
             },
             limits,
-            #[cfg(test)]
             None,
         )
     }
@@ -1397,23 +1460,33 @@ impl UsageLedger {
         )
     }
 
+    fn validate_writable_scoped_ledger(&self) -> Result<()> {
+        if self.read_only {
+            return Err(NsepError::MeteringError(
+                "usage ledger was opened standalone read-only and cannot be mutated".to_string(),
+            ));
+        }
+        if self.enclave_root.is_none() || self.expected_scope.is_none() {
+            return Err(NsepError::MeteringError(
+                "usage ledger mutations require a scoped enclave ledger (`UsageLedger::open_scoped`)"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn record_event_with_fault(
         &self,
         anti_rollback: &dyn AntiRollbackStore,
         input: RecordEventInput<'_>,
         limits: &ResourceLimits,
-        #[cfg(test)] fault: Option<RecordFaultPoint>,
+        fault: Option<RecordFaultPoint>,
     ) -> Result<UsageEvent> {
+        self.validate_writable_scoped_ledger()?;
         Self::validate_record_inputs(&input, limits)?;
         let lock = self.acquire_ledger_lock(LockMode::Exclusive)?;
-        self.record_event_locked(
-            &lock.proof(),
-            anti_rollback,
-            input,
-            limits,
-            #[cfg(test)]
-            fault,
-        )
+        self.record_event_locked(&lock.proof(), anti_rollback, input, limits, fault)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1427,6 +1500,7 @@ impl UsageLedger {
         unit_kind: &str,
         units: u64,
     ) -> Result<UsageEvent> {
+        self.validate_writable_scoped_ledger()?;
         let limits = ResourceLimits::default();
         let input = RecordEventInput {
             capsule_digest,
@@ -1607,6 +1681,16 @@ impl UsageLedger {
                 "injected fault after pending_record write before append",
             )));
         }
+        #[cfg(test)]
+        if matches!(fault, Some(RecordFaultPoint::PauseAfterPendingBeforeAppend)) {
+            println!("OORT_METERING_SIGKILL_READY");
+            let _ = std::io::stdout().flush();
+            let mut wait_line = String::new();
+            let _ = std::io::stdin().read_line(&mut wait_line);
+            return Err(NsepError::Io(std::io::Error::other(
+                "pause released unexpectedly before SIGKILL",
+            )));
+        }
 
         {
             let mut file = open_or_create_append_file_nofollow(&self.path)?;
@@ -1638,6 +1722,19 @@ impl UsageLedger {
         ) {
             return Err(NsepError::Io(std::io::Error::other(
                 "injected fault after ledger append before anti-rollback advance",
+            )));
+        }
+        #[cfg(test)]
+        if matches!(
+            fault,
+            Some(RecordFaultPoint::PauseAfterLedgerAppendBeforeAdvanceState)
+        ) {
+            println!("OORT_METERING_SIGKILL_READY");
+            let _ = std::io::stdout().flush();
+            let mut wait_line = String::new();
+            let _ = std::io::stdin().read_line(&mut wait_line);
+            return Err(NsepError::Io(std::io::Error::other(
+                "pause released unexpectedly before SIGKILL",
             )));
         }
 
@@ -1679,6 +1776,51 @@ pub fn recover_scoped_metering(
     )
 }
 
+fn acquire_enclave_lock_for_metering_op(enclave_dir: &Path) -> Result<EnclaveLockGuard> {
+    match fs::symlink_metadata(enclave_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(NsepError::UnsafePath(format!(
+                    "enclave_dir `{}` must be a regular directory (not a symlink)",
+                    enclave_dir.display()
+                )));
+            }
+            ensure_dir_nofollow(enclave_dir)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let clean = validate_new_dir_output_path_syntax(enclave_dir)?;
+            ensure_private_dir_nofollow(&clean)?;
+        }
+        Err(e) => return Err(NsepError::Io(e)),
+    }
+    let legacy_path = enclave_dir
+        .join("metering")
+        .join(LEGACY_GLOBAL_LEDGER_FILENAME);
+    let pending_rot_path = LocalSoftwareEnclaveIdentityProvider::pending_rotation_path(enclave_dir);
+    let initial_exclusive = fs::symlink_metadata(&legacy_path).is_ok()
+        || fs::symlink_metadata(&pending_rot_path).is_ok();
+    let first_mode = if initial_exclusive {
+        LockMode::Exclusive
+    } else {
+        LockMode::Shared
+    };
+    let guard = acquire_enclave_lock(enclave_dir, first_mode, default_lock_wait())?;
+    if !guard.proof().is_exclusive() {
+        let upgrade_needed = !matches!(
+            fs::symlink_metadata(&legacy_path),
+            Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+        ) || !matches!(
+            fs::symlink_metadata(&pending_rot_path),
+            Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+        );
+        if upgrade_needed {
+            drop(guard);
+            return acquire_enclave_lock(enclave_dir, LockMode::Exclusive, default_lock_wait());
+        }
+    }
+    Ok(guard)
+}
+
 /// Bounded-memory recovery inspection under locks with explicit [`ResourceLimits`].
 pub fn recover_scoped_metering_with_limits(
     enclave_dir: &Path,
@@ -1688,10 +1830,25 @@ pub fn recover_scoped_metering_with_limits(
     limits: &ResourceLimits,
 ) -> Result<RecoveryReport> {
     limits.validate()?;
-    let ledger = UsageLedger::open_scoped(enclave_dir, vendor_id, application_id)?;
-    let lock = ledger.acquire_ledger_lock(LockMode::Exclusive)?;
+    validate_non_empty_identifier("vendor_id", vendor_id)?;
+    validate_non_empty_identifier("application_id", application_id)?;
+    let enclave_lock = acquire_enclave_lock_for_metering_op(enclave_dir)?;
+    let ledger = UsageLedger::open_scoped_locked(
+        &enclave_lock.proof(),
+        enclave_dir,
+        vendor_id,
+        application_id,
+    )?;
+    let scope_id = metering_scope_id(vendor_id, application_id)?;
+    let scope_lock = acquire_metering_lock_under_enclave(
+        &enclave_lock,
+        enclave_dir,
+        &scope_id,
+        LockMode::Exclusive,
+        default_lock_wait(),
+    )?;
     let ctx = ledger.recover_transactions_locked(
-        &lock.proof(),
+        &scope_lock.proof(),
         anti_rollback,
         vendor_id,
         application_id,
@@ -1701,7 +1858,7 @@ pub fn recover_scoped_metering_with_limits(
 }
 
 /// Runs legacy metering migration (if needed) followed by deterministic scoped crash recovery
-/// under cross-process advisory locks for an existing enclave workspace.
+/// under a single continuous Level-1 -> Level-2 cross-process lock hierarchy.
 pub fn recover_enclave_metering(
     enclave_dir: &Path,
     anti_rollback: &dyn AntiRollbackStore,
@@ -1711,8 +1868,37 @@ pub fn recover_enclave_metering(
     validate_non_empty_identifier("vendor_id", vendor_id)?;
     validate_non_empty_identifier("application_id", application_id)?;
     ensure_dir_nofollow(enclave_dir)?;
-    migrate_legacy_metering_if_present(enclave_dir, anti_rollback)?;
-    recover_scoped_metering(enclave_dir, anti_rollback, vendor_id, application_id)
+    let limits = ResourceLimits::default();
+    let enclave_lock = acquire_enclave_lock_for_metering_op(enclave_dir)?;
+    if enclave_lock.proof().is_exclusive() {
+        migrate_legacy_metering_if_present_locked(
+            &enclave_lock.proof(),
+            enclave_dir,
+            anti_rollback,
+        )?;
+    }
+    let ledger = UsageLedger::open_scoped_locked(
+        &enclave_lock.proof(),
+        enclave_dir,
+        vendor_id,
+        application_id,
+    )?;
+    let scope_id = metering_scope_id(vendor_id, application_id)?;
+    let scope_lock = acquire_metering_lock_under_enclave(
+        &enclave_lock,
+        enclave_dir,
+        &scope_id,
+        LockMode::Exclusive,
+        default_lock_wait(),
+    )?;
+    let ctx = ledger.recover_transactions_locked(
+        &scope_lock.proof(),
+        anti_rollback,
+        vendor_id,
+        application_id,
+        &limits,
+    )?;
+    Ok(ctx.report)
 }
 
 /// Runs legacy metering migration (if needed) and scoped crash recovery backed by the enclave's
@@ -1792,6 +1978,7 @@ pub(crate) fn export_signed_receipt_internal(
     limits: &ResourceLimits,
     #[cfg(test)] fault: Option<ExportFaultPoint>,
 ) -> Result<UsageReceipt> {
+    ledger.validate_writable_scoped_ledger()?;
     validate_export_preconditions(
         metering_signer,
         enclave_id,
@@ -1800,9 +1987,42 @@ pub(crate) fn export_signed_receipt_internal(
         output_path,
         limits,
     )?;
-    let lock = ledger.acquire_ledger_lock(LockMode::Exclusive)?;
+    let enclave_dir = ledger.enclave_root.as_deref().ok_or_else(|| {
+        NsepError::MeteringError(
+            "receipt export requires an enclave-scoped UsageLedger".to_string(),
+        )
+    })?;
+    let enclave_lock = acquire_enclave_lock_for_metering_op(enclave_dir)?;
+    let identity_dir = LocalSoftwareEnclaveIdentityProvider::identity_dir(enclave_dir);
+    let has_identity = !matches!(
+        fs::symlink_metadata(&identity_dir),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+    );
+    if has_identity {
+        let (identity_provider, _) =
+            LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir_with_optional_trust_store_locked(
+                &enclave_lock.proof(),
+                enclave_dir,
+                None,
+            )?;
+        let identity = identity_provider.instance_identity()?;
+        if identity.enclave_id != enclave_id {
+            return Err(NsepError::TrustViolation(format!(
+                "supplied enclave_id `{enclave_id}` cannot override persisted enclave identity `{}`",
+                identity.enclave_id
+            )));
+        }
+    }
+    let scope_id = metering_scope_id(vendor_id, application_id)?;
+    let scope_lock = acquire_metering_lock_under_enclave(
+        &enclave_lock,
+        enclave_dir,
+        &scope_id,
+        LockMode::Exclusive,
+        default_lock_wait(),
+    )?;
     export_signed_receipt_locked(
-        &lock.proof(),
+        &scope_lock.proof(),
         ledger,
         anti_rollback,
         metering_signer,
@@ -1817,7 +2037,7 @@ pub(crate) fn export_signed_receipt_internal(
 }
 
 /// Validates enclave identity consistency, handles any pending legacy migration, and exports
-/// the next unexported [`UsageReceipt`] under coordinated enclave & scope locks.
+/// the next unexported [`UsageReceipt`] under a single continuous Level-1 -> Level-2 lock hierarchy.
 #[allow(clippy::too_many_arguments)]
 pub fn export_enclave_signed_receipt(
     enclave_dir: &Path,
@@ -1827,6 +2047,54 @@ pub fn export_enclave_signed_receipt(
     vendor_id: &str,
     application_id: &str,
     output_path: &Path,
+) -> Result<UsageReceipt> {
+    export_enclave_signed_receipt_with_optional_trust_store(
+        enclave_dir,
+        anti_rollback,
+        metering_signer,
+        expected_enclave_id,
+        vendor_id,
+        application_id,
+        output_path,
+        None,
+    )
+}
+
+/// Variant of [`export_enclave_signed_receipt`] that also accepts a live `trust_store` so any
+/// interrupted enclave identity rotation can be authenticated and reconciled in the same lock hold.
+#[allow(clippy::too_many_arguments)]
+pub fn export_enclave_signed_receipt_with_trust_store(
+    enclave_dir: &Path,
+    anti_rollback: &dyn AntiRollbackStore,
+    metering_signer: &dyn KeyCustodyProvider,
+    expected_enclave_id: Option<&str>,
+    vendor_id: &str,
+    application_id: &str,
+    output_path: &Path,
+    trust_store: &TrustStore,
+) -> Result<UsageReceipt> {
+    export_enclave_signed_receipt_with_optional_trust_store(
+        enclave_dir,
+        anti_rollback,
+        metering_signer,
+        expected_enclave_id,
+        vendor_id,
+        application_id,
+        output_path,
+        Some(trust_store),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_enclave_signed_receipt_with_optional_trust_store(
+    enclave_dir: &Path,
+    anti_rollback: &dyn AntiRollbackStore,
+    metering_signer: &dyn KeyCustodyProvider,
+    expected_enclave_id: Option<&str>,
+    vendor_id: &str,
+    application_id: &str,
+    output_path: &Path,
+    trust_store: Option<&TrustStore>,
 ) -> Result<UsageReceipt> {
     let limits = ResourceLimits::default();
     if let Some(cli_id) = expected_enclave_id {
@@ -1845,13 +2113,20 @@ pub fn export_enclave_signed_receipt(
         )));
     }
 
-    migrate_legacy_metering_if_present(enclave_dir, anti_rollback)?;
-    let enclave_lock =
-        LocalSoftwareEnclaveIdentityProvider::acquire_enclave_lock_for_identity_load(enclave_dir)?;
-    let identity_provider = LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir_locked(
-        &enclave_lock.proof(),
-        enclave_dir,
-    )?;
+    let enclave_lock = acquire_enclave_lock_for_metering_op(enclave_dir)?;
+    if enclave_lock.proof().is_exclusive() {
+        migrate_legacy_metering_if_present_locked(
+            &enclave_lock.proof(),
+            enclave_dir,
+            anti_rollback,
+        )?;
+    }
+    let (identity_provider, _) =
+        LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir_with_optional_trust_store_locked(
+            &enclave_lock.proof(),
+            enclave_dir,
+            trust_store,
+        )?;
     let identity = identity_provider.instance_identity()?;
     if let Some(cli_enclave_id) = expected_enclave_id {
         if cli_enclave_id != identity.enclave_id {
@@ -1891,9 +2166,9 @@ pub fn export_enclave_signed_receipt(
     )
 }
 
-/// Validates enclave identity inside `enclave_dir` before opening `<enclave_dir>/anti_rollback`,
-/// handles any legacy migration, and exports the next signed [`UsageReceipt`] under coordinated
-/// enclave and scope locks.
+/// Validates enclave identity consistency, handles any legacy migration, and exports the next
+/// signed [`UsageReceipt`] against `<enclave_dir>/anti_rollback` under coordinated Level-1 ->
+/// Level-2 advisory locks without releasing the enclave lock between checks.
 pub fn export_local_enclave_signed_receipt(
     enclave_dir: &Path,
     metering_signer: &dyn KeyCustodyProvider,
@@ -1902,9 +2177,43 @@ pub fn export_local_enclave_signed_receipt(
     application_id: &str,
     output_path: &Path,
 ) -> Result<UsageReceipt> {
-    let _ = LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir(enclave_dir)?;
+    export_local_enclave_signed_receipt_at_trust_store_path(
+        enclave_dir,
+        None,
+        metering_signer,
+        expected_enclave_id,
+        vendor_id,
+        application_id,
+        output_path,
+    )
+}
+
+/// Variant of [`export_local_enclave_signed_receipt`] that optionally holds a Level-0 shared lock
+/// on `trust_store_path` across the entire Level-1 -> Level-2 -> Level-3 export sequence.
+pub fn export_local_enclave_signed_receipt_at_trust_store_path(
+    enclave_dir: &Path,
+    trust_store_path: Option<&Path>,
+    metering_signer: &dyn KeyCustodyProvider,
+    expected_enclave_id: Option<&str>,
+    vendor_id: &str,
+    application_id: &str,
+    output_path: &Path,
+) -> Result<UsageReceipt> {
+    let locked_ts = trust_store_path.map(TrustStore::open_locked).transpose()?;
+    match fs::symlink_metadata(enclave_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(NsepError::TrustViolation(format!(
+                "enclave directory `{}` does not exist; initialize enclave identity first",
+                enclave_dir.display()
+            )));
+        }
+        Err(e) => return Err(NsepError::Io(e)),
+        Ok(_) => {
+            ensure_dir_nofollow(enclave_dir)?;
+        }
+    }
     let anti_rb = crate::providers::FileAntiRollbackStore::new(enclave_dir.join("anti_rollback"))?;
-    export_enclave_signed_receipt(
+    export_enclave_signed_receipt_with_optional_trust_store(
         enclave_dir,
         &anti_rb,
         metering_signer,
@@ -1912,6 +2221,7 @@ pub fn export_local_enclave_signed_receipt(
         vendor_id,
         application_id,
         output_path,
+        locked_ts.as_ref().map(|t| t.store()),
     )
 }
 
@@ -2352,7 +2662,7 @@ pub(crate) fn migrate_legacy_metering_if_present_locked(
 
     ensure_dir_nofollow(&legacy_dir)?;
     let limits = ResourceLimits::default();
-    let legacy_ledger = UsageLedger::new(&legacy_path)?;
+    let legacy_ledger = UsageLedger::open_unscoped_internal(&legacy_path)?;
     let summary = legacy_ledger
         .verify_chain_summary_inner(&limits)
         .map_err(|e| {
@@ -4114,5 +4424,288 @@ mod audit_009_tests {
         .expect_err("unit sum > u64::MAX must fail closed without wrapping");
         assert!(matches!(err, NsepError::MeteringError(_)));
         assert!(err.to_string().contains("overflow"));
+    }
+
+    #[test]
+    fn standalone_readonly_and_internal_record_validation_and_large_streaming() {
+        use crate::limits::STREAM_CHUNK_SIZE_BYTES;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let enclave = root.join("enclave-internal");
+        let anti_rb = FileAntiRollbackStore::new(enclave.join("anti_rollback")).unwrap();
+        let key = LocalSoftwareKeyProvider::generate(
+            "mtr-int",
+            TrustDomain::Enterprise,
+            KeyRole::EnterpriseMetering,
+            "ent-int",
+        )
+        .unwrap();
+        let digest = sha256_prefixed(b"internal-metering-tests");
+
+        // 1. Cross-app recording rejected on scoped ledger.
+        let ledger_a = UsageLedger::open_scoped(&enclave, "vendor-int", "app-alpha").unwrap();
+        let err = ledger_a
+            .record_event(&anti_rb, &digest, "app-beta", "vendor-int", "runs", 5)
+            .expect_err("cross-app record_event must fail");
+        assert!(matches!(err, NsepError::MeteringError(_)));
+
+        // 2. Rejected record_event inputs preserve ledger and anti-rollback state cleanly.
+        let scope_id = metering_scope_id("vendor-int", "app-alpha").unwrap();
+        let ev1 = ledger_a
+            .record_event(&anti_rb, &digest, "app-alpha", "vendor-int", "runs", 3)
+            .unwrap();
+        let baseline = fs::read(ledger_a.path()).unwrap();
+        let baseline_state = anti_rb.load_state(&scope_id).unwrap().unwrap();
+        for (dig, app, vend, unit, qty) in [
+            ("sha256:UPPER", "app-alpha", "vendor-int", "runs", 1),
+            ("sha256:bad|app=x", "app-alpha", "vendor-int", "runs", 1),
+            (&digest, "app-alpha", "vendor-int", "bogus_unit", 1),
+            (&digest, "app-alpha", "vendor-int", "runs", 0),
+            (&digest, "../evil", "vendor-int", "runs", 1),
+            (&digest, "app-alpha", "vendor\n", "runs", 1),
+            (&digest, "app-alpha", "vendor\u{00e9}", "runs", 1),
+        ] {
+            assert!(ledger_a
+                .record_event(&anti_rb, dig, app, vend, unit, qty)
+                .is_err());
+            assert_eq!(fs::read(ledger_a.path()).unwrap(), baseline);
+            assert_eq!(
+                anti_rb.load_state(&scope_id).unwrap().unwrap(),
+                baseline_state
+            );
+        }
+
+        // 3. RR-001: standalone readonly refuses enclave paths and refuses write/export mutations.
+        assert!(matches!(
+            UsageLedger::open_standalone_readonly(ledger_a.path()).unwrap_err(),
+            NsepError::UnsafePath(_)
+        ));
+        let standalone_copy = root.join("standalone-copy.jsonl");
+        fs::copy(ledger_a.path(), &standalone_copy).unwrap();
+        let ro = UsageLedger::open_standalone_readonly(&standalone_copy).unwrap();
+        assert_eq!(ro.read_and_verify().unwrap(), vec![ev1]);
+        assert!(matches!(
+            ro.record_event(&anti_rb, &digest, "app-alpha", "vendor-int", "runs", 1)
+                .unwrap_err(),
+            NsepError::MeteringError(_)
+        ));
+        assert!(matches!(
+            export_signed_receipt(
+                &ro,
+                &anti_rb,
+                &key,
+                "enclave-int",
+                "vendor-int",
+                "app-alpha",
+                &root.join("ro-rcpt.dsse.json"),
+            )
+            .unwrap_err(),
+            NsepError::MeteringError(_)
+        ));
+
+        // 4. 350-event >64 KiB ledger exercises default & 4 KiB multi-chunk streaming via record_event_with_limits.
+        let big_ledger = UsageLedger::open_scoped(&enclave, "vendor-int", "app-big").unwrap();
+        let big_unit = format!("inference_token_batch_{}", "x".repeat(90));
+        let limits = ResourceLimits::default();
+        for _ in 0..350 {
+            big_ledger
+                .record_event_with_limits(
+                    &anti_rb,
+                    &digest,
+                    "app-big",
+                    "vendor-int",
+                    &big_unit,
+                    2,
+                    &limits,
+                )
+                .unwrap();
+        }
+        let ledger_size = fs::metadata(big_ledger.path()).unwrap().len();
+        assert!(ledger_size > STREAM_CHUNK_SIZE_BYTES as u64);
+        let default_summary = big_ledger.verify_chain_summary().unwrap();
+        assert_eq!(
+            default_summary.stream_buffer_capacity,
+            STREAM_CHUNK_SIZE_BYTES
+        );
+        assert_eq!(default_summary.event_count, 350);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sigkill_mid_record_event_recovers_cleanly() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        if let Ok(mode) = std::env::var("OORT_SIGKILL_METERING_MODE") {
+            let enclave = PathBuf::from(std::env::var("OORT_SM_ENCLAVE").unwrap());
+            let digest = std::env::var("OORT_SM_DIGEST").unwrap();
+            let anti_rb = FileAntiRollbackStore::new(enclave.join("anti_rollback")).unwrap();
+            let ledger = UsageLedger::open_scoped(&enclave, "vendor-sk", "app-sk").unwrap();
+            let fault = match mode.as_str() {
+                "before_append" => RecordFaultPoint::PauseAfterPendingBeforeAppend,
+                "after_append" => RecordFaultPoint::PauseAfterLedgerAppendBeforeAdvanceState,
+                other => panic!("unknown worker mode `{other}`"),
+            };
+            let _ = ledger.record_event_internal(
+                &anti_rb,
+                &digest,
+                "app-sk",
+                "vendor-sk",
+                "runs",
+                4,
+                Some(fault),
+            );
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let enclave = root.join("enclave-sigkill-mtr");
+        let anti_rb = FileAntiRollbackStore::new(enclave.join("anti_rollback")).unwrap();
+        let digest = sha256_prefixed(b"sigkill-metering");
+        let ledger = UsageLedger::open_scoped(&enclave, "vendor-sk", "app-sk").unwrap();
+        let scope_id = metering_scope_id("vendor-sk", "app-sk").unwrap();
+
+        ledger
+            .record_event(&anti_rb, &digest, "app-sk", "vendor-sk", "runs", 2)
+            .unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let spawn_and_kill = |mode: &str| {
+            let mut child = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "metering::audit_009_tests::sigkill_mid_record_event_recovers_cleanly",
+                    "--nocapture",
+                ])
+                .env("OORT_SIGKILL_METERING_MODE", mode)
+                .env("OORT_SM_ENCLAVE", &enclave)
+                .env("OORT_SM_DIGEST", &digest)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut reader = BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0, "worker died before ready marker in mode `{mode}`");
+                if line.trim() == "OORT_METERING_SIGKILL_READY" {
+                    break;
+                }
+            }
+            let pid = child.id().to_string();
+            assert!(Command::new("kill")
+                .args(["-9", &pid])
+                .status()
+                .unwrap()
+                .success());
+            let status = child.wait().unwrap();
+            assert!(status.code().is_none(), "expected SIGKILL exit in `{mode}`");
+        };
+
+        // 1) SIGKILL after writing pending_record.json before append -> aborted cleanly at seq 1.
+        spawn_and_kill("before_append");
+        let rep1 = recover_enclave_metering(&enclave, &anti_rb, "vendor-sk", "app-sk").unwrap();
+        assert!(rep1.finalized_pending_record);
+        assert_eq!(rep1.committed_sequence, 1);
+        assert_eq!(
+            anti_rb
+                .load_state(&scope_id)
+                .unwrap()
+                .unwrap()
+                .last_sequence,
+            1
+        );
+        assert_eq!(ledger.read_and_verify().unwrap().len(), 1);
+
+        // 2) SIGKILL after fsync'd ledger append before anti_rollback advance -> rolled forward to seq 2!
+        spawn_and_kill("after_append");
+        let rep2 = recover_enclave_metering(&enclave, &anti_rb, "vendor-sk", "app-sk").unwrap();
+        assert!(rep2.rolled_forward_usage_state);
+        assert_eq!(rep2.committed_sequence, 2);
+        assert_eq!(
+            anti_rb
+                .load_state(&scope_id)
+                .unwrap()
+                .unwrap()
+                .last_sequence,
+            2
+        );
+        let events = ledger.read_and_verify().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].seq, 2);
+        assert_eq!(events[1].units, 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cross_process_parallel_scope_writes_do_not_block() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::process::{Command, Stdio};
+
+        if std::env::var("OORT_SCOPE_LOCK_ROLE").as_deref() == Ok("hold_scope_a") {
+            let enclave = PathBuf::from(std::env::var("OORT_SL_ENCLAVE").unwrap());
+            let scope_a = metering_scope_id("vendor-par", "app-a").unwrap();
+            let _guard = acquire_scoped_metering_locks(
+                &enclave,
+                &scope_a,
+                LockMode::Exclusive,
+                crate::lock::LockWait::Timeout(std::time::Duration::from_secs(10)),
+            )
+            .unwrap();
+            println!("LOCKED_SCOPE_A");
+            let _ = std::io::stdout().flush();
+            let mut buf = String::new();
+            let _ = std::io::stdin().read_line(&mut buf);
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let enclave = tmp.path().join("enclave-par-scopes");
+        let anti_rb = FileAntiRollbackStore::new(enclave.join("anti_rollback")).unwrap();
+        let digest = sha256_prefixed(b"parallel-scopes");
+        let _la = UsageLedger::open_scoped(&enclave, "vendor-par", "app-a").unwrap();
+        let lb = UsageLedger::open_scoped(&enclave, "vendor-par", "app-b").unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let mut child = Command::new(exe)
+            .args([
+                "--exact",
+                "metering::audit_009_tests::cross_process_parallel_scope_writes_do_not_block",
+                "--nocapture",
+            ])
+            .env("OORT_SCOPE_LOCK_ROLE", "hold_scope_a")
+            .env("OORT_SL_ENCLAVE", &enclave)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "scope holder exited unexpectedly");
+            if line.trim() == "LOCKED_SCOPE_A" {
+                break;
+            }
+        }
+
+        // While child OS process STILL holds L1 Shared -> L2 Exclusive(scope_a), parent writes 4
+        // events into L1 Shared -> L2 Exclusive(scope_b) completely unblocked!
+        for _ in 0..4 {
+            lb.record_event(&anti_rb, &digest, "app-b", "vendor-par", "runs", 3)
+                .unwrap();
+        }
+        assert_eq!(lb.read_and_verify().unwrap().len(), 4);
+
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "RELEASE").unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success());
     }
 }

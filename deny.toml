@@ -1,0 +1,46 @@
+# cargo-deny configuration for OORT / NSEP v0.1
+# Evaluated in CI (`.github/workflows/security-ci.yml`); not executable offline without
+# a local `cargo-deny` binary and mirrored RustSec advisory DB.
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-linux-android",
+    "aarch64-apple-darwin",
+]
+all-features = true
+
+[advisories]
+yanked = "deny"
+unmaintained = "workspace"
+unsound = "all"
+ignore = []
+
+[licenses]
+confidence-threshold = 0.93
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[bans]
+# Flags duplicate versions (`syn` 2.0.119 pulled via `serde_ipld_dagcbor -> ipld-core -> cid ->
+# multibase -> base256emoji -> match-lookup` vs `syn` 3.0.10 used by `serde`/`thiserror`/`clap`)
+# as visible warnings rather than silently ignoring them.
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+deny = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

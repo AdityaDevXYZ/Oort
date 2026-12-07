@@ -1,8 +1,8 @@
 # OORT Threat Model
 
 **Product:** OORT (by NECTRRA)  
-**Protocol:** Nectrra Sealed Execution Protocol (`NSEP`)  
-**Status:** Architecture & Specification Only
+**Protocol:** Nectrra Sealed Execution Protocol (`NSEP v0.1`)  
+**Status:** Phase 1 Unix Prototype (Phase 1.3-B Security Assurance Closed — Not Production)
 
 ---
 
@@ -11,7 +11,7 @@
 This threat model analyzes security risks across the OORT distribution, execution, metering, and update lifecycle. It uses explicit **trust boundaries**, **threat actors**, **STRIDE-oriented attack vectors**, **security assumptions**, and **explicit non-guarantees**.
 
 > [!WARNING]
-> **MVP vs. Production Security Posture:** The planned MVP uses **simulated** attestation, local software key rings, and local file-backed anti-rollback state to verify protocol workflows. A local MVP demonstration **must never** be treated as secure against root/host compromise, cold-boot attacks, or state rollback. Hardware-backed mitigations apply only to later production phases.
+> **MVP vs. Production Security Posture:** The implemented Phase 1 Unix prototype (`v0.1.0`) uses **simulated** enclave instance identity custody, simulated attestation, local `0o600` software key files, file-backed anti-rollback state, plaintext `payload/sha256/` bundles, and local host subprocess execution strictly for functional protocol verification. A Phase 1 prototype deployment **must never** be treated as secure against privileged host/root compromise (`TA-1`), untrusted workload escape (`TA-4`), cold-boot/disk cloning, or non-POSIX environments. Hardware-backed mitigations and container/AEAD isolation apply only to Phase 2/3.
 
 ---
 
@@ -49,11 +49,10 @@ This threat model analyzes security risks across the OORT distribution, executio
   - **Dual-Authority Gate:** Enterprise co-signing prevents silent vendor push without local review; enclave-bound v2 approvals (`nsep-enterprise-approval/v2`) cryptographically bind enterprise authorization to the specific target enclave instance public-key fingerprint and generation so approvals cannot be transferred silently across distinct enclave instances.
 
 ### 4.2 Unauthorized Execution & IP Extraction (TB-3, TB-4)
-- **Threats:** Running sealed capsules on unauthorized hardware; extracting plaintext DEKs or model weights from disk or memory.
+- **Threats:** Running sealed capsules on unauthorized infrastructure; extracting plaintext DEKs or model weights from disk or memory.
 - **Mitigations:**
-  - Payload layers encrypted at rest with AEAD (`AES-256-GCM` / `ChaCha20-Poly1305` via vetted libraries).
-  - Production policy-based key release conditioned on hardware attestation (TPM 2.0 / TDX / SEV-SNP / NVIDIA CC) + dual-authority approvals.
-  - *(MVP Note)*: MVP uses simulated software attestation and local keys solely for functional testing.
+  - *(Target Phase 2/3)*: Payload layers encrypted at rest with AEAD (`AES-256-GCM` / `ChaCha20-Poly1305`) and hardware-attested key release (TPM 2.0 / TDX / SEV-SNP / NVIDIA CC) inside rootless OCI/confidential containers.
+  - *(Phase 1 Prototype Boundary)*: Per [ADR 0002](ADR/0002-phase1-protocol-decisions.md), Phase 1 capsules contain **plaintext** `payload/sha256/<hex>` files authenticated by SHA-256 and DSSE signatures (no confidentiality against host/disk readers). Phase 1 `ExecutionRequirements` (`nsep-exec-req/v2`) and `validate_enclave_identity_and_challenge_with_trust_store_locked` enforce hardware/network/memory policies by failing closed when real hardware isolation or non-simulated providers are requested.
 
 ### 4.3 Metering Tampering & VM Snapshot Rollback (TB-5)
 - **Threats:** Restoring a VM snapshot or backing up ledger files to erase recorded usage; truncating usage logs; forging zero-usage receipts.
@@ -78,11 +77,12 @@ This threat model analyzes security risks across the OORT distribution, executio
   - Enterprise Trust Registry independently pins Vendor and Enterprise roots.
 
 ### 4.6 Multi-Process State Concurrency, Race Conditions & Recovery Interleaving (TB-3, TB-5)
-- **Threats:** Concurrent OORT control-plane/packaging processes (`oort-cp`, `oort-pkg`) or concurrent threads within one process issuing overlapping RMW transitions against shared persistent state — corrupting `TrustStore`, losing metered events or double-exporting receipts in `UsageLedger`, bypassing `FileAntiRollbackStore` release floors, clobbering enclave identity rotation state, or tearing mid-recovery state transitions (`PendingActivationTx`, `UsageTxState`, `PendingRotationRecord`).
+- **Threats:** Concurrent OORT control-plane/packaging processes (`oort-cp`, `oort-pkg`) or concurrent threads within one process issuing overlapping RMW transitions against shared persistent state — corrupting `TrustStore`, losing metered events or double-exporting receipts in `UsageLedger`, bypassing `FileAntiRollbackStore` release floors, clobbering enclave identity rotation state, or tearing mid-recovery state transitions (`PendingActivationTx`, `PendingUsageRecord`, `PendingExportTx`, `PendingEnclaveRotationTx`).
 - **Mitigations:**
-  - Cooperative OS advisory file locking (`flock` via `rustix::fs::flock` on Unix) composed with in-process per-inode `(st_dev, st_ino)` RW coordination (`crates/nsep-core/src/lock.rs`) using an acyclic lock hierarchy (`TsLock` standalone; `L1 enclave.lock` / `L1_cap` -> `L2 per-scope metering lock` -> `L3 per-scope anti-rollback lock`).
-  - Lock paths undergo symlink/`O_NOFOLLOW`/special-file/owner-only permission validation (`NsepError::UnsafePath`), remain persistent without unlink/rename/truncation races, and fail closed (`NsepError::LockError`, exit code `1`) on timeout, reentrancy, or unsupported platforms/filesystems.
-  - Upon abrupt worker crash or `SIGKILL`, the OS kernel releases advisory `flock` descriptors automatically so subsequent locked operations execute Phase 1.2 transactional recovery cleanly before reading or mutating durable state.
+  - Cooperative OS advisory file locking (`flock` via `rustix::fs::flock` on Unix) composed with in-process per-inode `(st_dev, st_ino)` RW coordination (`crates/nsep-core/src/lock.rs`) enforcing a **global acyclic lock hierarchy** at runtime: **`TsLock (Tier 0, Shared/Exclusive) -> L1 Enclave (Tier 1, enclave.lock) -> L2 Per-Scope Metering / Capsule (Tier 2; mutually non-nestable) -> L3 Per-Scope AntiRollback (Tier 3)`**.
+  - Lock acquisition and state/key/inspect paths enforce intermediate ancestor symlink validation (`check_no_intermediate_user_symlinks`), `O_NOFOLLOW`, owner-only permissions (`0o600`/`0o700`), and fail closed (`NsepError::LockError`, exit code `1`) on timeout, reentrancy, lock-order inversion, or unsupported platforms/filesystems.
+  - Upon abrupt crash or `SIGKILL`, the OS kernel releases advisory `flock` descriptors automatically so subsequent locked operations execute WAL recovery cleanly (`recover_identity`, `recover_enclave_metering`, `recover_local_enclave_deployment`, `recover_imported_capsules`, sweeping orphaned `staging/stage-*` and scope-isolated `.state-tmp-*`). Note: `PendingEnclaveRotationTx` recovery verifies `EnclaveIdentityRotationStatement` DSSE signatures against `TrustStore` before rolling forward or aborting, and unauthenticated callers fail closed.
+  - **At-Least-Once Workload Metering Semantics:** Inside `deploy_capsule_locked`, durable usage metering commits after workload execution (`exit_code == 0`) immediately prior to `PendingActivationTx` release-floor commit. A crash cleanly between metering and activation commit retains the metered event (`last_sequence == 1`) while leaving `active_release_floor == 0` until retry.
 
 ---
 
@@ -110,4 +110,6 @@ OORT explicitly refuses to make overbroad security claims:
 5. **Software Enclave Instance Identity Is Vulnerable to Host-Level Cloning (Phase 1):**
    - Phase 1 `LocalSoftwareEnclaveIdentityProvider` enforces local cryptographic separation between distinct enclave instances under normal operation, but stores private identity key material in owner-only host files (`SIMULATED - NOT FOR PRODUCTION`). A privileged host administrator (`TA-1`) or VM/disk snapshot attacker capable of copying local enclave identity storage can clone that software-backed identity until replaced by hardware-backed TPM/TEE identity custody.
 6. **OS Advisory File Locking Is Cooperative and Does Not Defeat Privileged Host Tampering:**
-   - Phase 1.2 OS `flock` + in-process per-inode locks serialize legitimate cooperating OORT processes/threads accessing local enclave, anti-rollback, metering, and `TrustStore` files. Advisory locks do **not** prevent a privileged host administrator (`TA-1`), root/rogue non-OORT host software ignoring advisory locks, network/non-POSIX lock-bypassing filesystems, or offline VM disk snapshot restoration from reading, truncating, overwriting, or rolling back persistent state.
+   - Phase 1.2/1.3-B OS `flock` + in-process per-inode locks serialize legitimate cooperating OORT processes/threads accessing local enclave, anti-rollback, metering, and `TrustStore` files. Advisory locks do **not** prevent a privileged host administrator (`TA-1`), root/rogue non-OORT host software ignoring advisory locks, network/non-POSIX lock-bypassing filesystems, or offline VM disk snapshot restoration from reading, truncating, overwriting, or rolling back persistent state.
+7. **Unix Kernel & Local-Filesystem Requirement (Phase 1 Platform Boundary):**
+   - Phase 1 relies on POSIX/Unix kernel guarantees (`openat(O_NOFOLLOW)`, `mkdirat`, `fchmod`, `fsync` on directories, `flock`, and `RENAME_NOREPLACE` when supported). Non-Unix platforms fail closed with `NsepError::LockError` on write/lock operations and lack POSIX mode/symlink-descriptor enforcement; network/distributed filesystems (e.g., NFS/SMB lacking coherent kernel `flock`) are explicitly unsupported. Additionally, `SimulatedWorkloadRuntime::deploy_and_run` drops its verified payload file descriptor before spawning `Command::new(&target)` rather than invoking `fexecve`, leaving an inherent local subprocess TOCTOU race until Phase 2 rootless OCI containment.

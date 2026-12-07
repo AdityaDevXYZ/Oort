@@ -16,7 +16,7 @@ use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::cbor::{from_canonical_cbor, sha256_prefixed, to_canonical_cbor};
+use crate::cbor::{from_canonical_cbor, sha256_hex, sha256_prefixed, to_canonical_cbor};
 use crate::error::{NsepError, Result};
 use crate::fs_safe::{
     check_no_intermediate_user_symlinks, create_private_key_file, ensure_dir_nofollow,
@@ -614,10 +614,11 @@ fn validate_provider_identity_basics(
     Ok(identity)
 }
 
-pub(crate) fn validate_enclave_identity_and_challenge_locked(
+pub(crate) fn validate_enclave_identity_and_challenge_with_trust_store_locked(
     enclave_lock: Option<EnclaveLockProof<'_>>,
     provider: &dyn EnclaveIdentityProvider,
     expected_enclave_dir: Option<&Path>,
+    trust_store: Option<&TrustStore>,
     challenge: Option<&[u8]>,
 ) -> Result<EnclaveInstanceIdentity> {
     let identity = validate_provider_identity_basics(provider)?;
@@ -629,8 +630,12 @@ pub(crate) fn validate_enclave_identity_and_challenge_locked(
                     dir.display()
                 ))
             })?;
-            let persisted =
-                LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir_locked(&lock, dir)?;
+            let (persisted, _) =
+                LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir_with_optional_trust_store_locked(
+                    &lock,
+                    dir,
+                    trust_store,
+                )?;
             let disk_identity = persisted.instance_identity()?;
             if disk_identity != identity {
                 return Err(NsepError::TrustViolation(format!(
@@ -651,6 +656,21 @@ pub(crate) fn validate_enclave_identity_and_challenge_locked(
         identity.verify_signature(ch, &sig)?;
     }
     Ok(identity)
+}
+
+pub(crate) fn validate_enclave_identity_and_challenge_locked(
+    enclave_lock: Option<EnclaveLockProof<'_>>,
+    provider: &dyn EnclaveIdentityProvider,
+    expected_enclave_dir: Option<&Path>,
+    challenge: Option<&[u8]>,
+) -> Result<EnclaveInstanceIdentity> {
+    validate_enclave_identity_and_challenge_with_trust_store_locked(
+        enclave_lock,
+        provider,
+        expected_enclave_dir,
+        None,
+        challenge,
+    )
 }
 
 /// Centrally validates `provider` assurance claims, optional persisted enclave identity directory
@@ -1526,6 +1546,56 @@ impl FileAntiRollbackStore {
         Ok(Some(state))
     }
 
+    fn scope_temp_prefix(scope_id: &str) -> String {
+        let digest = sha256_hex(scope_id.as_bytes());
+        format!(".state-tmp-{}-", &digest[..16])
+    }
+
+    fn cleanup_matching_temps_in_dir(root_dir: &Path, prefix: &str) -> Result<usize> {
+        let dir_handle = open_dir_nofollow(root_dir)?;
+        drop(dir_handle);
+        let mut removed = 0usize;
+        for entry in fs::read_dir(root_dir)? {
+            let entry = entry?;
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            if !name.starts_with(prefix) {
+                continue;
+            }
+            let entry_path = root_dir.join(name);
+            let meta = fs::symlink_metadata(&entry_path)?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(NsepError::UnsafePath(format!(
+                    "unexpected symlink or non-regular temporary state file `{}`",
+                    entry_path.display()
+                )));
+            }
+            remove_regular_file_nofollow(&entry_path)?;
+            removed += 1;
+        }
+        if removed > 0 {
+            sync_dir_nofollow(root_dir)?;
+        }
+        Ok(removed)
+    }
+
+    /// Removes all orphaned `.state-tmp-*` regular files in `<enclave_dir>/anti_rollback/` under
+    /// an exclusive Level-1 enclave lock (safe for sweeping legacy or crashed cross-scope temps).
+    pub(crate) fn cleanup_all_orphaned_temps_under_enclave_lock(
+        &self,
+        lock: &EnclaveLockProof<'_>,
+    ) -> Result<usize> {
+        if !lock.is_exclusive() {
+            return Err(NsepError::LockError(
+                "internal error: cleaning all orphaned anti-rollback temp files requires exclusive enclave lock"
+                    .to_string(),
+            ));
+        }
+        Self::cleanup_matching_temps_in_dir(&self.root_dir, ".state-tmp-")
+    }
+
     pub(crate) fn advance_state_internal(
         &self,
         scope_id: &str,
@@ -1541,6 +1611,8 @@ impl FileAntiRollbackStore {
             LockMode::Exclusive,
             default_lock_wait(),
         )?;
+        let temp_prefix = Self::scope_temp_prefix(scope_id);
+        let _ = Self::cleanup_matching_temps_in_dir(&self.root_dir, &temp_prefix)?;
         let current = self.load_state_locked(scope_id)?;
         let current_seq = current.as_ref().map_or(0, |s| s.last_sequence);
         if current_seq != expected_prev_seq {
@@ -1591,7 +1663,7 @@ impl FileAntiRollbackStore {
         }
 
         let mut tmp = tempfile::Builder::new()
-            .prefix(".state-tmp-")
+            .prefix(&temp_prefix)
             .tempfile_in(&self.root_dir)?;
 
         #[cfg(test)]
@@ -1910,6 +1982,33 @@ struct PendingEnclaveRotationTx {
     rotation_statement_dsse: dsse::Envelope,
 }
 
+/// Result summary from [`LocalSoftwareEnclaveIdentityProvider::recover_identity`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityRecoveryReport {
+    /// Resulting reconciled local enclave instance identity.
+    pub identity: EnclaveInstanceIdentity,
+    /// `true` if a previously committed key rotation was rolled forward to public metadata.
+    pub rolled_forward: bool,
+    /// `true` if an uncommitted pending rotation journal was safely aborted.
+    pub aborted_uncommitted: bool,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RotationFaultPoint {
+    AfterPendingWriteBeforeKeySwap,
+    AfterKeySwapBeforePubSwap,
+    PauseAfterKeySwapBeforePubSwap,
+    AfterPubSwapBeforeLastRot,
+    AfterLastRotBeforePendingRm,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct IdentityLoadStatus {
+    pub rolled_forward: bool,
+    pub aborted_uncommitted: bool,
+}
+
 /// **SIMULATED - NOT FOR PRODUCTION** software-backed OORT enclave instance identity provider.
 ///
 /// Persists a unique Ed25519 instance identity keypair and metadata under `<enclave_dir>/identity/`.
@@ -1935,11 +2034,11 @@ impl fmt::Debug for LocalSoftwareEnclaveIdentityProvider {
 }
 
 impl LocalSoftwareEnclaveIdentityProvider {
-    fn identity_dir(enclave_dir: &Path) -> PathBuf {
+    pub(crate) fn identity_dir(enclave_dir: &Path) -> PathBuf {
         enclave_dir.join(ENCLAVE_IDENTITY_DIR_NAME)
     }
 
-    fn key_file_path(enclave_dir: &Path) -> PathBuf {
+    pub(crate) fn key_file_path(enclave_dir: &Path) -> PathBuf {
         Self::identity_dir(enclave_dir).join(ENCLAVE_IDENTITY_KEY_FILE_NAME)
     }
 
@@ -1948,7 +2047,7 @@ impl LocalSoftwareEnclaveIdentityProvider {
         Self::identity_dir(enclave_dir).join(ENCLAVE_IDENTITY_PUB_FILE_NAME)
     }
 
-    fn pending_rotation_path(enclave_dir: &Path) -> PathBuf {
+    pub(crate) fn pending_rotation_path(enclave_dir: &Path) -> PathBuf {
         Self::identity_dir(enclave_dir).join(ENCLAVE_IDENTITY_PENDING_ROTATION_FILE_NAME)
     }
 
@@ -2194,10 +2293,93 @@ impl LocalSoftwareEnclaveIdentityProvider {
         Self::load_from_enclave_dir_locked(&lock.proof(), enclave_dir)
     }
 
+    /// Loads and verifies the persisted software enclave instance identity from `<enclave_dir>/identity/`,
+    /// authenticating any interrupted pending rotation statement against `trust_store` before
+    /// rolling forward or rolling back.
+    pub fn load_from_enclave_dir_with_trust_store(
+        enclave_dir: &Path,
+        trust_store: &TrustStore,
+    ) -> Result<Self> {
+        let lock = Self::acquire_enclave_lock_for_identity_load(enclave_dir)?;
+        let (provider, _) = Self::load_from_enclave_dir_with_optional_trust_store_locked(
+            &lock.proof(),
+            enclave_dir,
+            Some(trust_store),
+        )?;
+        Ok(provider)
+    }
+
+    /// Loads and verifies the persisted software enclave instance identity while continuously holding
+    /// the Level-0 shared lock on `trust_store_path` before acquiring the Level-1 enclave lock.
+    pub fn load_from_enclave_dir_at_trust_store_path(
+        enclave_dir: &Path,
+        trust_store_path: &Path,
+    ) -> Result<Self> {
+        let locked_ts = TrustStore::open_locked(trust_store_path)?;
+        Self::load_from_enclave_dir_with_trust_store(enclave_dir, locked_ts.store())
+    }
+
+    /// Explicitly reconciles any interrupted enclave identity rotation under exclusive enclave lock
+    /// after verifying the rotation statement's DSSE signature and field bindings against `trust_store`.
+    pub fn recover_identity(
+        enclave_dir: &Path,
+        trust_store: &TrustStore,
+    ) -> Result<IdentityRecoveryReport> {
+        match fs::symlink_metadata(enclave_dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(NsepError::TrustViolation(format!(
+                    "enclave directory `{}` does not exist; initialize enclave identity first",
+                    enclave_dir.display()
+                )));
+            }
+            Err(e) => return Err(NsepError::Io(e)),
+            Ok(_) => {}
+        }
+        let _ = open_dir_nofollow(enclave_dir)?;
+        let lock = acquire_enclave_lock(enclave_dir, LockMode::Exclusive, default_lock_wait())?;
+        let (provider, status) = Self::load_from_enclave_dir_with_optional_trust_store_locked(
+            &lock.proof(),
+            enclave_dir,
+            Some(trust_store),
+        )?;
+        Ok(IdentityRecoveryReport {
+            identity: provider.instance_identity()?,
+            rolled_forward: status.rolled_forward,
+            aborted_uncommitted: status.aborted_uncommitted,
+        })
+    }
+
+    /// Reconciles any interrupted enclave identity rotation while continuously holding Level-0 shared
+    /// lock on `trust_store_path` before Level-1 exclusive enclave lock.
+    pub fn recover_identity_at_trust_store_path(
+        enclave_dir: &Path,
+        trust_store_path: &Path,
+    ) -> Result<IdentityRecoveryReport> {
+        let locked_ts = TrustStore::open_locked(trust_store_path)?;
+        Self::recover_identity(enclave_dir, locked_ts.store())
+    }
+
     /// Loads and verifies the enclave identity and optionally exports its public identity JSON
     /// under the same consistent enclave lock.
     pub fn load_and_export_public_identity(
         enclave_dir: &Path,
+        export_out_path: Option<&Path>,
+        allow_overwrite: bool,
+    ) -> Result<EnclaveInstanceIdentity> {
+        Self::load_and_export_public_identity_at_trust_store_path(
+            enclave_dir,
+            None,
+            export_out_path,
+            allow_overwrite,
+        )
+    }
+
+    /// Variant of [`Self::load_and_export_public_identity`] that optionally opens `trust_store_path`
+    /// under Level-0 shared lock before acquiring Level-1 enclave lock so interrupted rotations can
+    /// be recovered cleanly.
+    pub fn load_and_export_public_identity_at_trust_store_path(
+        enclave_dir: &Path,
+        trust_store_path: Option<&Path>,
         export_out_path: Option<&Path>,
         allow_overwrite: bool,
     ) -> Result<EnclaveInstanceIdentity> {
@@ -2211,8 +2393,13 @@ impl LocalSoftwareEnclaveIdentityProvider {
                 )));
             }
         }
+        let locked_ts = trust_store_path.map(TrustStore::open_locked).transpose()?;
         let lock = Self::acquire_enclave_lock_for_identity_load(enclave_dir)?;
-        let provider = Self::load_from_enclave_dir_locked(&lock.proof(), enclave_dir)?;
+        let (provider, _) = Self::load_from_enclave_dir_with_optional_trust_store_locked(
+            &lock.proof(),
+            enclave_dir,
+            locked_ts.as_ref().map(|t| t.store()),
+        )?;
         let identity = provider.instance_identity()?;
         if let Some(out_path) = export_out_path {
             identity.save_public_to_path_with_policy(out_path, allow_overwrite)?;
@@ -2224,6 +2411,29 @@ impl LocalSoftwareEnclaveIdentityProvider {
         lock: &EnclaveLockProof<'_>,
         enclave_dir: &Path,
     ) -> Result<Self> {
+        let (provider, _) =
+            Self::load_from_enclave_dir_with_optional_trust_store_locked(lock, enclave_dir, None)?;
+        Ok(provider)
+    }
+
+    pub(crate) fn load_from_enclave_dir_with_trust_store_locked(
+        lock: &EnclaveLockProof<'_>,
+        enclave_dir: &Path,
+        trust_store: &TrustStore,
+    ) -> Result<Self> {
+        let (provider, _) = Self::load_from_enclave_dir_with_optional_trust_store_locked(
+            lock,
+            enclave_dir,
+            Some(trust_store),
+        )?;
+        Ok(provider)
+    }
+
+    pub(crate) fn load_from_enclave_dir_with_optional_trust_store_locked(
+        lock: &EnclaveLockProof<'_>,
+        enclave_dir: &Path,
+        trust_store: Option<&TrustStore>,
+    ) -> Result<(Self, IdentityLoadStatus)> {
         if !enclave_dir.exists() {
             return Err(NsepError::TrustViolation(format!(
                 "enclave directory `{}` does not exist; initialize enclave identity first",
@@ -2266,6 +2476,7 @@ impl LocalSoftwareEnclaveIdentityProvider {
             ));
         }
 
+        let mut status = IdentityLoadStatus::default();
         if let Some(pending_bytes) = read_optional_bounded_regular_file_nofollow(
             &pending_path,
             MAX_ENCLAVE_IDENTITY_BYTES,
@@ -2277,6 +2488,13 @@ impl LocalSoftwareEnclaveIdentityProvider {
                     pending_path.display()
                 )));
             }
+            let ts = trust_store.ok_or_else(|| {
+                NsepError::TrustViolation(format!(
+                    "interrupted enclave identity rotation `{}` cannot be recovered or verified without a TrustStore; run `oort-cp identity recover --enclave-dir {} --trust-store <path>`",
+                    pending_path.display(),
+                    enclave_dir.display()
+                ))
+            })?;
             let pending: PendingEnclaveRotationTx = serde_json::from_slice(&pending_bytes)
                 .map_err(|_| {
                     NsepError::TrustViolation(format!(
@@ -2295,11 +2513,52 @@ impl LocalSoftwareEnclaveIdentityProvider {
                 || pending.old_identity.enclave_id != pending.next_identity.enclave_id
                 || pending.old_identity.identity_generation.checked_add(1)
                     != Some(pending.next_identity.identity_generation)
+                || !pending.old_identity.simulated
                 || !pending.next_identity.simulated
+                || pending.old_identity.assurance != EnclaveIdentityAssurance::SimulatedSoftware
                 || pending.next_identity.assurance != EnclaveIdentityAssurance::SimulatedSoftware
+                || pending.next_identity.identity_public_key_b64
+                    == pending.old_identity.identity_public_key_b64
+                || pending.next_identity.identity_public_key_sha256
+                    == pending.old_identity.identity_public_key_sha256
             {
                 return Err(NsepError::TrustViolation(
                     "invalid pending enclave rotation transition".to_string(),
+                ));
+            }
+
+            let (stmt, artifact) = verify_and_decode_cbor_dsse::<EnclaveIdentityRotationStatement>(
+                &pending.rotation_statement_dsse,
+                ENCLAVE_IDENTITY_ROTATION_PAYLOAD_TYPE,
+                ts,
+                TrustDomain::Enterprise,
+                KeyRole::EnterpriseApproval,
+                Some(&pending.old_identity.enterprise_id),
+            )?;
+            if stmt.format_version != ENCLAVE_IDENTITY_ROTATION_FORMAT_VERSION
+                || stmt.protocol_version != NSEP_PROTOCOL_VERSION
+                || stmt.enterprise_id != pending.old_identity.enterprise_id
+                || stmt.enclave_id != pending.old_identity.enclave_id
+                || stmt.prev_identity_key_id != pending.old_identity.identity_key_id
+                || stmt.prev_identity_public_key_sha256
+                    != pending.old_identity.identity_public_key_sha256
+                || stmt.prev_identity_generation != pending.old_identity.identity_generation
+                || stmt.new_identity_key_id != pending.next_identity.identity_key_id
+                || stmt.new_identity_public_key_sha256
+                    != pending.next_identity.identity_public_key_sha256
+                || stmt.new_identity_generation != pending.next_identity.identity_generation
+                || stmt.assurance != EnclaveIdentityAssurance::SimulatedSoftware
+                || stmt.reason.trim().is_empty()
+                || stmt.reason.len() > 512
+                || stmt.reason.chars().any(|c| c.is_control())
+                || !artifact.accepted_records.iter().any(|r| {
+                    r.entity_id == pending.old_identity.enterprise_id
+                        && r.key_id == stmt.authorized_by_key_id
+                })
+            {
+                return Err(NsepError::TrustViolation(
+                    "pending enclave rotation statement DSSE failed binding validation against journal identities and TrustStore"
+                        .to_string(),
                 ));
             }
 
@@ -2315,8 +2574,10 @@ impl LocalSoftwareEnclaveIdentityProvider {
                 )?;
                 remove_regular_file_nofollow(&pending_path)?;
                 pub_identity = pending.next_identity;
+                status.rolled_forward = true;
             } else if key_identity == pending.old_identity && pub_identity == pending.old_identity {
                 remove_regular_file_nofollow(&pending_path)?;
+                status.aborted_uncommitted = true;
             } else {
                 return Err(NsepError::TrustViolation(
                     "pending enclave rotation journal disagrees with persisted identity files"
@@ -2333,10 +2594,13 @@ impl LocalSoftwareEnclaveIdentityProvider {
             )));
         }
 
-        Ok(Self {
-            identity: key_identity,
-            signing_key,
-        })
+        Ok((
+            Self {
+                identity: key_identity,
+                signing_key,
+            },
+            status,
+        ))
     }
 
     /// Explicitly rotates the persisted software enclave instance identity to the next generation
@@ -2350,6 +2614,57 @@ impl LocalSoftwareEnclaveIdentityProvider {
         trust_store: &TrustStore,
         enterprise_authorizer: &dyn KeyCustodyProvider,
         reason: &str,
+    ) -> Result<Self> {
+        Self::rotate_identity_internal(
+            enclave_dir,
+            trust_store,
+            enterprise_authorizer,
+            reason,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    /// Rotates the enclave identity while continuously holding Level-0 shared lock on
+    /// `trust_store_path` before acquiring the Level-1 exclusive enclave lock.
+    pub fn rotate_identity_at_trust_store_path(
+        enclave_dir: &Path,
+        trust_store_path: &Path,
+        enterprise_authorizer: &dyn KeyCustodyProvider,
+        reason: &str,
+    ) -> Result<Self> {
+        let locked_ts = TrustStore::open_locked(trust_store_path)?;
+        Self::rotate_identity(
+            enclave_dir,
+            locked_ts.store(),
+            enterprise_authorizer,
+            reason,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rotate_identity_with_fault(
+        enclave_dir: &Path,
+        trust_store: &TrustStore,
+        enterprise_authorizer: &dyn KeyCustodyProvider,
+        reason: &str,
+        fault: Option<RotationFaultPoint>,
+    ) -> Result<Self> {
+        Self::rotate_identity_internal(
+            enclave_dir,
+            trust_store,
+            enterprise_authorizer,
+            reason,
+            fault,
+        )
+    }
+
+    fn rotate_identity_internal(
+        enclave_dir: &Path,
+        trust_store: &TrustStore,
+        enterprise_authorizer: &dyn KeyCustodyProvider,
+        reason: &str,
+        #[cfg(test)] fault: Option<RotationFaultPoint>,
     ) -> Result<Self> {
         if enterprise_authorizer.domain() != TrustDomain::Enterprise
             || enterprise_authorizer.role() != KeyRole::EnterpriseApproval
@@ -2384,6 +2699,8 @@ impl LocalSoftwareEnclaveIdentityProvider {
             trust_store,
             enterprise_authorizer,
             reason,
+            #[cfg(test)]
+            fault,
         )
     }
 
@@ -2393,6 +2710,7 @@ impl LocalSoftwareEnclaveIdentityProvider {
         trust_store: &TrustStore,
         enterprise_authorizer: &dyn KeyCustodyProvider,
         reason: &str,
+        #[cfg(test)] fault: Option<RotationFaultPoint>,
     ) -> Result<Self> {
         if !lock.is_exclusive() {
             return Err(NsepError::LockError(
@@ -2400,7 +2718,8 @@ impl LocalSoftwareEnclaveIdentityProvider {
                     .to_string(),
             ));
         }
-        let current = Self::load_from_enclave_dir_locked(lock, enclave_dir)?;
+        let current =
+            Self::load_from_enclave_dir_with_trust_store_locked(lock, enclave_dir, trust_store)?;
         if enterprise_authorizer.entity_id() != current.identity.enterprise_id {
             return Err(NsepError::TrustViolation(format!(
                 "enterprise authorizer entity `{}` does not match enclave enterprise_id `{}`",
@@ -2490,10 +2809,54 @@ impl LocalSoftwareEnclaveIdentityProvider {
         let rot_env_bytes = serde_json::to_vec_pretty(&rotation_env)?;
 
         write_atomic_replace_nofollow(&pending_path, &pending_bytes)?;
+        #[cfg(test)]
+        if matches!(
+            fault,
+            Some(RotationFaultPoint::AfterPendingWriteBeforeKeySwap)
+        ) {
+            return Err(NsepError::Io(std::io::Error::other(
+                "injected fault after pending rotation write",
+            )));
+        }
+
         write_atomic_private_replace_nofollow(&key_path, &next_key_json)?;
         drop(next_key_json);
+        #[cfg(test)]
+        if matches!(fault, Some(RotationFaultPoint::AfterKeySwapBeforePubSwap)) {
+            return Err(NsepError::Io(std::io::Error::other(
+                "injected fault after key swap before pub swap",
+            )));
+        }
+        #[cfg(test)]
+        if matches!(
+            fault,
+            Some(RotationFaultPoint::PauseAfterKeySwapBeforePubSwap)
+        ) {
+            println!("OORT_SIGKILL_READY");
+            let _ = std::io::stdout().flush();
+            let mut wait_line = String::new();
+            let _ = std::io::stdin().read_line(&mut wait_line);
+            return Err(NsepError::Io(std::io::Error::other(
+                "pause released unexpectedly before SIGKILL",
+            )));
+        }
+
         write_atomic_replace_nofollow(&pub_path, &next_pub_json)?;
+        #[cfg(test)]
+        if matches!(fault, Some(RotationFaultPoint::AfterPubSwapBeforeLastRot)) {
+            return Err(NsepError::Io(std::io::Error::other(
+                "injected fault after pub swap before last rotation write",
+            )));
+        }
+
         write_atomic_replace_nofollow(&last_rot_path, &rot_env_bytes)?;
+        #[cfg(test)]
+        if matches!(fault, Some(RotationFaultPoint::AfterLastRotBeforePendingRm)) {
+            return Err(NsepError::Io(std::io::Error::other(
+                "injected fault after last rotation write before pending cleanup",
+            )));
+        }
+
         remove_regular_file_nofollow(&pending_path)?;
 
         Ok(Self {
@@ -2655,15 +3018,25 @@ mod audit_010_tests {
         write_atomic_replace_nofollow(&pending_path, &serde_json::to_vec_pretty(&pending).unwrap())
             .unwrap();
 
-        let aborted = LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir(&enclave)
-            .unwrap()
-            .instance_identity()
-            .unwrap();
-        assert_eq!(aborted, pub1);
+        // Without a TrustStore, loading while pending_rotation.json exists MUST fail closed
+        // without mutating or removing the pending journal (RR-003).
+        let fail_no_ts =
+            LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir(&enclave).unwrap_err();
+        assert!(matches!(fail_no_ts, NsepError::TrustViolation(_)));
+        assert!(pending_path.exists());
+
+        // With the live TrustStore authorizing the rotation, recovery verifies DSSE + bindings
+        // and aborts the uncommitted pending journal cleanly, preserving g1.
+        let aborted =
+            LocalSoftwareEnclaveIdentityProvider::recover_identity(&enclave, &store).unwrap();
+        assert!(aborted.aborted_uncommitted);
+        assert!(!aborted.rolled_forward);
+        assert_eq!(aborted.identity, pub1);
         assert!(!pending_path.exists());
 
         // Construct simulated crash AFTER key.json swapped to next, BEFORE pub.json swapped:
-        // load rolls forward pub.json to g2 cleanly!
+        // unauthenticated load fails closed; recovery with a revoked/wrong TrustStore fails
+        // closed; recovery with valid TrustStore rolls forward pub.json + last_rotation cleanly!
         write_atomic_replace_nofollow(&pending_path, &serde_json::to_vec_pretty(&pending).unwrap())
             .unwrap();
         write_atomic_private_replace_nofollow(
@@ -2671,17 +3044,325 @@ mod audit_010_tests {
             &serde_json::to_vec_pretty(&*next_key_file).unwrap(),
         )
         .unwrap();
-        let rolled = LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir(&enclave)
-            .unwrap()
-            .instance_identity()
-            .unwrap();
+        assert!(matches!(
+            LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir(&enclave).unwrap_err(),
+            NsepError::TrustViolation(_)
+        ));
+        assert!(pending_path.exists());
+
+        let empty_ts = TrustStore::new();
+        assert!(matches!(
+            LocalSoftwareEnclaveIdentityProvider::recover_identity(&enclave, &empty_ts)
+                .unwrap_err(),
+            NsepError::TrustViolation(_)
+        ));
+        assert!(pending_path.exists());
+
+        let rolled = LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir_with_trust_store(
+            &enclave, &store,
+        )
+        .unwrap()
+        .instance_identity()
+        .unwrap();
         assert_eq!(rolled, next_id_sim);
         assert_eq!(rolled.identity_generation, 2);
         assert!(!pending_path.exists());
+        assert!(LocalSoftwareEnclaveIdentityProvider::last_rotation_path(&enclave).exists());
+
+        // Injecting all four fault points during real rotate_identity_with_fault recovers cleanly
+        // with TrustStore, and rejects tampered/wrong-generation pending journals.
+        let report_after_pending = {
+            let err = LocalSoftwareEnclaveIdentityProvider::rotate_identity_with_fault(
+                &enclave,
+                &store,
+                &ent_key,
+                "fault-after-pending",
+                Some(RotationFaultPoint::AfterPendingWriteBeforeKeySwap),
+            )
+            .unwrap_err();
+            assert!(matches!(err, NsepError::Io(_)));
+            assert!(LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir(&enclave).is_err());
+            LocalSoftwareEnclaveIdentityProvider::recover_identity(&enclave, &store).unwrap()
+        };
+        assert!(report_after_pending.aborted_uncommitted);
+        assert_eq!(report_after_pending.identity.identity_generation, 2);
+
+        for fp in [
+            RotationFaultPoint::AfterKeySwapBeforePubSwap,
+            RotationFaultPoint::AfterPubSwapBeforeLastRot,
+            RotationFaultPoint::AfterLastRotBeforePendingRm,
+        ] {
+            let prev_gen = LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir(&enclave)
+                .unwrap()
+                .instance_identity()
+                .unwrap()
+                .identity_generation;
+            let err = LocalSoftwareEnclaveIdentityProvider::rotate_identity_with_fault(
+                &enclave,
+                &store,
+                &ent_key,
+                "fault-roll-forward",
+                Some(fp),
+            )
+            .unwrap_err();
+            assert!(matches!(err, NsepError::Io(_)));
+            let rep =
+                LocalSoftwareEnclaveIdentityProvider::recover_identity(&enclave, &store).unwrap();
+            assert!(rep.rolled_forward);
+            assert_eq!(rep.identity.identity_generation, prev_gen + 1);
+            assert!(!pending_path.exists());
+        }
 
         // Oversized public identity file fails bounded read check without full allocation.
         let big_pub = root.join("oversized-pub.json");
         fs::write(&big_pub, vec![b' '; MAX_ENCLAVE_IDENTITY_BYTES + 1]).unwrap();
         assert!(EnclaveInstanceIdentity::load_public_from_path(&big_pub).is_err());
+    }
+
+    #[test]
+    fn state_temp_scope_isolation_and_tampered_pending_rotation_rejected() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let enclave = root.join("enclave-state-isolation");
+
+        let arb = FileAntiRollbackStore::new(enclave.join("anti_rollback")).unwrap();
+        let s1 = AntiRollbackState {
+            last_sequence: 1,
+            last_exported_sequence: 0,
+            min_release_sequence: 0,
+            tail_hash: format!("sha256:{}", "a".repeat(64)),
+            simulated: true,
+        };
+        let s2 = AntiRollbackState {
+            last_sequence: 2,
+            last_exported_sequence: 0,
+            min_release_sequence: 0,
+            tail_hash: format!("sha256:{}", "b".repeat(64)),
+            simulated: true,
+        };
+        arb.advance_state("scope-a", 0, s1.clone()).unwrap();
+
+        let err = arb
+            .advance_state_internal(
+                "scope-a",
+                1,
+                s2.clone(),
+                Some(StateFaultPoint::AfterPartialTempWriteBeforeSyncAndPersist),
+            )
+            .unwrap_err();
+        assert!(matches!(err, NsepError::Io(_)));
+
+        // Simulate a concurrent live temp file belonging to scope-b.
+        let b_prefix = FileAntiRollbackStore::scope_temp_prefix("scope-b");
+        let b_tmp = enclave
+            .join("anti_rollback")
+            .join(format!("{b_prefix}active"));
+        fs::write(&b_tmp, b"{}").unwrap();
+
+        // Scope-a advancing cleans scope-a's own orphan temp without removing scope-b's temp!
+        arb.advance_state("scope-a", 1, s2).unwrap();
+        assert!(
+            b_tmp.exists(),
+            "scope-a must never remove scope-b temp files"
+        );
+        let a_prefix = FileAntiRollbackStore::scope_temp_prefix("scope-a");
+        let remaining_a: Vec<_> = fs::read_dir(enclave.join("anti_rollback"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&a_prefix))
+            .collect();
+        assert!(remaining_a.is_empty());
+
+        // Exclusive L1 recovery sweeps all orphaned `.state-tmp-*` regular files safely.
+        let excl =
+            acquire_enclave_lock(&enclave, LockMode::Exclusive, default_lock_wait()).unwrap();
+        let swept = arb
+            .cleanup_all_orphaned_temps_under_enclave_lock(&excl.proof())
+            .unwrap();
+        assert_eq!(swept, 1);
+        assert!(!b_tmp.exists());
+        drop(excl);
+
+        // Verify tampered pending_rotation.json cases all fail closed even with live TrustStore.
+        let ent_key = LocalSoftwareKeyProvider::generate(
+            "ent-tamper-010",
+            TrustDomain::Enterprise,
+            KeyRole::EnterpriseApproval,
+            "ent-org",
+        )
+        .unwrap();
+        let rogue_ent_key = LocalSoftwareKeyProvider::generate(
+            "ent-rogue-010",
+            TrustDomain::Enterprise,
+            KeyRole::EnterpriseApproval,
+            "ent-org",
+        )
+        .unwrap();
+        let mut store = TrustStore::new();
+        store.add_key(ent_key.trusted_record()).unwrap();
+
+        let id1 = LocalSoftwareEnclaveIdentityProvider::initialize(&enclave, "ent-org", "enc-t1")
+            .unwrap();
+        let pub1 = id1.instance_identity().unwrap();
+        let (next_id, _sk, _kf) =
+            LocalSoftwareEnclaveIdentityProvider::build_generated_material("ent-org", "enc-t1", 2)
+                .unwrap();
+
+        let valid_stmt = EnclaveIdentityRotationStatement {
+            format_version: ENCLAVE_IDENTITY_ROTATION_FORMAT_VERSION.to_string(),
+            protocol_version: NSEP_PROTOCOL_VERSION.to_string(),
+            enterprise_id: "ent-org".to_string(),
+            enclave_id: "enc-t1".to_string(),
+            authorized_by_key_id: "ent-tamper-010".to_string(),
+            prev_identity_key_id: pub1.identity_key_id.clone(),
+            prev_identity_public_key_sha256: pub1.identity_public_key_sha256.clone(),
+            prev_identity_generation: 1,
+            new_identity_key_id: next_id.identity_key_id.clone(),
+            new_identity_public_key_sha256: next_id.identity_public_key_sha256.clone(),
+            new_identity_generation: 2,
+            assurance: EnclaveIdentityAssurance::SimulatedSoftware,
+            reason: "tamper checks".to_string(),
+        };
+        let (_cbor, valid_env) = sign_cbor_dsse(
+            ENCLAVE_IDENTITY_ROTATION_PAYLOAD_TYPE,
+            &valid_stmt,
+            &ent_key,
+            TrustDomain::Enterprise,
+            KeyRole::EnterpriseApproval,
+        )
+        .unwrap();
+        let (_rc, rogue_env) = sign_cbor_dsse(
+            ENCLAVE_IDENTITY_ROTATION_PAYLOAD_TYPE,
+            &valid_stmt,
+            &rogue_ent_key,
+            TrustDomain::Enterprise,
+            KeyRole::EnterpriseApproval,
+        )
+        .unwrap();
+
+        let pending_path = LocalSoftwareEnclaveIdentityProvider::pending_rotation_path(&enclave);
+        // 1) Unsigned/untrusted key in pending DSSE fails closed.
+        let p_rogue = PendingEnclaveRotationTx {
+            format_version: ENCLAVE_IDENTITY_PENDING_ROTATION_FORMAT_VERSION.to_string(),
+            old_identity: pub1.clone(),
+            next_identity: next_id.clone(),
+            rotation_statement_dsse: rogue_env,
+        };
+        write_atomic_replace_nofollow(&pending_path, &serde_json::to_vec_pretty(&p_rogue).unwrap())
+            .unwrap();
+        assert!(matches!(
+            LocalSoftwareEnclaveIdentityProvider::recover_identity(&enclave, &store).unwrap_err(),
+            NsepError::TrustViolation(_) | NsepError::Dsse(_)
+        ));
+        assert!(pending_path.exists());
+
+        // 2) Spoofed next_identity with genuine g1->g2 DSSE for a DIFFERENT key fails closed.
+        let (other_next, _, _) =
+            LocalSoftwareEnclaveIdentityProvider::build_generated_material("ent-org", "enc-t1", 2)
+                .unwrap();
+        let p_swap = PendingEnclaveRotationTx {
+            format_version: ENCLAVE_IDENTITY_PENDING_ROTATION_FORMAT_VERSION.to_string(),
+            old_identity: pub1,
+            next_identity: other_next,
+            rotation_statement_dsse: valid_env,
+        };
+        write_atomic_replace_nofollow(&pending_path, &serde_json::to_vec_pretty(&p_swap).unwrap())
+            .unwrap();
+        assert!(matches!(
+            LocalSoftwareEnclaveIdentityProvider::recover_identity(&enclave, &store).unwrap_err(),
+            NsepError::TrustViolation(_) | NsepError::Dsse(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sigkill_mid_rotate_identity_recovers_cleanly_under_ts_lock() {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+
+        if std::env::var("OORT_SIGKILL_ROTATE_ROLE").as_deref() == Ok("worker") {
+            let enclave = PathBuf::from(std::env::var("OORT_SR_ENCLAVE").unwrap());
+            let ts_path = PathBuf::from(std::env::var("OORT_SR_TS").unwrap());
+            let key_path = PathBuf::from(std::env::var("OORT_SR_KEY").unwrap());
+            let locked_ts = TrustStore::open_locked(&ts_path).unwrap();
+            let key = LocalSoftwareKeyProvider::load_from_path(&key_path).unwrap();
+            let _ = LocalSoftwareEnclaveIdentityProvider::rotate_identity_with_fault(
+                &enclave,
+                locked_ts.store(),
+                &key,
+                "sigkill crash simulation",
+                Some(RotationFaultPoint::PauseAfterKeySwapBeforePubSwap),
+            );
+            return;
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let enclave = root.join("enclave-sigkill-rot");
+        let ts_path = root.join("trust-store.json");
+        let key_path = root.join("ent-auth.key.json");
+
+        let ent_key = LocalSoftwareKeyProvider::generate(
+            "ent-sk-010",
+            TrustDomain::Enterprise,
+            KeyRole::EnterpriseApproval,
+            "ent-org",
+        )
+        .unwrap();
+        ent_key.save_to_path(&key_path).unwrap();
+        let rec = ent_key.trusted_record();
+        TrustStore::update_at_path(&ts_path, |ts| ts.add_key(rec.clone())).unwrap();
+        let _id1 = LocalSoftwareEnclaveIdentityProvider::initialize(&enclave, "ent-org", "enc-sk")
+            .unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let mut child = Command::new(exe)
+            .args([
+                "--exact",
+                "providers::audit_010_tests::sigkill_mid_rotate_identity_recovers_cleanly_under_ts_lock",
+                "--nocapture",
+            ])
+            .env("OORT_SIGKILL_ROTATE_ROLE", "worker")
+            .env("OORT_SR_ENCLAVE", &enclave)
+            .env("OORT_SR_TS", &ts_path)
+            .env("OORT_SR_KEY", &key_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "worker exited unexpectedly before ready marker");
+            if line.trim() == "OORT_SIGKILL_READY" {
+                break;
+            }
+        }
+
+        let pid = child.id().to_string();
+        let kill_status = Command::new("kill").args(["-9", &pid]).status().unwrap();
+        assert!(kill_status.success());
+        let exit = child.wait().unwrap();
+        assert!(exit.code().is_none(), "expected SIGKILL termination");
+
+        // OS released locks on SIGKILL; unauthenticated load must fail closed while
+        // TrustStore-authenticated recovery rolls forward cleanly to generation 2!
+        assert!(matches!(
+            LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir(&enclave).unwrap_err(),
+            NsepError::TrustViolation(_)
+        ));
+        let report = LocalSoftwareEnclaveIdentityProvider::recover_identity_at_trust_store_path(
+            &enclave, &ts_path,
+        )
+        .unwrap();
+        assert!(report.rolled_forward);
+        assert_eq!(report.identity.identity_generation, 2);
+        assert!(!LocalSoftwareEnclaveIdentityProvider::pending_rotation_path(&enclave).exists());
+        assert!(LocalSoftwareEnclaveIdentityProvider::last_rotation_path(&enclave).exists());
     }
 }

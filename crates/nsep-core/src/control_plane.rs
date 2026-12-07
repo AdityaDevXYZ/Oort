@@ -17,9 +17,9 @@ use crate::fs_safe::{
     check_no_intermediate_user_symlinks, create_staged_file_nofollow, ensure_dir_nofollow,
     ensure_private_dir_nofollow, open_dir_nofollow, open_regular_file_nofollow, path_parent_or_dot,
     publish_dir_noclobber_nofollow, read_bounded_opened_file,
-    read_optional_bounded_regular_file_nofollow, remove_regular_file_nofollow,
-    set_staged_file_permissions, stream_copy_and_verify_with_hook, sync_dir_nofollow,
-    validate_new_dir_output_path_syntax, verify_private_staging_dir,
+    read_optional_bounded_regular_file_nofollow, remove_dir_tree_nofollow,
+    remove_regular_file_nofollow, set_staged_file_permissions, stream_copy_and_verify_with_hook,
+    sync_dir_nofollow, validate_new_dir_output_path_syntax, verify_private_staging_dir,
     write_atomic_noclobber_nofollow, write_atomic_replace_nofollow, BoundedReadKind,
     WriteCorruptionHook,
 };
@@ -36,7 +36,7 @@ use crate::manifest::{
 };
 use crate::metering::{migrate_legacy_metering_if_present_locked, UsageEvent, UsageLedger};
 use crate::providers::{
-    build_deployment_challenge, validate_enclave_identity_and_challenge_locked,
+    build_deployment_challenge, validate_enclave_identity_and_challenge_with_trust_store_locked,
     validate_runtime_capabilities_for_requirements, AntiRollbackState, AntiRollbackStore,
     AttestationAssurance, AttestationProvider, DeploymentExecutionResult, DeploymentSpec,
     EnclaveIdentityAssurance, EnclaveIdentityProvider, EnclaveInstanceIdentity,
@@ -111,6 +111,8 @@ pub struct ImportRecoveryReport {
     pub removed_temp_dirs: usize,
     /// Number of abandoned temporary `.tmp-*` files removed.
     pub removed_temp_files: usize,
+    /// Number of orphaned `stage-*` directories cleaned inside `<enclave_dir>/staging/`.
+    pub removed_staging_dirs: usize,
     /// Number of missing imported inventory records backfilled from verified capsules.
     pub reconciled_records: usize,
     /// Total verified imported capsule directories confirmed intact.
@@ -128,6 +130,10 @@ pub struct ActivationRecoveryReport {
     pub aborted_uncommitted: bool,
     /// Number of stray temporary `.tmp-*` files cleaned inside `deployments/`.
     pub cleaned_temp_files: usize,
+    /// Number of orphaned `stage-*` directories cleaned inside `staging/`.
+    pub cleaned_staging_dirs: usize,
+    /// Number of orphaned `.state-tmp-*` files cleaned inside `anti_rollback/`.
+    pub cleaned_anti_rollback_temps: usize,
     /// Resulting active deployment record after reconciliation, if any.
     pub active_deployment: Option<ActiveDeploymentRecord>,
     /// Active release floor (`0` when no release has ever been activated).
@@ -357,6 +363,50 @@ pub fn import_capsule_to_local_enclave(
     )
 }
 
+/// Variant of [`import_capsule_to_local_enclave`] holding Level-0 shared lock on `trust_store_path`
+/// across verification, identity validation, and atomic enclave import.
+pub fn import_capsule_to_local_enclave_at_trust_store_path(
+    source_capsule_dir: &Path,
+    enclave_dir: &Path,
+    trust_store_path: &Path,
+) -> Result<ImportedCapsuleSummary> {
+    let locked_ts = TrustStore::open_locked(trust_store_path)?;
+    import_capsule_to_local_enclave(source_capsule_dir, enclave_dir, locked_ts.store())
+}
+
+fn load_enclave_identity_if_initialized_locked(
+    lock: &EnclaveLockProof<'_>,
+    enclave_dir: &Path,
+    trust_store: Option<&TrustStore>,
+) -> Result<Option<EnclaveInstanceIdentity>> {
+    let id_dir = LocalSoftwareEnclaveIdentityProvider::identity_dir(enclave_dir);
+    match fs::symlink_metadata(&id_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let key_path = LocalSoftwareEnclaveIdentityProvider::key_file_path(enclave_dir);
+            let pub_path = LocalSoftwareEnclaveIdentityProvider::public_identity_path(enclave_dir);
+            let pending_path =
+                LocalSoftwareEnclaveIdentityProvider::pending_rotation_path(enclave_dir);
+            if key_path.exists() || pub_path.exists() || pending_path.exists() {
+                return Err(NsepError::TrustViolation(format!(
+                    "incomplete or corrupted enclave identity layout at `{}`",
+                    enclave_dir.display()
+                )));
+            }
+            Ok(None)
+        }
+        Err(e) => Err(NsepError::Io(e)),
+        Ok(_) => {
+            let (provider, _) =
+                LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir_with_optional_trust_store_locked(
+                    lock,
+                    enclave_dir,
+                    trust_store,
+                )?;
+            Ok(Some(provider.instance_identity()?))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn import_capsule_locked(
     lock: &EnclaveLockProof<'_>,
@@ -374,7 +424,15 @@ fn import_capsule_locked(
             "internal error: import_capsule_locked requires exclusive enclave lock".to_string(),
         ));
     }
-    enforce_active_release_floor_locked(lock, enclave_dir, verified, None, anti_rollback)?;
+    let expected_identity =
+        load_enclave_identity_if_initialized_locked(lock, enclave_dir, Some(trust_store))?;
+    enforce_active_release_floor_locked(
+        lock,
+        enclave_dir,
+        verified,
+        expected_identity.as_ref(),
+        anti_rollback,
+    )?;
 
     let enclave_capsule_dir = imported_capsule_path(enclave_dir, &verified.manifest_sha256)?;
     copy_verified_capsule_internal(
@@ -479,10 +537,12 @@ pub fn deploy_for_local_enclave(
     }
     let _ = open_dir_nofollow(enclave_dir)?;
     let lock = acquire_enclave_lock(enclave_dir, LockMode::Exclusive, default_lock_wait())?;
-    let identity_provider = LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir_locked(
-        &lock.proof(),
-        enclave_dir,
-    )?;
+    let identity_provider =
+        LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir_with_trust_store_locked(
+            &lock.proof(),
+            enclave_dir,
+            trust_store,
+        )?;
     let identity = identity_provider.instance_identity()?;
     if let Some(cli_enclave_id) = expected_enclave_id {
         if cli_enclave_id != identity.enclave_id {
@@ -506,6 +566,25 @@ pub fn deploy_for_local_enclave(
         &limits,
         #[cfg(test)]
         None,
+    )
+}
+
+/// Variant of [`deploy_for_local_enclave`] continuously holding Level-0 shared lock on
+/// `trust_store_path` across identity recovery, capsule verification, execution, and commit.
+pub fn deploy_for_local_enclave_at_trust_store_path(
+    capsule_digest: &str,
+    enclave_dir: &Path,
+    trust_store_path: &Path,
+    expected_enclave_id: Option<&str>,
+    runtime: &dyn WorkloadRuntime,
+) -> Result<DeploymentSummary> {
+    let locked_ts = TrustStore::open_locked(trust_store_path)?;
+    deploy_for_local_enclave(
+        capsule_digest,
+        enclave_dir,
+        locked_ts.store(),
+        expected_enclave_id,
+        runtime,
     )
 }
 
@@ -570,10 +649,11 @@ fn deploy_capsule_locked(
         ));
     }
     limits.validate()?;
-    let local_identity = validate_enclave_identity_and_challenge_locked(
+    let local_identity = validate_enclave_identity_and_challenge_with_trust_store_locked(
         Some(lock_proof),
         identity_provider,
         Some(enclave_dir),
+        Some(trust_store),
         None,
     )?;
     let (expected_sha256, expected_digest) = parse_capsule_digest(capsule_digest)?;
@@ -662,10 +742,11 @@ fn deploy_capsule_locked(
     validate_runtime_capabilities_for_requirements(reqs, &runtime_caps, effective_assurance)?;
 
     let challenge = build_deployment_challenge(&verified.capsule_digest, &runtime_caps.runtime_id)?;
-    let _ = validate_enclave_identity_and_challenge_locked(
+    let _ = validate_enclave_identity_and_challenge_with_trust_store_locked(
         Some(lock_proof),
         identity_provider,
         Some(enclave_dir),
+        Some(trust_store),
         Some(&challenge),
     )?;
     let attestation = if effective_assurance.is_some() {
@@ -708,7 +789,8 @@ fn deploy_capsule_locked(
         None
     };
 
-    let staged = stage_verified_payloads(&enclave_capsule_dir, enclave_dir, &verified)?;
+    let staged =
+        stage_verified_payloads(&lock_proof, &enclave_capsule_dir, enclave_dir, &verified)?;
 
     let spec = DeploymentSpec {
         application_id: verified.manifest.application_id.clone(),
@@ -791,10 +873,12 @@ pub fn update_for_local_enclave(
     }
     let _ = open_dir_nofollow(enclave_dir)?;
     let lock = acquire_enclave_lock(enclave_dir, LockMode::Exclusive, default_lock_wait())?;
-    let identity_provider = LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir_locked(
-        &lock.proof(),
-        enclave_dir,
-    )?;
+    let identity_provider =
+        LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir_with_trust_store_locked(
+            &lock.proof(),
+            enclave_dir,
+            trust_store,
+        )?;
     let identity = identity_provider.instance_identity()?;
     if let Some(cli_enclave_id) = expected_enclave_id {
         if cli_enclave_id != identity.enclave_id {
@@ -814,6 +898,25 @@ pub fn update_for_local_enclave(
         &identity_provider,
         &attestation,
         &anti_rb,
+        runtime,
+    )
+}
+
+/// Variant of [`update_for_local_enclave`] continuously holding Level-0 shared lock on
+/// `trust_store_path` across identity recovery, verification, import, execution, and commit.
+pub fn update_for_local_enclave_at_trust_store_path(
+    update_capsule_dir: &Path,
+    enclave_dir: &Path,
+    trust_store_path: &Path,
+    expected_enclave_id: Option<&str>,
+    runtime: &dyn WorkloadRuntime,
+) -> Result<DeploymentSummary> {
+    let locked_ts = TrustStore::open_locked(trust_store_path)?;
+    update_for_local_enclave(
+        update_capsule_dir,
+        enclave_dir,
+        locked_ts.store(),
+        expected_enclave_id,
         runtime,
     )
 }
@@ -868,10 +971,11 @@ fn update_capsule_locked(
 ) -> Result<DeploymentSummary> {
     let lock_proof = lock.proof();
     let limits = ResourceLimits::default();
-    let local_identity = validate_enclave_identity_and_challenge_locked(
+    let local_identity = validate_enclave_identity_and_challenge_with_trust_store_locked(
         Some(lock_proof),
         identity_provider,
         Some(enclave_dir),
+        Some(trust_store),
         None,
     )?;
 
@@ -952,20 +1056,28 @@ fn update_capsule_locked(
 ///
 /// If any payload fails validation or copying, the temporary staging directory is cleaned up
 /// automatically when the internal `TempDir` drops without affecting unrelated directories.
-pub fn stage_verified_payloads(
+pub(crate) fn stage_verified_payloads(
+    enclave_lock: &EnclaveLockProof<'_>,
     capsule_dir: &Path,
     enclave_dir: &Path,
     verified: &VerifiedCapsule,
 ) -> Result<StagedWorkload> {
-    stage_verified_payloads_with_hook(capsule_dir, enclave_dir, verified, None)
+    stage_verified_payloads_with_hook(enclave_lock, capsule_dir, enclave_dir, verified, None)
 }
 
 pub(crate) fn stage_verified_payloads_with_hook(
+    enclave_lock: &EnclaveLockProof<'_>,
     capsule_dir: &Path,
     enclave_dir: &Path,
     verified: &VerifiedCapsule,
     write_hook: Option<WriteCorruptionHook<'_>>,
 ) -> Result<StagedWorkload> {
+    if !enclave_lock.is_exclusive() {
+        return Err(NsepError::LockError(
+            "internal error: stage_verified_payloads requires an exclusive enclave lock"
+                .to_string(),
+        ));
+    }
     verified.manifest.validate()?;
     if let Some(entrypoint) = &verified.manifest.execution_requirements.entrypoint {
         let norm_entry = normalize_relative_path(entrypoint)?;
@@ -985,15 +1097,8 @@ pub(crate) fn stage_verified_payloads_with_hook(
     let _ = open_dir_nofollow(capsule_dir)?;
     let _ = open_dir_nofollow(enclave_dir)?;
     let staging_root = enclave_dir.join("staging");
-    if !staging_root.exists() {
-        fs::create_dir(&staging_root)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&staging_root, fs::Permissions::from_mode(0o700))?;
-        }
-    }
-    let _ = open_dir_nofollow(&staging_root)?;
+    ensure_private_dir_nofollow(&staging_root)?;
+    verify_private_staging_dir(&staging_root)?;
 
     let temp_dir = Builder::new().prefix("stage-").tempdir_in(&staging_root)?;
     verify_private_staging_dir(temp_dir.path())?;
@@ -1147,10 +1252,11 @@ pub fn load_active_deployment_for_enclave(
         acquire_enclave_lock(enclave_dir, LockMode::Shared, default_lock_wait())?
     };
     let lock_proof = enclave_lock.proof();
-    let local_identity = validate_enclave_identity_and_challenge_locked(
+    let local_identity = validate_enclave_identity_and_challenge_with_trust_store_locked(
         Some(lock_proof),
         identity_provider,
         Some(enclave_dir),
+        Some(trust_store),
         None,
     )?;
     let Some(active) =
@@ -1164,9 +1270,9 @@ pub fn load_active_deployment_for_enclave(
 
 /// Reconciles any interrupted activation commit journal for `(vendor_id, application_id)`
 /// against `anti_rollback`, validates local enclave identity state, rejects pending transactions
-/// created under a changed or foreign enclave identity, and revalidates any recovered active
-/// deployment's capsule and enclave-bound enterprise approval against `trust_store` and
-/// `identity_provider` under the exclusive enclave advisory lock.
+/// created under a changed or foreign enclave identity, cleans orphaned `stage-*` and `.state-tmp-*`
+/// artifacts, and revalidates any recovered active deployment's capsule and enclave-bound
+/// enterprise approval against `trust_store` and `identity_provider` under exclusive enclave lock.
 pub fn recover_active_deployment(
     enclave_dir: &Path,
     trust_store: &TrustStore,
@@ -1189,13 +1295,14 @@ pub fn recover_active_deployment(
     ensure_dir_nofollow(enclave_dir)?;
     let lock = acquire_enclave_lock(enclave_dir, LockMode::Exclusive, default_lock_wait())?;
     let lock_proof = lock.proof();
-    let local_identity = validate_enclave_identity_and_challenge_locked(
+    let local_identity = validate_enclave_identity_and_challenge_with_trust_store_locked(
         Some(lock_proof),
         identity_provider,
         Some(enclave_dir),
+        Some(trust_store),
         None,
     )?;
-    let report = reconcile_activation_state_locked(
+    let mut report = reconcile_activation_state_locked(
         &lock_proof,
         enclave_dir,
         anti_rollback,
@@ -1211,14 +1318,117 @@ pub fn recover_active_deployment(
             &local_identity,
         )?;
     }
+    report.cleaned_staging_dirs = cleanup_orphaned_staging_dirs_locked(&lock_proof, enclave_dir)?;
+    report.cleaned_anti_rollback_temps =
+        cleanup_anti_rollback_temps_dir_locked(&lock_proof, enclave_dir)?;
     Ok(report)
+}
+
+/// Convenience recovery helper for a local software enclave using `<enclave_dir>/identity` and
+/// `<enclave_dir>/anti_rollback` under exclusive enclave lock (plus optional Level-0 shared lock
+/// when invoked via [`recover_local_enclave_deployment_at_trust_store_path`]).
+pub fn recover_local_enclave_deployment(
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+    vendor_id: &str,
+    application_id: &str,
+) -> Result<ActivationRecoveryReport> {
+    let _scope_id = release_scope_id(vendor_id, application_id)?;
+    match fs::symlink_metadata(enclave_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(NsepError::TrustViolation(format!(
+                "enclave directory `{}` does not exist; initialize enclave identity first",
+                enclave_dir.display()
+            )));
+        }
+        Err(e) => return Err(NsepError::Io(e)),
+        Ok(_) => {}
+    }
+    ensure_dir_nofollow(enclave_dir)?;
+    let lock = acquire_enclave_lock(enclave_dir, LockMode::Exclusive, default_lock_wait())?;
+    let lock_proof = lock.proof();
+    let identity_provider =
+        LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir_with_trust_store_locked(
+            &lock_proof,
+            enclave_dir,
+            trust_store,
+        )?;
+    let local_identity = identity_provider.instance_identity()?;
+    let anti_rb = FileAntiRollbackStore::new(enclave_dir.join("anti_rollback"))?;
+    let mut report = reconcile_activation_state_locked(
+        &lock_proof,
+        enclave_dir,
+        &anti_rb,
+        Some(&local_identity),
+        vendor_id,
+        application_id,
+    )?;
+    if let Some(ref active) = report.active_deployment {
+        validate_active_record_for_enclave_locked(
+            &lock_proof,
+            active,
+            trust_store,
+            &local_identity,
+        )?;
+    }
+    report.cleaned_staging_dirs = cleanup_orphaned_staging_dirs_locked(&lock_proof, enclave_dir)?;
+    report.cleaned_anti_rollback_temps =
+        cleanup_anti_rollback_temps_dir_locked(&lock_proof, enclave_dir)?;
+    Ok(report)
+}
+
+/// Variant of [`recover_local_enclave_deployment`] holding Level-0 shared lock on
+/// `trust_store_path` before acquiring the Level-1 exclusive enclave lock.
+pub fn recover_local_enclave_deployment_at_trust_store_path(
+    enclave_dir: &Path,
+    trust_store_path: &Path,
+    vendor_id: &str,
+    application_id: &str,
+) -> Result<ActivationRecoveryReport> {
+    let locked_ts = TrustStore::open_locked(trust_store_path)?;
+    recover_local_enclave_deployment(enclave_dir, locked_ts.store(), vendor_id, application_id)
 }
 
 /// Returns the committed active release floor (`0` when no release has been activated) after
 /// reconciling any interrupted activation commit journal under an exclusive enclave lock (when
-/// `enclave_dir` exists).
+/// `enclave_dir` exists), strictly enforcing the enclave identity binding whenever local
+/// enclave identity state is initialized (`RR-008`).
 pub fn active_release_floor(
     enclave_dir: &Path,
+    anti_rollback: &dyn AntiRollbackStore,
+    vendor_id: &str,
+    application_id: &str,
+) -> Result<u64> {
+    active_release_floor_with_optional_trust_store(
+        enclave_dir,
+        None,
+        anti_rollback,
+        vendor_id,
+        application_id,
+    )
+}
+
+/// Variant of [`active_release_floor`] that authenticates any interrupted identity rotation via
+/// `trust_store` before validating identity bindings during activation recovery.
+pub fn active_release_floor_with_trust_store(
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+    anti_rollback: &dyn AntiRollbackStore,
+    vendor_id: &str,
+    application_id: &str,
+) -> Result<u64> {
+    active_release_floor_with_optional_trust_store(
+        enclave_dir,
+        Some(trust_store),
+        anti_rollback,
+        vendor_id,
+        application_id,
+    )
+}
+
+fn active_release_floor_with_optional_trust_store(
+    enclave_dir: &Path,
+    trust_store: Option<&TrustStore>,
     anti_rollback: &dyn AntiRollbackStore,
     vendor_id: &str,
     application_id: &str,
@@ -1236,11 +1446,14 @@ pub fn active_release_floor(
         Ok(_) => {
             ensure_dir_nofollow(enclave_dir)?;
             let lock = acquire_enclave_lock(enclave_dir, LockMode::Exclusive, default_lock_wait())?;
+            let lock_proof = lock.proof();
+            let expected_identity =
+                load_enclave_identity_if_initialized_locked(&lock_proof, enclave_dir, trust_store)?;
             reconcile_activation_state_locked(
-                &lock.proof(),
+                &lock_proof,
                 enclave_dir,
                 anti_rollback,
-                None,
+                expected_identity.as_ref(),
                 vendor_id,
                 application_id,
             )?
@@ -1386,7 +1599,7 @@ pub fn recover_imported_capsules(
             }
             if name.starts_with(IMPORT_TMP_PREFIX) {
                 if meta.is_dir() {
-                    fs::remove_dir_all(&path)?;
+                    remove_dir_tree_nofollow(&capsules_dir, &name, 64)?;
                     report.removed_temp_dirs += 1;
                 } else if meta.is_file() {
                     remove_regular_file_nofollow(&path)?;
@@ -1463,7 +1676,20 @@ pub fn recover_imported_capsules(
         )));
     }
 
+    report.removed_staging_dirs = cleanup_orphaned_staging_dirs_locked(&active_proof, enclave_dir)?;
+    let _ = cleanup_anti_rollback_temps_dir_locked(&active_proof, enclave_dir)?;
+
     Ok(report)
+}
+
+/// Variant of [`recover_imported_capsules`] continuously holding Level-0 shared lock on
+/// `trust_store_path` across recovery of imported capsules, staging, and anti-rollback temps.
+pub fn recover_imported_capsules_at_trust_store_path(
+    enclave_dir: &Path,
+    trust_store_path: &Path,
+) -> Result<ImportRecoveryReport> {
+    let locked_ts = TrustStore::open_locked(trust_store_path)?;
+    recover_imported_capsules(enclave_dir, locked_ts.store())
 }
 
 fn read_optional_imported_record(
@@ -1762,6 +1988,85 @@ fn cleanup_deployments_temp_files(enclave_dir: &Path) -> Result<usize> {
     Ok(cleaned)
 }
 
+fn cleanup_orphaned_staging_dirs_locked(
+    lock: &EnclaveLockProof<'_>,
+    enclave_dir: &Path,
+) -> Result<usize> {
+    if !lock.is_exclusive() {
+        return Err(NsepError::LockError(
+            "internal error: cleaning orphaned staging directories requires exclusive enclave lock"
+                .to_string(),
+        ));
+    }
+    let staging_root = enclave_dir.join("staging");
+    match fs::symlink_metadata(&staging_root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(NsepError::Io(e)),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(NsepError::UnsafePath(format!(
+                    "staging root `{}` must be a regular directory (not a symlink)",
+                    staging_root.display()
+                )));
+            }
+        }
+    }
+    ensure_dir_nofollow(&staging_root)?;
+    verify_private_staging_dir(&staging_root)?;
+
+    let mut entries: Vec<_> =
+        fs::read_dir(&staging_root)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    let mut removed = 0usize;
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("stage-") {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(NsepError::UnsafePath(format!(
+                "refusing symlink or non-directory staging entry `{}`",
+                path.display()
+            )));
+        }
+        remove_dir_tree_nofollow(&staging_root, &name, 64)?;
+        removed += 1;
+    }
+    if removed > 0 {
+        sync_dir_nofollow(&staging_root)?;
+    }
+    Ok(removed)
+}
+
+fn cleanup_anti_rollback_temps_dir_locked(
+    lock: &EnclaveLockProof<'_>,
+    enclave_dir: &Path,
+) -> Result<usize> {
+    if !lock.is_exclusive() {
+        return Err(NsepError::LockError(
+            "internal error: cleaning orphaned anti-rollback temp files requires exclusive enclave lock"
+                .to_string(),
+        ));
+    }
+    let arb_dir = enclave_dir.join("anti_rollback");
+    match fs::symlink_metadata(&arb_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(NsepError::Io(e)),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(NsepError::UnsafePath(format!(
+                    "anti_rollback directory `{}` must be a regular directory (not a symlink)",
+                    arb_dir.display()
+                )));
+            }
+        }
+    }
+    let store = FileAntiRollbackStore::new(arb_dir)?;
+    store.cleanup_all_orphaned_temps_under_enclave_lock(lock)
+}
+
 fn read_optional_pending_activation(
     pending_path: &Path,
     scope_id: &str,
@@ -1983,6 +2288,8 @@ fn reconcile_activation_state_inner(
         rolled_forward,
         aborted_uncommitted,
         cleaned_temp_files,
+        cleaned_staging_dirs: 0,
+        cleaned_anti_rollback_temps: 0,
         active_deployment: active_rec,
         active_release_floor: floor,
     })
@@ -2618,9 +2925,26 @@ mod tests {
             verify_capsule_for_enclave(&imp.enclave_capsule_dir, &store, &enclave_id, true)
                 .unwrap();
 
-        // Pre-create an unrelated directory in staging to confirm cleanup does not touch it.
+        // Pre-create a private `0o700` staging root with an unrelated directory to confirm cleanup
+        // does not touch it, and verify staging fails closed if called with a Shared lock.
         let staging_root = enclave_dir.join("staging");
-        fs::create_dir_all(staging_root.join("unrelated-existing")).unwrap();
+        ensure_private_dir_nofollow(&staging_root).unwrap();
+        ensure_private_dir_nofollow(&staging_root.join("unrelated-existing")).unwrap();
+
+        let shared_lock =
+            acquire_enclave_lock(&enclave_dir, LockMode::Shared, default_lock_wait()).unwrap();
+        let shared_err = stage_verified_payloads(
+            &shared_lock.proof(),
+            &imp.enclave_capsule_dir,
+            &enclave_dir,
+            &verified,
+        )
+        .expect_err("Shared lock must not allow staging");
+        assert!(matches!(shared_err, NsepError::LockError(_)));
+        drop(shared_lock);
+
+        let excl_lock =
+            acquire_enclave_lock(&enclave_dir, LockMode::Exclusive, default_lock_wait()).unwrap();
 
         // Simulate deterministic write corruption during streaming copy.
         let corrupt_hook = |buf: &mut [u8]| {
@@ -2629,6 +2953,7 @@ mod tests {
             }
         };
         let err = stage_verified_payloads_with_hook(
+            &excl_lock.proof(),
             &imp.enclave_capsule_dir,
             &enclave_dir,
             &verified,
@@ -2643,6 +2968,191 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["unrelated-existing".to_string()]);
+        drop(excl_lock);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let weak_dir = root.join("enclave-weak-staging");
+            let weak_arb = FileAntiRollbackStore::new(weak_dir.join("anti_rollback")).unwrap();
+            let weak_id =
+                LocalSoftwareEnclaveIdentityProvider::initialize(&weak_dir, "ent-x", "enclave-x")
+                    .unwrap();
+            approve_capsule(
+                &cap,
+                &store,
+                &ent,
+                &weak_id.instance_identity().unwrap(),
+                "ok-weak",
+            )
+            .unwrap();
+            let weak_imp = import_capsule(&cap, &weak_dir, &store, &weak_arb).unwrap();
+            let weak_verified =
+                verify_capsule_for_enclave(&weak_imp.enclave_capsule_dir, &store, &weak_id, true)
+                    .unwrap();
+            let weak_staging = weak_dir.join("staging");
+            fs::create_dir(&weak_staging).unwrap();
+            fs::set_permissions(&weak_staging, fs::Permissions::from_mode(0o755)).unwrap();
+            let weak_lock =
+                acquire_enclave_lock(&weak_dir, LockMode::Exclusive, default_lock_wait()).unwrap();
+            let weak_err = stage_verified_payloads(
+                &weak_lock.proof(),
+                &weak_imp.enclave_capsule_dir,
+                &weak_dir,
+                &weak_verified,
+            )
+            .expect_err("pre-existing 0o755 staging root must be rejected");
+            assert!(matches!(weak_err, NsepError::UnsafePath(_)));
+        }
+    }
+
+    #[test]
+    fn stage_verified_payloads_rejects_post_verify_tampering_symlinks_and_bad_entrypoint() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let vendor = LocalSoftwareKeyProvider::generate(
+            "v-st",
+            TrustDomain::Vendor,
+            KeyRole::VendorRelease,
+            "vendor-st",
+        )
+        .unwrap();
+        let ent = LocalSoftwareKeyProvider::generate(
+            "e-st",
+            TrustDomain::Enterprise,
+            KeyRole::EnterpriseApproval,
+            "ent-st",
+        )
+        .unwrap();
+        let mut store = TrustStore::new();
+        store.add_key(vendor.trusted_record()).unwrap();
+        store.add_key(ent.trusted_record()).unwrap();
+
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("run.sh"), b"#!/bin/sh\necho hi\n").unwrap();
+        fs::write(src.join("data.bin"), b"payload-data-0123456789").unwrap();
+        let cap = root.join("cap");
+        pack_capsule(
+            &PackRequest {
+                source_dir: src,
+                output_dir: cap.clone(),
+                application_id: "app-st".to_string(),
+                vendor_id: "vendor-st".to_string(),
+                application_version: "1.0.0".to_string(),
+                release_sequence: 1,
+                execution_requirements: ExecutionRequirements::simulated_demo(Some(
+                    "run.sh".to_string(),
+                )),
+            },
+            &vendor,
+        )
+        .unwrap();
+        let enclave_dir = root.join("enclave");
+        let enclave_id =
+            LocalSoftwareEnclaveIdentityProvider::initialize(&enclave_dir, "ent-st", "enclave-st")
+                .unwrap();
+        approve_capsule(
+            &cap,
+            &store,
+            &ent,
+            &enclave_id.instance_identity().unwrap(),
+            "st-ok",
+        )
+        .unwrap();
+        let anti_rb = FileAntiRollbackStore::new(enclave_dir.join("anti_rollback")).unwrap();
+        let imp = import_capsule(&cap, &enclave_dir, &store, &anti_rb).unwrap();
+        let verified =
+            verify_capsule_for_enclave(&imp.enclave_capsule_dir, &store, &enclave_id, true)
+                .unwrap();
+
+        let staging_root = enclave_dir.join("staging");
+        ensure_private_dir_nofollow(&staging_root).unwrap();
+        ensure_private_dir_nofollow(&staging_root.join("keep-unrelated")).unwrap();
+        let lock =
+            acquire_enclave_lock(&enclave_dir, LockMode::Exclusive, default_lock_wait()).unwrap();
+
+        // 1. Post-verify byte modification & truncation inside payload blob rejected.
+        let second = verified
+            .manifest
+            .payloads
+            .iter()
+            .find(|p| p.logical_path == "data.bin")
+            .unwrap();
+        let second_blob = imp
+            .enclave_capsule_dir
+            .join("payload")
+            .join(&second.content_address);
+        let orig_second = fs::read(&second_blob).unwrap();
+
+        let mut flipped = orig_second.clone();
+        flipped[0] ^= 0xFF;
+        fs::write(&second_blob, &flipped).unwrap();
+        assert!(matches!(
+            stage_verified_payloads(
+                &lock.proof(),
+                &imp.enclave_capsule_dir,
+                &enclave_dir,
+                &verified
+            )
+            .unwrap_err(),
+            NsepError::IntegrityFailure(_)
+        ));
+
+        fs::write(&second_blob, &orig_second[..4]).unwrap();
+        assert!(matches!(
+            stage_verified_payloads(
+                &lock.proof(),
+                &imp.enclave_capsule_dir,
+                &enclave_dir,
+                &verified
+            )
+            .unwrap_err(),
+            NsepError::IntegrityFailure(_)
+        ));
+        fs::write(&second_blob, &orig_second).unwrap();
+
+        // 2. Unrelated directory inside staging/ remains untouched, no leftover stage-* dirs.
+        let remaining: Vec<String> = fs::read_dir(&staging_root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining, vec!["keep-unrelated".to_string()]);
+
+        // 3. Bad entrypoint rejected before staging dir creation.
+        let mut bad_entry_verified = verified.clone();
+        bad_entry_verified
+            .manifest
+            .execution_requirements
+            .entrypoint = Some("nonexistent/payload.sh".to_string());
+        assert!(matches!(
+            stage_verified_payloads(
+                &lock.proof(),
+                &imp.enclave_capsule_dir,
+                &enclave_dir,
+                &bad_entry_verified,
+            )
+            .unwrap_err(),
+            NsepError::InvalidManifest(_)
+        ));
+
+        // 4. Symlinked payload blob rejected cleanly.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            fs::remove_file(&second_blob).unwrap();
+            symlink("/etc/hosts", &second_blob).unwrap();
+            assert!(matches!(
+                stage_verified_payloads(
+                    &lock.proof(),
+                    &imp.enclave_capsule_dir,
+                    &enclave_dir,
+                    &verified,
+                )
+                .unwrap_err(),
+                NsepError::UnsafePath(_)
+            ));
+        }
     }
 }
 
@@ -3283,5 +3793,236 @@ mod audit_010_recovery_tests {
                 .enclave_identity_generation,
             2
         );
+    }
+
+    #[test]
+    fn rr008_pending_activation_after_rotation_fails_import_and_floor_and_rr005_cleans_temps() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let vendor = LocalSoftwareKeyProvider::generate(
+            "v-008r",
+            TrustDomain::Vendor,
+            KeyRole::VendorRelease,
+            "vendor-r",
+        )
+        .unwrap();
+        let ent = LocalSoftwareKeyProvider::generate(
+            "e-008r",
+            TrustDomain::Enterprise,
+            KeyRole::EnterpriseApproval,
+            "ent-r",
+        )
+        .unwrap();
+        let mut store = TrustStore::new();
+        store.add_key(vendor.trusted_record()).unwrap();
+        store.add_key(ent.trusted_record()).unwrap();
+
+        let enclave_dir = root.join("enclave-r8");
+        let id1 =
+            LocalSoftwareEnclaveIdentityProvider::initialize(&enclave_dir, "ent-r", "enclave-r8")
+                .unwrap();
+        let pub1 = id1.instance_identity().unwrap();
+        let arb = FileAntiRollbackStore::new(enclave_dir.join("anti_rollback")).unwrap();
+        let att1 = SimulatedAttestationProvider::for_enclave(&pub1).unwrap();
+        let rt = SimulatedWorkloadRuntime;
+
+        let make_cap = |tag: &str, seq: u64| {
+            let src = root.join(format!("src-{tag}"));
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("run.sh"), format!("#!/bin/sh\necho {tag}\n")).unwrap();
+            let cap = root.join(format!("cap-{tag}"));
+            let sum = pack_capsule(
+                &PackRequest {
+                    source_dir: src,
+                    output_dir: cap.clone(),
+                    application_id: "app-r8".to_string(),
+                    vendor_id: "vendor-r".to_string(),
+                    application_version: format!("1.0.{seq}"),
+                    release_sequence: seq,
+                    execution_requirements: ExecutionRequirements::simulated_demo(Some(
+                        "run.sh".to_string(),
+                    )),
+                },
+                &vendor,
+            )
+            .unwrap();
+            (cap, sum.capsule_digest)
+        };
+
+        let (cap1, dig1) = make_cap("r1", 1);
+        approve_capsule(&cap1, &store, &ent, &pub1, "rel1").unwrap();
+        import_capsule(&cap1, &enclave_dir, &store, &arb).unwrap();
+
+        // Simulate crash mid-deploy at g1 leaving PendingActivationTx on disk before commit.
+        let deploy_lock =
+            acquire_enclave_lock(&enclave_dir, LockMode::Exclusive, default_lock_wait()).unwrap();
+        let crash_err = deploy_capsule_locked(
+            &deploy_lock,
+            &dig1,
+            &enclave_dir,
+            &store,
+            &id1,
+            &att1,
+            &arb,
+            &rt,
+            &ResourceLimits::default(),
+            Some(ActivationFaultPoint::AfterPendingTxBeforeAdvanceStore),
+        )
+        .unwrap_err();
+        assert!(matches!(crash_err, NsepError::Io(_)));
+        drop(deploy_lock);
+
+        let scope = release_scope_id("vendor-r", "app-r8").unwrap();
+        let pending_tx_path = pending_activation_path(&enclave_dir, &scope).unwrap();
+        assert!(pending_tx_path.exists());
+
+        // Rotate identity g1 -> g2 without reconciling deployment first.
+        let id2 = LocalSoftwareEnclaveIdentityProvider::rotate_identity(
+            &enclave_dir,
+            &store,
+            &ent,
+            "rot",
+        )
+        .unwrap();
+        let pub2 = id2.instance_identity().unwrap();
+
+        // Prepare release 2 bound to g2.
+        let (cap2, _) = make_cap("r2", 2);
+        approve_capsule(&cap2, &store, &ent, &pub2, "rel2").unwrap();
+
+        // RR-008: BOTH active_release_floor AND import_capsule MUST fail closed WITHOUT deleting
+        // or silently rolling forward the g1 PendingActivationTx!
+        let floor_err = active_release_floor(&enclave_dir, &arb, "vendor-r", "app-r8").unwrap_err();
+        assert!(matches!(floor_err, NsepError::ApprovalRequired(_)));
+        assert!(
+            pending_tx_path.exists(),
+            "active_release_floor must never delete identity-mismatched PendingActivationTx"
+        );
+
+        let imp_err = import_capsule(&cap2, &enclave_dir, &store, &arb).unwrap_err();
+        assert!(matches!(imp_err, NsepError::ApprovalRequired(_)));
+        assert!(
+            pending_tx_path.exists(),
+            "import_capsule must never delete identity-mismatched PendingActivationTx"
+        );
+
+        // Clean g1 pending tx using recover_active_deployment under g1 only? Under g2 it also rejects!
+        // Remove the simulated g1 pending tx only after verifying RR-008 preservation, then test
+        // RR-005 recovery cleanup of orphaned staging/stage-* and anti_rollback/.state-tmp-*!
+        remove_regular_file_nofollow(&pending_tx_path).unwrap();
+        let staging_dir = enclave_dir.join("staging");
+        ensure_private_dir_nofollow(&staging_dir).unwrap();
+        ensure_private_dir_nofollow(&staging_dir.join("stage-orphaned-1")).unwrap();
+        fs::write(staging_dir.join("stage-orphaned-1").join("blob"), b"abc").unwrap();
+        ensure_private_dir_nofollow(&staging_dir.join("keep-custom")).unwrap();
+        let arb_orphan = enclave_dir.join("anti_rollback").join(".state-tmp-legacy");
+        fs::write(&arb_orphan, b"partial").unwrap();
+
+        let rec =
+            recover_local_enclave_deployment(&enclave_dir, &store, "vendor-r", "app-r8").unwrap();
+        assert_eq!(rec.cleaned_staging_dirs, 1);
+        assert_eq!(rec.cleaned_anti_rollback_temps, 1);
+        assert!(!staging_dir.join("stage-orphaned-1").exists());
+        assert!(staging_dir.join("keep-custom").exists());
+        assert!(!arb_orphan.exists());
+    }
+
+    #[test]
+    fn workstream_d_metering_before_activation_crash_preserves_floor_and_at_least_once_semantics() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let vendor = LocalSoftwareKeyProvider::generate(
+            "v-wd",
+            TrustDomain::Vendor,
+            KeyRole::VendorRelease,
+            "vendor-wd",
+        )
+        .unwrap();
+        let ent = LocalSoftwareKeyProvider::generate(
+            "e-wd",
+            TrustDomain::Enterprise,
+            KeyRole::EnterpriseApproval,
+            "ent-wd",
+        )
+        .unwrap();
+        let mut store = TrustStore::new();
+        store.add_key(vendor.trusted_record()).unwrap();
+        store.add_key(ent.trusted_record()).unwrap();
+
+        let enclave_dir = root.join("enclave-wd");
+        let id =
+            LocalSoftwareEnclaveIdentityProvider::initialize(&enclave_dir, "ent-wd", "enclave-wd")
+                .unwrap();
+        let pub_id = id.instance_identity().unwrap();
+        let arb = FileAntiRollbackStore::new(enclave_dir.join("anti_rollback")).unwrap();
+        let att = SimulatedAttestationProvider::for_enclave(&pub_id).unwrap();
+        let rt = crate::providers::SimulatedWorkloadRuntime;
+
+        let src = root.join("src-wd");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("run.sh"), b"#!/bin/sh\necho wd\n").unwrap();
+        let cap = root.join("cap-wd");
+        let sum = crate::capsule::pack_capsule(
+            &crate::capsule::PackRequest {
+                source_dir: src,
+                output_dir: cap.clone(),
+                application_id: "app-wd".to_string(),
+                vendor_id: "vendor-wd".to_string(),
+                application_version: "1.0.0".to_string(),
+                release_sequence: 1,
+                execution_requirements: crate::manifest::ExecutionRequirements::simulated_demo(
+                    Some("run.sh".to_string()),
+                ),
+            },
+            &vendor,
+        )
+        .unwrap();
+        crate::capsule::approve_capsule(&cap, &store, &ent, &pub_id, "wd").unwrap();
+        import_capsule(&cap, &enclave_dir, &store, &arb).unwrap();
+
+        // Crash AFTER metering event recorded during deploy BEFORE activation PendingActivationTx:
+        let deploy_lock =
+            acquire_enclave_lock(&enclave_dir, LockMode::Exclusive, default_lock_wait()).unwrap();
+        let crash = deploy_capsule_locked(
+            &deploy_lock,
+            &sum.capsule_digest,
+            &enclave_dir,
+            &store,
+            &id,
+            &att,
+            &arb,
+            &rt,
+            &ResourceLimits::default(),
+            Some(ActivationFaultPoint::BeforePendingTxWrite),
+        )
+        .unwrap_err();
+        assert!(matches!(crash, NsepError::Io(_)));
+        drop(deploy_lock);
+
+        // Activation floor remains 0 (no release committed), while durable execution metering already
+        // recorded seq=1 (at-least-once metering semantics prior to activation commit).
+        assert_eq!(
+            active_release_floor(&enclave_dir, &arb, "vendor-wd", "app-wd").unwrap(),
+            0
+        );
+        let ledger = UsageLedger::open_scoped(&enclave_dir, "vendor-wd", "app-wd").unwrap();
+        assert_eq!(ledger.read_and_verify().unwrap().len(), 1);
+
+        // Retrying deploy succeeds cleanly, commits release floor = 1, and records seq=2 cleanly.
+        let ok = deploy_for_local_enclave(
+            &sum.capsule_digest,
+            &enclave_dir,
+            &store,
+            Some("enclave-wd"),
+            &rt,
+        )
+        .unwrap();
+        assert_eq!(ok.deployment.release_sequence, 1);
+        assert_eq!(ok.usage_event.seq, 2);
+        assert_eq!(
+            active_release_floor(&enclave_dir, &arb, "vendor-wd", "app-wd").unwrap(),
+            1
+        );
+        assert_eq!(ledger.read_and_verify().unwrap().len(), 2);
     }
 }

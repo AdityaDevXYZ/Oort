@@ -1,8 +1,8 @@
 # OORT Engineering Roadmap
 
 **Product:** OORT (by NECTRRA)  
-**Protocol:** Nectrra Sealed Execution Protocol (`NSEP`)  
-**Current Phase:** Phase 0 — Architecture & Specification
+**Protocol:** Nectrra Sealed Execution Protocol (`NSEP v0.1`)  
+**Current Phase:** Phase 1 Unix Prototype Complete (Phase 1.3-B Security Assurance Closed) — Ready for Phase 2 Entry Gate
 
 ---
 
@@ -10,40 +10,38 @@
 
 ```mermaid
 flowchart LR
-    P0["Phase 0: Architecture & Spec<br/>(Current)"] --> P1["Phase 1: MVP Local Lifecycle<br/>(NSEP Core + Simulated Providers)"]
-    P1 --> P2["Phase 2: OCI Runtime &<br/>Compliance Engine"]
-    P2 --> P3["Phase 3: Hardware Roots<br/>(TPM / TEE / HSM / TUF)"]
+    P0["Phase 0: Architecture & Spec<br/>(Completed)"] --> P1["Phase 1: Unix MVP Prototype<br/>(Completed — Phase 1.3-B Closed)"]
+    P1 --> P2["Phase 2: OCI Runtime, AEAD,<br/>SBOM/in-toto & Policy Engine"]
+    P2 --> P3["Phase 3: Hardware Roots<br/>(TPM / TEE / HSM / Full TUF)"]
     P3 --> P4["Phase 4: Vendor Portal,<br/>Diagnostics & Pilot"]
 ```
 
 ---
 
-## Phase 0: Architecture & Specification *(Current)*
+## Phase 0: Architecture & Specification *(Completed)*
 - **Objective:** Establish foundational architecture, trust model, protocol boundaries, MVP scope, and ADRs before writing application code.
-- **Deliverables:**
-  - `README.md`, `PRODUCT_BRIEF.md`, `ARCHITECTURE.md`, `THREAT_MODEL.md`, `MVP_SCOPE.md`, `ROADMAP.md`, `ADR/0001-foundational-decisions.md`.
-- **Exit Gate:** Stakeholder review and explicit approval of architecture and MVP scope.
+- **Deliverables:** `README.md`, `PRODUCT_BRIEF.md`, `ARCHITECTURE.md`, `THREAT_MODEL.md`, `MVP_SCOPE.md`, `ROADMAP.md`, `ADR/0001-foundational-decisions.md`.
 
 ---
 
-## Phase 1: MVP — Local End-to-End Lifecycle (`v0.1`)
-- **Objective:** Build the core Rust workspace and verify the full 9-step NSEP lifecycle locally using simulated hardware boundaries.
-- **Key Workstreams:**
-  - `nsep-core` library: canonical capsule format, AEAD layer sealing/unsealing, DSSE envelopes, Trust Registry loader, hash-chained ledger, strict receipt schema validator, trait boundaries (`AttestationProvider`, `AntiRollbackStore`, `KeyCustodyProvider`).
-  - `oort-pkg` CLI: deterministic packaging, SBOM/provenance attachment, capsule signing, receipt verification, update bundle generation.
-  - `oort-cp` CLI/daemon: offline verification, import, enterprise co-signing, simulated attestation check, demo workload execution, metering, receipt export, update processing.
-  - End-to-end automated test suite including negative/tamper cases.
-- **Exit Gate:** All 9 MVP lifecycle steps and tamper-detection tests pass reproducibly offline; zero custom crypto primitives; clear simulation labeling.
+## Phase 1: MVP — Local End-to-End Unix Prototype (`v0.1`) *(Completed)*
+- **Objective:** Build the core Rust workspace and verify the end-to-end NSEP lifecycle locally on POSIX/Unix using honest simulated hardware boundaries.
+- **Delivered Workstreams (`v0.1.0` + Phase 1.1–1.3-B Hardening):**
+  - `nsep-core` library: canonical CBOR (`serde_ipld_dagcbor`), DSSE v1 PAE (`dsse 0.1.7`), `TrustStore` v0.1 (`Vendor`/`Enterprise`/`Nectrra`), persistent software enclave instance identity + authenticated generation rotation, enclave-bound `EnterpriseApproval` v2, `ExecutionRequirements` v2, bounded 64 KiB streaming pack/verify/stage, scoped CBOR-v2 hash-chained `UsageLedger` + outbox receipts, atomic import/activation floor separation (`FileAntiRollbackStore`), cooperative `flock` + per-inode acyclic locks (`lock.rs`), and WAL crash recovery. (Note: AEAD layer encryption, SBOM/in-toto verification, OCI containers, and full offline TUF remain explicitly deferred to Phase 2/3 per `ADR/0002` Decision 4.)
+  - `oort-pkg` CLI: `keygen`, atomic `pack`, strict `inspect`, `verify` (enforcing `--target-identity` when `--require-approval`), and `receipt verify`.
+  - `oort-cp` CLI: `keygen`, `identity {init, show, rotate, recover}`, `inspect`, `verify`, `import`, `approve`, `deploy`, `usage {export, recover}`, `receipt verify`, and monotonic `update`.
+  - Assurance & CI gates: `#![forbid(unsafe_code)]`, `cargo clippy -D warnings`, offline unit/integration/`SIGKILL`/concurrency suite, `deny.toml`, and `.github/workflows/security-ci.yml` (`cargo-audit` / `cargo-deny` connected CI gate).
+- **Phase 1 Exit Status:** `PHASE 1 EXIT CONDITIONALLY APPROVED` (approved for local Unix protocol prototype; non-production boundary `COND-001`, Unix/POSIX `flock` constraint `COND-003`, and connected CI advisory execution `COND-005` apply; see `docs/SECURITY_ASSURANCE/PHASE_1_3_B_CONSOLIDATED_CLOSURE.md`).
 
 ---
 
-## Phase 2: Real Container Runtime & Compliance/Assurance Engine (`v0.2`)
-- **Objective:** Replace the local demo runner with real OCI workload execution and deepen policy-as-code & model provenance verification.
+## Phase 2: Real Container Runtime, AEAD Sealing & Compliance Engine (`v0.2`) *(Next)*
+- **Objective:** Replace the local demo runner with rootless OCI workload isolation, add AEAD payload layer encryption/DEK wrapping, and integrate SBOM/provenance & policy-as-code enforcement.
 - **Key Workstreams:**
-  - OCI Runtime Adapter (`containerd` / `crun` / rootless container execution without outbound network namespaces).
-  - Full SBOM (SPDX 2.3/3.0 & CycloneDX) and in-toto SLSA provenance verification.
-  - Policy-as-Code Compliance & Assurance Engine (OPA/Rego or Cedar integration) generating signed Assurance Evidence Bundles.
-  - AI Model Lifecycle Registry (`Imported` -> `Approved` -> `Active` -> `Deprecated` -> `Revoked`) and weight-shard verification.
+  - Execute connected CI `cargo-audit` + `cargo-deny` cleanly; evaluate direct `cbor4ii` simplification vs `serde_ipld_dagcbor` (`syn` deduplication) and complete multi-target offline vendor cache (`RR-010`).
+  - OCI Runtime Adapter (`containerd` / `crun` / rootless container execution with read-only rootfs, `seccomp`, and enforced network/memory constraints).
+  - Streaming AEAD layer encryption (`AES-256-GCM` / `ChaCha20-Poly1305`) and policy-gated DEK wrapping (`RR-011`).
+  - SPDX 2.3/3.0 / CycloneDX SBOM & in-toto SLSA provenance verification, Policy-as-Code Compliance Engine (OPA/Cedar), and re-import approval merging ergonomics (`RR-009`).
 - **Exit Gate:** Unmodified containerized AI inference demo runs in network-isolated OCI runtime under NSEP dual-authority and produces signed assurance bundles.
 
 ---

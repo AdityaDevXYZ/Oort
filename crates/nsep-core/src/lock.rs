@@ -14,15 +14,22 @@
 //!     objects at lock paths fail closed with [`NsepError::UnsafePath`].
 //! - **Non-Unix platforms (`#[cfg(not(unix))]`):** Advisory file locking fails closed with
 //!   [`NsepError::LockError`] rather than silently executing unlocked.
-//! - **Strict Non-Reentrancy & Lock Hierarchy:**
-//!   1. Standalone `TrustStore` lock (`TsLock`), never held simultaneously with enclave/capsule locks.
-//!   2. Enclave root lock (`L1`: `<enclave_dir>/.locks/enclave.lock`) — or external capsule sibling
-//!      lock (`L1_cap`) for non-enclave capsules.
-//!   3. Metering scope lock (`L2`: `<enclave_dir>/.locks/<metering_scope_id>.lock` or standalone
-//!      `<parent>/.locks/ledger-<sha256>.lock`), always acquired strictly after `L1` when scoped.
-//!   4. Anti-rollback scope lock (`L3`: `<arb_root>/.locks/arb-<sha256>.lock`), always lowest in
-//!      the hierarchy.
+//! - **Strict Non-Reentrancy & Global Acyclic Lock Hierarchy:**
+//!   1. `TrustStore` lock (`TsLock`, Level 0: `<parent>/.<name>.oort.lock`). May be held `Shared`
+//!      across enclave verification, rotation/recovery, import, approval, deployment, or updates so
+//!      concurrent `TrustStore` updates cannot invalidate an in-flight verification snapshot.
+//!   2. Enclave root lock (`L1`, Level 1: `<enclave_dir>/.locks/enclave.lock`) — or external
+//!      capsule sibling lock (`L1_cap`, Level 1) for non-enclave capsules (`L1` and `L1_cap` are
+//!      mutually disjoint and never nested on the same thread).
+//!   3. Metering scope lock (`L2`, Level 2: `<enclave_dir>/.locks/<metering_scope_id>.lock` or
+//!      standalone `<parent>/.locks/ledger-<sha256>.lock`), strictly after `L1` when scoped.
+//!   4. Anti-rollback scope lock (`L3`, Level 3: `<arb_root>/.locks/arb-<sha256>.lock`), always
+//!      lowest in the hierarchy.
+//!
+//!   Thread-local tier tracking rejects any downward or cross-tier inversion (`L1 -> TsLock`,
+//!   `L2 -> L1`, `L3 -> L2`, `L1 <-> L1_cap`) immediately with [`NsepError::LockError`].
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -48,6 +55,72 @@ pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 pub const ENV_LOCK_TIMEOUT_MS: &str = "OORT_LOCK_TIMEOUT_MS";
 
 const MAX_INODE_RACE_RETRIES: usize = 8;
+
+/// Global acyclic lock hierarchy tiers enforced per-thread across typed OORT lock acquisitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LockTier {
+    TrustStore = 0,
+    Enclave = 1,
+    Capsule = 2,
+    Metering = 3,
+    AntiRollback = 4,
+}
+
+impl LockTier {
+    fn rank(self) -> u8 {
+        match self {
+            LockTier::TrustStore => 0,
+            LockTier::Enclave => 1,
+            LockTier::Capsule | LockTier::Metering => 2,
+            LockTier::AntiRollback => 3,
+        }
+    }
+}
+
+thread_local! {
+    static HELD_LOCK_TIERS: RefCell<Vec<LockTier>> = const { RefCell::new(Vec::new()) };
+}
+
+#[derive(Debug)]
+struct TierPermit {
+    tier: LockTier,
+}
+
+impl TierPermit {
+    fn acquire(tier: LockTier, lock_desc: &str) -> Result<Self> {
+        HELD_LOCK_TIERS.with(|cell| {
+            let mut held = cell.borrow_mut();
+            let req_rank = tier.rank();
+            for &existing in held.iter() {
+                if existing.rank() > req_rank {
+                    return Err(NsepError::LockError(format!(
+                        "lock hierarchy violation acquiring {tier:?} `{lock_desc}` while thread holds higher-numbered tier {existing:?}"
+                    )));
+                }
+                if (tier == LockTier::Capsule && existing == LockTier::Metering)
+                    || (tier == LockTier::Metering && existing == LockTier::Capsule)
+                {
+                    return Err(NsepError::LockError(format!(
+                        "lock hierarchy violation: cannot nest {tier:?} `{lock_desc}` while holding {existing:?}"
+                    )));
+                }
+            }
+            held.push(tier);
+            Ok(Self { tier })
+        })
+    }
+}
+
+impl Drop for TierPermit {
+    fn drop(&mut self) {
+        HELD_LOCK_TIERS.with(|cell| {
+            let mut held = cell.borrow_mut();
+            if let Some(pos) = held.iter().rposition(|t| *t == self.tier) {
+                held.remove(pos);
+            }
+        });
+    }
+}
 
 /// Lock compatibility mode requested from [`OortAdvisoryLock`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,6 +377,7 @@ pub struct AdvisoryLockGuard {
     file: Option<File>,
     #[cfg(unix)]
     inproc: Option<InProcLockPermit>,
+    _tier: Option<TierPermit>,
 }
 
 impl AdvisoryLockGuard {
@@ -346,7 +420,7 @@ impl OortAdvisoryLock {
         mode: LockMode,
         wait: LockWait,
     ) -> Result<AdvisoryLockGuard> {
-        acquire_lock_internal(lock_path, mode, wait, false)
+        acquire_lock_internal(lock_path, mode, wait, false, None)
     }
 }
 
@@ -442,11 +516,16 @@ fn acquire_lock_internal(
     mode: LockMode,
     wait: LockWait,
     allow_rofs_if_missing_for_shared: bool,
+    tier: Option<LockTier>,
 ) -> Result<AdvisoryLockGuard> {
     let _ = allow_rofs_if_missing_for_shared;
     validate_regular_file_path_syntax(lock_path)?;
     let parent = path_parent_or_dot(lock_path);
     check_no_intermediate_user_symlinks(parent)?;
+    let tier_permit = match tier {
+        Some(t) => Some(TierPermit::acquire(t, &lock_path.display().to_string())?),
+        None => None,
+    };
 
     #[cfg(not(unix))]
     {
@@ -600,6 +679,7 @@ fn acquire_lock_internal(
                             mode,
                             file: Some(file),
                             inproc: Some(inproc),
+                            _tier: tier_permit,
                         });
                     }
                     if attempt + 1 >= MAX_INODE_RACE_RETRIES {
@@ -715,7 +795,7 @@ pub fn acquire_enclave_lock(
     let locks_dir = enclave_locks_dir(enclave_dir);
     ensure_private_dir_nofollow(&locks_dir)?;
     let lock_path = locks_dir.join("enclave.lock");
-    let guard = OortAdvisoryLock::acquire_in_existing_dir(&lock_path, mode, wait)?;
+    let guard = acquire_lock_internal(&lock_path, mode, wait, false, Some(LockTier::Enclave))?;
     Ok(EnclaveLockGuard { _guard: guard })
 }
 
@@ -731,7 +811,7 @@ pub(crate) fn acquire_metering_lock_under_enclave(
     let locks_dir = enclave_locks_dir(enclave_dir);
     ensure_private_dir_nofollow(&locks_dir)?;
     let lock_path = locks_dir.join(format!("{scope_id}.lock"));
-    let guard = OortAdvisoryLock::acquire_in_existing_dir(&lock_path, mode, wait)?;
+    let guard = acquire_lock_internal(&lock_path, mode, wait, false, Some(LockTier::Metering))?;
     Ok(MeteringLockGuard { _guard: guard })
 }
 
@@ -774,7 +854,7 @@ pub(crate) fn acquire_standalone_ledger_lock(
         })?
         .as_encoded_bytes();
     let lock_path = locks_dir.join(format!("ledger-{}.lock", sha256_hex(file_bytes)));
-    let guard = OortAdvisoryLock::acquire_in_existing_dir(&lock_path, mode, wait)?;
+    let guard = acquire_lock_internal(&lock_path, mode, wait, false, Some(LockTier::Metering))?;
     Ok(ScopedMeteringLockGuard {
         metering: MeteringLockGuard { _guard: guard },
         _enclave: None,
@@ -793,7 +873,7 @@ pub(crate) fn acquire_anti_rollback_lock(
     let locks_dir = arb_root_dir.join(".locks");
     ensure_private_dir_nofollow(&locks_dir)?;
     let lock_path = locks_dir.join(format!("arb-{}.lock", sha256_hex(scope_id.as_bytes())));
-    let guard = OortAdvisoryLock::acquire_in_existing_dir(&lock_path, mode, wait)?;
+    let guard = acquire_lock_internal(&lock_path, mode, wait, false, Some(LockTier::AntiRollback))?;
     Ok(AntiRollbackLockGuard { _guard: guard })
 }
 
@@ -841,7 +921,13 @@ pub(crate) fn acquire_trust_store_write_lock(
     let lock_path = trust_store_lock_path(store_path)?;
     let parent = path_parent_or_dot(&lock_path);
     ensure_dir_nofollow(parent)?;
-    let guard = OortAdvisoryLock::acquire_in_existing_dir(&lock_path, LockMode::Exclusive, wait)?;
+    let guard = acquire_lock_internal(
+        &lock_path,
+        LockMode::Exclusive,
+        wait,
+        false,
+        Some(LockTier::TrustStore),
+    )?;
     Ok(TrustStoreLockGuard { _guard: guard })
 }
 
@@ -859,12 +945,23 @@ pub(crate) fn acquire_trust_store_read_lock(
     ensure_dir_nofollow(parent)?;
     match fs::symlink_metadata(&lock_path) {
         Ok(_) => {
-            let guard =
-                OortAdvisoryLock::acquire_in_existing_dir(&lock_path, LockMode::Shared, wait)?;
+            let guard = acquire_lock_internal(
+                &lock_path,
+                LockMode::Shared,
+                wait,
+                false,
+                Some(LockTier::TrustStore),
+            )?;
             Ok(Some(TrustStoreLockGuard { _guard: guard }))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            match OortAdvisoryLock::acquire_in_existing_dir(&lock_path, LockMode::Shared, wait) {
+            match acquire_lock_internal(
+                &lock_path,
+                LockMode::Shared,
+                wait,
+                false,
+                Some(LockTier::TrustStore),
+            ) {
                 Ok(guard) => Ok(Some(TrustStoreLockGuard { _guard: guard })),
                 Err(err) if cfg!(unix) && is_erofs_error(&err) => Ok(None),
                 Err(err) => Err(err),
@@ -934,7 +1031,13 @@ pub(crate) fn acquire_external_capsule_write_lock(
     let lock_path = external_capsule_lock_path(capsule_dir)?;
     let parent = path_parent_or_dot(&lock_path);
     ensure_dir_nofollow(parent)?;
-    let guard = OortAdvisoryLock::acquire_in_existing_dir(&lock_path, LockMode::Exclusive, wait)?;
+    let guard = acquire_lock_internal(
+        &lock_path,
+        LockMode::Exclusive,
+        wait,
+        false,
+        Some(LockTier::Capsule),
+    )?;
     Ok(CapsuleLockGuard { _guard: guard })
 }
 
@@ -950,12 +1053,23 @@ pub(crate) fn acquire_external_capsule_read_lock(
     ensure_dir_nofollow(parent)?;
     match fs::symlink_metadata(&lock_path) {
         Ok(_) => {
-            let guard =
-                OortAdvisoryLock::acquire_in_existing_dir(&lock_path, LockMode::Shared, wait)?;
+            let guard = acquire_lock_internal(
+                &lock_path,
+                LockMode::Shared,
+                wait,
+                false,
+                Some(LockTier::Capsule),
+            )?;
             Ok(Some(CapsuleLockGuard { _guard: guard }))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            match OortAdvisoryLock::acquire_in_existing_dir(&lock_path, LockMode::Shared, wait) {
+            match acquire_lock_internal(
+                &lock_path,
+                LockMode::Shared,
+                wait,
+                false,
+                Some(LockTier::Capsule),
+            ) {
                 Ok(guard) => Ok(Some(CapsuleLockGuard { _guard: guard })),
                 Err(err) if cfg!(unix) && is_erofs_error(&err) => Ok(None),
                 Err(err) => Err(err),

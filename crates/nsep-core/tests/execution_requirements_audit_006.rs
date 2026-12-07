@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use nsep_core::capsule::{approve_capsule, pack_capsule, verify_capsule, PackRequest};
 use nsep_core::cbor::from_canonical_cbor;
-use nsep_core::control_plane::{deploy_capsule, import_capsule, stage_verified_payloads};
+use nsep_core::control_plane::{deploy_capsule, import_capsule};
 use nsep_core::error::{NsepError, Result};
 use nsep_core::manifest::{
     CapsuleManifest, ExecutionRequirements, SimulationPolicy, BYTES_PER_MIB,
@@ -613,7 +613,22 @@ fn attestation_rejects_simulated_missing_stale_invalid_and_mismatched_and_accept
 
     // 7. Direct runtime call tests: missing attestation (None), simulated evidence (Simulated),
     //    capsule mismatch in challenge, and runtime_id mismatch in challenge all rejected!
-    let staged = stage_verified_payloads(&cap_dir, &enclave, &verified).unwrap();
+    let stage_tmp_hw = tempfile::tempdir().unwrap();
+    let mut expected_hw = std::collections::BTreeMap::new();
+    for entry in &verified.manifest.payloads {
+        let dst = stage_tmp_hw.path().join(&entry.logical_path);
+        if let Some(p) = dst.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::copy(cap_dir.join("payload").join(&entry.content_address), &dst).unwrap();
+        expected_hw.insert(
+            entry.logical_path.clone(),
+            nsep_core::providers::StagedPayloadExpectation {
+                sha256: entry.sha256.clone(),
+                size: entry.size,
+            },
+        );
+    }
     let valid_challenge =
         build_deployment_challenge(&dig_hw, &hw_probe.capabilities().runtime_id).unwrap();
     let mut base_spec = DeploymentSpec {
@@ -621,9 +636,9 @@ fn attestation_rejects_simulated_missing_stale_invalid_and_mismatched_and_accept
         vendor_id: verified.manifest.vendor_id.clone(),
         application_version: verified.manifest.application_version.clone(),
         capsule_digest: verified.capsule_digest.clone(),
-        staged_capsule_digest: staged.capsule_digest().to_string(),
-        staging_dir: staged.path().to_path_buf(),
-        expected_payloads: staged.expected_payloads().clone(),
+        staged_capsule_digest: verified.capsule_digest.clone(),
+        staging_dir: stage_tmp_hw.path().to_path_buf(),
+        expected_payloads: expected_hw,
         execution_requirements: verified.manifest.execution_requirements.clone(),
         authenticated_manifest_cbor: verified.manifest_bytes.clone(),
         deployment_challenge: valid_challenge.clone(),
@@ -985,7 +1000,22 @@ fn midflight_runtime_capability_downgrade_and_caller_spec_tampering_fail_closed(
 
     // 2. Caller-constructed DeploymentSpec cannot weaken authenticated manifest requirements.
     let verified = verify_capsule(&cap_dir, &fx.trust_store, true).unwrap();
-    let staged = stage_verified_payloads(&cap_dir, &enclave, &verified).unwrap();
+    let stage_tmp_strict = tempfile::tempdir().unwrap();
+    let mut expected_strict = std::collections::BTreeMap::new();
+    for entry in &verified.manifest.payloads {
+        let dst = stage_tmp_strict.path().join(&entry.logical_path);
+        if let Some(p) = dst.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::copy(cap_dir.join("payload").join(&entry.content_address), &dst).unwrap();
+        expected_strict.insert(
+            entry.logical_path.clone(),
+            nsep_core::providers::StagedPayloadExpectation {
+                sha256: entry.sha256.clone(),
+                size: entry.size,
+            },
+        );
+    }
     let hw_probe = ConfigurableProbeRuntime::new(non_sim_enforcing_caps());
     let challenge =
         build_deployment_challenge(&dig_strict, &hw_probe.capabilities().runtime_id).unwrap();
@@ -998,9 +1028,9 @@ fn midflight_runtime_capability_downgrade_and_caller_spec_tampering_fail_closed(
         vendor_id: verified.manifest.vendor_id.clone(),
         application_version: verified.manifest.application_version.clone(),
         capsule_digest: verified.capsule_digest.clone(),
-        staged_capsule_digest: staged.capsule_digest().to_string(),
-        staging_dir: staged.path().to_path_buf(),
-        expected_payloads: staged.expected_payloads().clone(),
+        staged_capsule_digest: verified.capsule_digest.clone(),
+        staging_dir: stage_tmp_strict.path().to_path_buf(),
+        expected_payloads: expected_strict,
         execution_requirements: ExecutionRequirements::simulated_demo(Some("run.sh".to_string())),
         authenticated_manifest_cbor: verified.manifest_bytes.clone(),
         deployment_challenge: challenge.clone(),

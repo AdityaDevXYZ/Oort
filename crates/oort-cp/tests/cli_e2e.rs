@@ -1815,4 +1815,102 @@ fn cli_multiprocess_locks_prevent_races_and_interleaving() {
             "enc-cli-012",
         ],
     );
+
+    // RR-004: `oort-pkg verify --require-approval` WITHOUT `--target-identity` MUST FAIL CLOSED
+    // (must never accept legacy unbound v1 approvals or skip target enclave binding), while
+    // passing `--target-identity` verifies enclave-bound v2 approvals cleanly!
+    let pub_id_v2_path = root.join("enc-cli-012-pub.json");
+    run_ok(
+        &cp,
+        &[
+            "identity",
+            "show",
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--out",
+            pub_id_v2_path.to_str().unwrap(),
+        ],
+    );
+    let pkg_no_target = Command::new(&pkg)
+        .args([
+            "verify",
+            cap_v2.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--require-approval",
+        ])
+        .output()
+        .expect("spawn oort-pkg verify --require-approval without target");
+    assert_eq!(pkg_no_target.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&pkg_no_target.stderr).contains("target-identity"),
+        "expected target-identity error, got: {}",
+        String::from_utf8_lossy(&pkg_no_target.stderr)
+    );
+    run_ok(
+        &pkg,
+        &[
+            "verify",
+            cap_v2.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--require-approval",
+            "--target-identity",
+            pub_id_v2_path.to_str().unwrap(),
+        ],
+    );
+
+    // RR-006: `oort-pkg inspect` and `LocalSoftwareKeyProvider::load_from_path` reject ancestor
+    // directory symlinks!
+    #[cfg(unix)]
+    {
+        let sym_parent = root.join("sym-ancestor-dir");
+        std::os::unix::fs::symlink(cap_v2.parent().unwrap(), &sym_parent).unwrap();
+        let sym_cap = sym_parent.join(cap_v2.file_name().unwrap());
+        let pkg_sym_inspect = Command::new(&pkg)
+            .args(["inspect", sym_cap.to_str().unwrap()])
+            .output()
+            .expect("spawn oort-pkg inspect symlink ancestor");
+        assert_eq!(pkg_sym_inspect.status.code(), Some(2));
+
+        let keys_real = root.join("real-key-dir");
+        fs::create_dir_all(&keys_real).unwrap();
+        let key_out = keys_real.join("vendor-rr006.key.json");
+        run_ok(
+            &pkg,
+            &[
+                "keygen",
+                "--key-id",
+                "v-rr006",
+                "--vendor-id",
+                "vendor-rr006",
+                "--out",
+                key_out.to_str().unwrap(),
+            ],
+        );
+        let sym_keys_parent = root.join("sym-keys-dir");
+        std::os::unix::fs::symlink(&keys_real, &sym_keys_parent).unwrap();
+        let sym_key = sym_keys_parent.join("vendor-rr006.key.json");
+        assert!(matches!(
+            nsep_core::providers::LocalSoftwareKeyProvider::load_from_path(&sym_key).unwrap_err(),
+            nsep_core::error::NsepError::UnsafePath(_)
+        ));
+    }
+
+    // RR-003 CLI: `oort-cp identity recover` runs cleanly against a TrustStore-verified identity.
+    let rec_out = run_ok(
+        &cp,
+        &[
+            "identity",
+            "recover",
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    let rec_json: serde_json::Value = serde_json::from_slice(&rec_out.stdout).unwrap();
+    assert_eq!(rec_json["recovery"]["identity"]["identity_generation"], 4);
 }

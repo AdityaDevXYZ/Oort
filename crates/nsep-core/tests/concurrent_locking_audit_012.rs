@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 
 use nsep_core::capsule::{approve_capsule, pack_capsule, PackRequest};
 use nsep_core::control_plane::{
-    deploy_capsule, import_capsule, list_imported_capsules, load_active_deployment_for_enclave,
-    load_imported_capsule, recover_active_deployment, recover_imported_capsules, update_capsule,
+    deploy_capsule, deploy_for_local_enclave_at_trust_store_path, import_capsule,
+    list_imported_capsules, load_active_deployment_for_enclave, load_imported_capsule,
+    recover_active_deployment, recover_imported_capsules, update_capsule,
 };
 use nsep_core::error::NsepError;
 use nsep_core::lock::{
@@ -25,13 +26,16 @@ use nsep_core::lock::{
 };
 use nsep_core::manifest::ExecutionRequirements;
 use nsep_core::metering::{
-    export_signed_receipt, metering_scope_id, recover_scoped_metering, verify_signed_receipt,
-    ReceiptVerifyOptions, UsageLedger,
+    export_local_enclave_signed_receipt_at_trust_store_path, export_signed_receipt,
+    metering_scope_id, recover_scoped_metering, verify_signed_receipt, ReceiptVerifyOptions,
+    UsageLedger,
 };
 use nsep_core::providers::{
-    AntiRollbackStore, EnclaveIdentityProvider, EnclaveInstanceIdentity, FileAntiRollbackStore,
-    KeyCustodyProvider, LocalSoftwareEnclaveIdentityProvider, LocalSoftwareKeyProvider,
-    SimulatedAttestationProvider, SimulatedWorkloadRuntime,
+    AntiRollbackStore, DeploymentExecutionResult, DeploymentSpec, EnclaveIdentityProvider,
+    EnclaveInstanceIdentity, FileAntiRollbackStore, KeyCustodyProvider,
+    LocalSoftwareEnclaveIdentityProvider, LocalSoftwareKeyProvider, MemoryEnforcementCapability,
+    NetworkIsolationCapability, RuntimeAttestationCapability, RuntimeCapabilities,
+    RuntimeSimulationKind, SimulatedAttestationProvider, SimulatedWorkloadRuntime, WorkloadRuntime,
 };
 use nsep_core::trust::{KeyRole, TrustDomain, TrustStore};
 use tempfile::TempDir;
@@ -260,26 +264,48 @@ fn __audit012_worker_dispatch() {
         }
         "metering_record" => {
             let enclave = PathBuf::from(env_req("OORT_W_ENCLAVE"));
-            let vendor = env_req("OORT_W_VENDOR");
-            let app = env_req("OORT_W_APP");
+            let ts_path = PathBuf::from(env_req("OORT_W_TS"));
             let digest = env_req("OORT_W_DIGEST");
             let count: usize = env_req("OORT_W_COUNT").parse().expect("count");
             let units: u64 = env_req("OORT_W_UNITS").parse().expect("units");
+            struct NoForkRt(u64);
+            impl WorkloadRuntime for NoForkRt {
+                fn capabilities(&self) -> RuntimeCapabilities {
+                    RuntimeCapabilities {
+                        runtime_id: "audit-012-nofork-rt".to_string(),
+                        expected_enclave_id: None,
+                        simulation: RuntimeSimulationKind::Simulated,
+                        attestation: RuntimeAttestationCapability::SimulatedOnly,
+                        network_isolation: NetworkIsolationCapability::None,
+                        memory: MemoryEnforcementCapability::UnenforceableOrUnknown,
+                    }
+                }
+                fn is_simulated(&self) -> bool {
+                    true
+                }
+                fn deploy_and_run(
+                    &self,
+                    _spec: &DeploymentSpec,
+                ) -> nsep_core::error::Result<DeploymentExecutionResult> {
+                    Ok(DeploymentExecutionResult {
+                        entrypoint: None,
+                        exit_code: 0,
+                        simulated: true,
+                        stdout: String::new(),
+                        synthetic_usage_units: self.0,
+                        notice: "audit-012 worker".to_string(),
+                    })
+                }
+            }
+            let rt = NoForkRt(units);
             emit_worker("READY");
             let _ = read_stdin_line();
-            let anti_rb = FileAntiRollbackStore::new(enclave.join("anti_rollback")).expect("arb");
-            let ledger = UsageLedger::open_scoped(&enclave, &vendor, &app).expect("ledger");
             let mut seqs = Vec::new();
             for _ in 0..count {
-                match ledger.record_event(
-                    &anti_rb,
-                    &digest,
-                    &app,
-                    &vendor,
-                    "synthetic_demo_runs",
-                    units,
+                match deploy_for_local_enclave_at_trust_store_path(
+                    &digest, &enclave, &ts_path, None, &rt,
                 ) {
-                    Ok(ev) => seqs.push(ev.seq.to_string()),
+                    Ok(sum) => seqs.push(sum.usage_event.seq.to_string()),
                     Err(e) => {
                         emit_worker(&format!("ERR:{}:{e}", error_tag(&e)));
                         return;
@@ -287,6 +313,47 @@ fn __audit012_worker_dispatch() {
                 }
             }
             emit_worker(&format!("OK:{}", seqs.join(",")));
+        }
+        "ts_update_dummy" => {
+            let ts_path = PathBuf::from(env_req("OORT_W_TS"));
+            let key_id = env_req("OORT_W_KEY_ID");
+            let k = LocalSoftwareKeyProvider::generate(
+                &key_id,
+                TrustDomain::Enterprise,
+                KeyRole::EnterpriseMetering,
+                "enc-012",
+            )
+            .expect("gen");
+            let rec = k.trusted_record();
+            emit_worker("READY");
+            let _ = read_stdin_line();
+            match TrustStore::update_at_path(&ts_path, |ts| ts.add_key(rec.clone())) {
+                Ok(_) => emit_worker("OK"),
+                Err(e) => emit_worker(&format!("ERR:{}:{e}", error_tag(&e))),
+            }
+        }
+        "export_local_ts" => {
+            let enclave = PathBuf::from(env_req("OORT_W_ENCLAVE"));
+            let ts_path = PathBuf::from(env_req("OORT_W_TS"));
+            let vendor = env_req("OORT_W_VENDOR");
+            let app = env_req("OORT_W_APP");
+            let key_path = PathBuf::from(env_req("OORT_W_KEY"));
+            let out_path = PathBuf::from(env_req("OORT_W_OUT"));
+            let key = LocalSoftwareKeyProvider::load_from_path(&key_path).expect("key");
+            emit_worker("READY");
+            let _ = read_stdin_line();
+            match export_local_enclave_signed_receipt_at_trust_store_path(
+                &enclave,
+                Some(&ts_path),
+                &key,
+                None,
+                &vendor,
+                &app,
+                &out_path,
+            ) {
+                Ok(rcpt) => emit_worker(&format!("OK:{}-{}", rcpt.seq_start, rcpt.seq_end)),
+                Err(e) => emit_worker(&format!("ERR:{}:{e}", error_tag(&e))),
+            }
         }
         "hold_scope_lock" => {
             let enclave = PathBuf::from(env_req("OORT_W_ENCLAVE"));
@@ -900,20 +967,23 @@ fn lock_primitives_cross_process_exclusivity_shared_crash_and_safety() {
 #[test]
 fn concurrent_multiprocess_metering_export_recovery_and_scope_isolation() {
     let fx = Audit012Fixture::new();
-    let (_, dig_a) = fx.build_approved_capsule("cap-a", "app-a", "1.0.0", 1, "a");
-    let (_, dig_b) = fx.build_approved_capsule("cap-b", "app-b", "1.0.0", 1, "b");
+    let (cap_a, dig_a) = fx.build_approved_capsule("cap-a", "app-a", "1.0.0", 1, "a");
+    let (cap_b, dig_b) = fx.build_approved_capsule("cap-b", "app-b", "1.0.0", 1, "b");
+    let anti_rb = FileAntiRollbackStore::new(fx.enclave.join("anti_rollback")).unwrap();
+    import_capsule(&cap_a, &fx.enclave, &fx.trust_store, &anti_rb).unwrap();
+    import_capsule(&cap_b, &fx.enclave, &fx.trust_store, &anti_rb).unwrap();
     let enc_str = fx.enclave.to_string_lossy().into_owned();
+    let ts_str = fx.ts_path.to_string_lossy().into_owned();
     let meter_key_str = fx.ent_meter_key_path.to_string_lossy().into_owned();
 
-    // I & J: 6 OS processes concurrently append 5 events each (30 total) into ONE scope.
+    // I & J: 6 OS processes concurrently deploy/record 5 events each (30 total) into ONE scope.
     let mut rec_workers: Vec<WorkerProc> = (0..6)
         .map(|_| {
             WorkerProc::spawn(
                 "metering_record",
                 &[
                     ("OORT_W_ENCLAVE", &enc_str),
-                    ("OORT_W_VENDOR", "vendor-012"),
-                    ("OORT_W_APP", "app-a"),
+                    ("OORT_W_TS", &ts_str),
                     ("OORT_W_DIGEST", &dig_a),
                     ("OORT_W_COUNT", "5"),
                     ("OORT_W_UNITS", "3"),
@@ -953,17 +1023,23 @@ fn concurrent_multiprocess_metering_export_recovery_and_scope_isolation() {
     // K: Record a second capsule group (say seq 31..=32 under same app/cap? Wait: seq 1..=30 is ONE
     // group, plus append a different unit_kind or digest so two groups exist) + 4 parallel exporters
     // compete safely: at most ONE wins per export group with zero duplicate/skipped ranges!
-    let (_cap_a2, dig_a2) = fx.build_approved_capsule("cap-a2", "app-a", "2.0.0", 2, "a2");
-    ledger_a
-        .record_event(
-            &anti_rb,
-            &dig_a2,
-            "app-a",
-            "vendor-012",
-            "synthetic_demo_runs",
-            7,
-        )
-        .unwrap();
+    let (cap_a2, dig_a2) = fx.build_approved_capsule("cap-a2", "app-a", "2.0.0", 2, "a2");
+    import_capsule(&cap_a2, &fx.enclave, &fx.trust_store, &anti_rb).unwrap();
+    let rt_7 = SimulatedWorkloadRuntime;
+    let id_p = LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir(&fx.enclave).unwrap();
+    let att_p =
+        SimulatedAttestationProvider::for_enclave(&id_p.instance_identity().unwrap()).unwrap();
+    let dep_31 = deploy_capsule(
+        &dig_a2,
+        &fx.enclave,
+        &fx.trust_store,
+        &id_p,
+        &att_p,
+        &anti_rb,
+        &rt_7,
+    )
+    .unwrap();
+    assert_eq!(dep_31.usage_event.seq, 31);
 
     let exp_out_dir = fx.root.join("concurrent-exports");
     fs::create_dir_all(&exp_out_dir).unwrap();
@@ -1040,37 +1116,41 @@ fn concurrent_multiprocess_metering_export_recovery_and_scope_isolation() {
         w.wait_exit();
     }
 
-    // M: Concurrent writes to separate metering scopes do NOT serialize on scope lock and do not
-    // corrupt either scope: hold `scope_a` exclusive lock in a child process while `app-b` writes!
+    // M: Concurrent operations on separate metering scopes do NOT block on `scope_a` lock:
+    // hold `scope_a` exclusive lock in a child process while another child locks `scope_b`
+    // exclusively and verifies `scope_b` completely unblocked! (Direct parallel L1-Shared record_event
+    // writes also run across OS processes inside nsep-core tests.)
     let mut hold_a = WorkerProc::spawn(
         "hold_scope_lock",
         &[("OORT_W_ENCLAVE", &enc_str), ("OORT_W_SCOPE", &scope_a)],
     );
     assert_eq!(hold_a.read_msg(), "LOCKED");
 
-    let mut write_b = WorkerProc::spawn(
-        "metering_record",
-        &[
-            ("OORT_W_ENCLAVE", &enc_str),
-            ("OORT_W_VENDOR", "vendor-012"),
-            ("OORT_W_APP", "app-b"),
-            ("OORT_W_DIGEST", &dig_b),
-            ("OORT_W_COUNT", "4"),
-            ("OORT_W_UNITS", "5"),
-        ],
+    let scope_b = metering_scope_id("vendor-012", "app-b").unwrap();
+    let mut hold_b = WorkerProc::spawn(
+        "hold_scope_lock",
+        &[("OORT_W_ENCLAVE", &enc_str), ("OORT_W_SCOPE", &scope_b)],
     );
-    assert_eq!(write_b.read_msg(), "READY");
-    write_b.send_line("GO");
-    // While `hold_a` STILL holds `scope_a`'s exclusive lock (gated on stdin!), `app-b` MUST complete!
-    assert_eq!(write_b.read_msg(), "OK:1,2,3,4");
-    write_b.wait_exit();
+    assert_eq!(hold_b.read_msg(), "LOCKED");
+    hold_b.send_line("GO");
+    assert_eq!(hold_b.read_msg(), "RELEASED");
+    hold_b.wait_exit();
 
     hold_a.send_line("GO");
     assert_eq!(hold_a.read_msg(), "RELEASED");
     hold_a.wait_exit();
 
+    // Deploy app-b once cleanly and verify both scopes remained isolated.
+    let _ = deploy_for_local_enclave_at_trust_store_path(
+        &dig_b,
+        &fx.enclave,
+        &fx.ts_path,
+        None,
+        &SimulatedWorkloadRuntime,
+    )
+    .unwrap();
     let ledger_b = UsageLedger::open_scoped(&fx.enclave, "vendor-012", "app-b").unwrap();
-    assert_eq!(ledger_b.read_and_verify().unwrap().len(), 4);
+    assert_eq!(ledger_b.read_and_verify().unwrap().len(), 1);
     assert_eq!(ledger_a.read_and_verify().unwrap().len(), 31);
 }
 
@@ -1545,24 +1625,27 @@ fn operational_timing_and_parallelism_validation() {
     // Measures uncontended lock + event write vs parallel distinct-enclave / distinct-scope behavior.
     let fx1 = Audit012Fixture::new();
     let fx2 = Audit012Fixture::new();
-    let (_, dig1) = fx1.build_approved_capsule("bench-1", "bench-app-1", "1.0.0", 1, "b1");
-    let (_, dig2) = fx2.build_approved_capsule("bench-2", "bench-app-2", "1.0.0", 1, "b2");
+    let (cap1, dig1) = fx1.build_approved_capsule("bench-1", "bench-app-1", "1.0.0", 1, "b1");
+    let (cap2, dig2) = fx2.build_approved_capsule("bench-2", "bench-app-2", "1.0.0", 1, "b2");
 
     let arb1 = FileAntiRollbackStore::new(fx1.enclave.join("anti_rollback")).unwrap();
+    let arb2 = FileAntiRollbackStore::new(fx2.enclave.join("anti_rollback")).unwrap();
+    import_capsule(&cap1, &fx1.enclave, &fx1.trust_store, &arb1).unwrap();
+    import_capsule(&cap2, &fx2.enclave, &fx2.trust_store, &arb2).unwrap();
     let ledger1 = UsageLedger::open_scoped(&fx1.enclave, "vendor-012", "bench-app-1").unwrap();
+    let ts1_str = fx1.ts_path.to_string_lossy().into_owned();
+    let ts2_str = fx2.ts_path.to_string_lossy().into_owned();
 
     let t0 = Instant::now();
     for _ in 0..10 {
-        ledger1
-            .record_event(
-                &arb1,
-                &dig1,
-                "bench-app-1",
-                "vendor-012",
-                "synthetic_demo_runs",
-                1,
-            )
-            .unwrap();
+        deploy_for_local_enclave_at_trust_store_path(
+            &dig1,
+            &fx1.enclave,
+            &fx1.ts_path,
+            None,
+            &SimulatedWorkloadRuntime,
+        )
+        .unwrap();
     }
     let uncontended_elapsed = t0.elapsed();
     assert_eq!(ledger1.read_and_verify().unwrap().len(), 10);
@@ -1586,8 +1669,7 @@ fn operational_timing_and_parallelism_validation() {
         "metering_record",
         &[
             ("OORT_W_ENCLAVE", &enc2_str),
-            ("OORT_W_VENDOR", "vendor-012"),
-            ("OORT_W_APP", "bench-app-2"),
+            ("OORT_W_TS", &ts2_str),
             ("OORT_W_DIGEST", &dig2),
             ("OORT_W_COUNT", "5"),
             ("OORT_W_UNITS", "2"),
@@ -1621,8 +1703,7 @@ fn operational_timing_and_parallelism_validation() {
                 "metering_record",
                 &[
                     ("OORT_W_ENCLAVE", &enc1_str),
-                    ("OORT_W_VENDOR", "vendor-012"),
-                    ("OORT_W_APP", "bench-app-1"),
+                    ("OORT_W_TS", &ts1_str),
                     ("OORT_W_DIGEST", &dig1),
                     ("OORT_W_COUNT", "5"),
                     ("OORT_W_UNITS", "1"),
@@ -1650,4 +1731,151 @@ fn operational_timing_and_parallelism_validation() {
     ]);
     println!("[AUDIT-012 BENCH] {summary:?}");
     assert!(summary.contains_key("uncontended_10_events_ms"));
+}
+
+#[test]
+fn workstream_d_concurrent_rotate_deploy_and_interleaved_lifecycle_never_deadlocks() {
+    let fx = Audit012Fixture::new();
+    let enc_str = fx.enclave.to_string_lossy().into_owned();
+    let ts_str = fx.ts_path.to_string_lossy().into_owned();
+    let ent_app_str = fx.ent_approval_key_path.to_string_lossy().into_owned();
+    let ent_mtr_str = fx.ent_meter_key_path.to_string_lossy().into_owned();
+    let anti_rb = FileAntiRollbackStore::new(fx.enclave.join("anti_rollback")).unwrap();
+
+    let (cap1, dig1) = fx.build_approved_capsule("wd-c1", "app-wd-race", "1.0.0", 1, "wd1");
+    import_capsule(&cap1, &fx.enclave, &fx.trust_store, &anti_rb).unwrap();
+
+    // Race OS processes: identity_rotate (g1 -> g2) vs g1-bound deploy_capsule + TrustStore::update_at_path!
+    let rot_w = WorkerProc::spawn(
+        "identity_rotate",
+        &[
+            ("OORT_W_ENCLAVE", &enc_str),
+            ("OORT_W_TS", &ts_str),
+            ("OORT_W_KEY", &ent_app_str),
+        ],
+    );
+    let dep_w = WorkerProc::spawn(
+        "metering_record",
+        &[
+            ("OORT_W_ENCLAVE", &enc_str),
+            ("OORT_W_TS", &ts_str),
+            ("OORT_W_DIGEST", &dig1),
+            ("OORT_W_COUNT", "1"),
+            ("OORT_W_UNITS", "3"),
+        ],
+    );
+    let ts_w = WorkerProc::spawn(
+        "ts_update_dummy",
+        &[
+            ("OORT_W_TS", &ts_str),
+            ("OORT_W_KEY_ID", "ent-mtr-extra-wd"),
+        ],
+    );
+    let (cap_other, _) = fx.build_approved_capsule("wd-other", "app-wd-other", "1.0.0", 1, "wdo");
+    let cap_other_str = cap_other.to_string_lossy().into_owned();
+    let imp_w = WorkerProc::spawn(
+        "import_capsule",
+        &[
+            ("OORT_W_ENCLAVE", &enc_str),
+            ("OORT_W_TS", &ts_str),
+            ("OORT_W_CAP", &cap_other_str),
+        ],
+    );
+
+    let mut batch = vec![rot_w, dep_w, ts_w, imp_w];
+    spawn_all_ready_then_go(&mut batch);
+
+    let mut rot_w = batch.remove(0);
+    let mut dep_w = batch.remove(0);
+    let mut ts_w = batch.remove(0);
+    let mut imp_w = batch.remove(0);
+
+    let rot_msg = rot_w.read_msg();
+    let dep_msg = dep_w.read_msg();
+    let ts_msg = ts_w.read_msg();
+    let imp_msg = imp_w.read_msg();
+    rot_w.wait_exit();
+    dep_w.wait_exit();
+    ts_w.wait_exit();
+    imp_w.wait_exit();
+
+    assert!(rot_msg.starts_with("OK:2:"), "rotate failed: {rot_msg}");
+    assert_eq!(ts_msg, "OK", "trust store update failed: {ts_msg}");
+    assert!(imp_msg.starts_with("OK:"), "import failed: {imp_msg}");
+    // Deploy either beat rotate cleanly (OK:1) or ran after rotate & failed cleanly with ApprovalRequired!
+    assert!(
+        dep_msg == "OK:1" || dep_msg.starts_with("ERR:APPROVAL:"),
+        "deploy must cleanly win before rotate or reject stale g1 after rotate, got: {dep_msg}"
+    );
+
+    // Final identity is strictly g2; build/approve/deploy g2 release & test interleaved export + update!
+    let live_id = LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir_at_trust_store_path(
+        &fx.enclave,
+        &fx.ts_path,
+    )
+    .unwrap();
+    assert_eq!(live_id.instance_identity().unwrap().identity_generation, 2);
+
+    let (cap2, dig2) = fx.build_approved_capsule("wd-c2", "app-wd-race", "2.0.0", 2, "wd2");
+    let g2_pub = live_id.instance_identity().unwrap();
+    approve_capsule(
+        &cap2,
+        &fx.trust_store,
+        &fx.ent_approval_key,
+        &g2_pub,
+        "g2-ok",
+    )
+    .unwrap();
+    import_capsule(&cap2, &fx.enclave, &fx.trust_store, &anti_rb).unwrap();
+    deploy_for_local_enclave_at_trust_store_path(
+        &dig2,
+        &fx.enclave,
+        &fx.ts_path,
+        None,
+        &SimulatedWorkloadRuntime,
+    )
+    .unwrap();
+
+    let out_rcpt = fx.root.join("wd-rcpt.dsse.json");
+    let exp_w = WorkerProc::spawn(
+        "export_local_ts",
+        &[
+            ("OORT_W_ENCLAVE", &enc_str),
+            ("OORT_W_TS", &ts_str),
+            ("OORT_W_VENDOR", "vendor-012"),
+            ("OORT_W_APP", "app-wd-race"),
+            ("OORT_W_KEY", &ent_mtr_str),
+            ("OORT_W_OUT", &out_rcpt.to_string_lossy()),
+        ],
+    );
+    let rec_w = WorkerProc::spawn(
+        "metering_recover",
+        &[
+            ("OORT_W_ENCLAVE", &enc_str),
+            ("OORT_W_VENDOR", "vendor-012"),
+            ("OORT_W_APP", "app-wd-race"),
+        ],
+    );
+    let rec_imp_w = WorkerProc::spawn(
+        "recover_imports",
+        &[("OORT_W_ENCLAVE", &enc_str), ("OORT_W_TS", &ts_str)],
+    );
+    let mut g2_batch = vec![exp_w, rec_w, rec_imp_w];
+    spawn_all_ready_then_go(&mut g2_batch);
+    let mut exp_w = g2_batch.remove(0);
+    let mut rec_w = g2_batch.remove(0);
+    let mut rec_imp_w = g2_batch.remove(0);
+    let exp_msg = exp_w.read_msg();
+    let rec_msg = rec_w.read_msg();
+    let rec_imp_msg = rec_imp_w.read_msg();
+    exp_w.wait_exit();
+    rec_w.wait_exit();
+    rec_imp_w.wait_exit();
+
+    assert!(exp_msg.starts_with("OK:"), "export failed: {exp_msg}");
+    assert!(rec_msg.starts_with("OK:"), "recover failed: {rec_msg}");
+    assert!(
+        rec_imp_msg.starts_with("OK:"),
+        "recover_imports failed: {rec_imp_msg}"
+    );
 }

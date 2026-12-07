@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 
 use nsep_core::capsule::{approve_capsule, pack_capsule, PackRequest};
 use nsep_core::cbor::sha256_prefixed;
-use nsep_core::control_plane::{deploy_capsule, import_capsule, update_capsule};
+use nsep_core::control_plane::{
+    deploy_capsule, import_capsule, list_imported_capsules, update_capsule,
+};
 use nsep_core::error::NsepError;
 use nsep_core::manifest::ExecutionRequirements;
 use nsep_core::metering::{
@@ -15,9 +17,11 @@ use nsep_core::metering::{
     ReceiptVerifyOptions, UsageEvent, UsageLedger,
 };
 use nsep_core::providers::{
-    AntiRollbackState, AntiRollbackStore, EnclaveIdentityProvider, EnclaveInstanceIdentity,
-    FileAntiRollbackStore, LocalSoftwareEnclaveIdentityProvider, LocalSoftwareKeyProvider,
-    SimulatedAttestationProvider, SimulatedWorkloadRuntime,
+    AntiRollbackState, AntiRollbackStore, DeploymentExecutionResult, DeploymentSpec,
+    EnclaveIdentityProvider, EnclaveInstanceIdentity, FileAntiRollbackStore,
+    LocalSoftwareEnclaveIdentityProvider, LocalSoftwareKeyProvider, MemoryEnforcementCapability,
+    NetworkIsolationCapability, RuntimeAttestationCapability, RuntimeCapabilities,
+    RuntimeSimulationKind, SimulatedAttestationProvider, SimulatedWorkloadRuntime, WorkloadRuntime,
 };
 use nsep_core::trust::{KeyRole, TrustDomain, TrustStore};
 use tempfile::TempDir;
@@ -144,13 +148,91 @@ fn build_event(
     ev
 }
 
+struct NoForkUnitsRt(u64);
+
+impl WorkloadRuntime for NoForkUnitsRt {
+    fn capabilities(&self) -> RuntimeCapabilities {
+        RuntimeCapabilities {
+            runtime_id: "audit-005-nofork-rt".to_string(),
+            expected_enclave_id: None,
+            simulation: RuntimeSimulationKind::Simulated,
+            attestation: RuntimeAttestationCapability::SimulatedOnly,
+            network_isolation: NetworkIsolationCapability::None,
+            memory: MemoryEnforcementCapability::UnenforceableOrUnknown,
+        }
+    }
+
+    fn is_simulated(&self) -> bool {
+        true
+    }
+
+    fn deploy_and_run(
+        &self,
+        _spec: &DeploymentSpec,
+    ) -> nsep_core::error::Result<DeploymentExecutionResult> {
+        Ok(DeploymentExecutionResult {
+            entrypoint: None,
+            exit_code: 0,
+            simulated: true,
+            stdout: String::new(),
+            synthetic_usage_units: self.0,
+            notice: "audit-005 test".to_string(),
+        })
+    }
+}
+
+fn ensure_enclave_and_capsule_digest(
+    fx: &Audit005Fixture,
+    enclave: &Path,
+    anti_rb: &FileAntiRollbackStore,
+    tag: &str,
+    app_id: &str,
+) -> String {
+    let id = if enclave.join("identity").exists() {
+        LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir(enclave).unwrap()
+    } else {
+        LocalSoftwareEnclaveIdentityProvider::initialize(enclave, "enterprise-one", "enclave-one")
+            .unwrap()
+    };
+    let pub_id = id.instance_identity().unwrap();
+    if let Some(existing) = list_imported_capsules(enclave)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.vendor_id == "vendor-one" && r.application_id == app_id)
+    {
+        return existing.capsule_digest;
+    }
+    let cap = fx.build_approved_capsule(tag, app_id, "1.0.0", 1, &pub_id);
+    import_capsule(&cap, enclave, &fx.trust_store, anti_rb)
+        .unwrap()
+        .capsule_digest
+}
+
+fn record_via_deploy(
+    fx: &Audit005Fixture,
+    enclave: &Path,
+    anti_rb: &FileAntiRollbackStore,
+    tag: &str,
+    app_id: &str,
+    units: u64,
+) -> (UsageEvent, String) {
+    let digest = ensure_enclave_and_capsule_digest(fx, enclave, anti_rb, tag, app_id);
+    let id = LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir(enclave).unwrap();
+    let pub_id = id.instance_identity().unwrap();
+    let att = SimulatedAttestationProvider::for_enclave(&pub_id).unwrap();
+    let rt = NoForkUnitsRt(units);
+    let summary =
+        deploy_capsule(&digest, enclave, &fx.trust_store, &id, &att, anti_rb, &rt).unwrap();
+    (summary.usage_event, digest)
+}
+
 #[test]
 fn ledger_one_event_ahead_of_state_recovers_monotonically_including_uninitialized_state() {
     let fx = Audit005Fixture::new();
     let enclave_a = fx.root.join("enclave-a");
     let anti_rb_a = FileAntiRollbackStore::new(enclave_a.join("anti_rollback")).unwrap();
     let scope_a = metering_scope_id("vendor-one", "app-a").unwrap();
-    let digest = format!("sha256:{}", "a".repeat(64));
+    let digest = ensure_enclave_and_capsule_digest(&fx, &enclave_a, &anti_rb_a, "rec1-a", "app-a");
 
     // Case 1: Ledger already committed ev1 (seq=1), state file was not yet created (seq=0).
     let ledger_a = UsageLedger::open_scoped(&enclave_a, "vendor-one", "app-a").unwrap();
@@ -174,16 +256,7 @@ fn ledger_one_event_ahead_of_state_recovers_monotonically_including_uninitialize
         1
     );
 
-    let ev2 = ledger_a
-        .record_event(
-            &anti_rb_a,
-            &digest,
-            "app-a",
-            "vendor-one",
-            "synthetic_demo_runs",
-            12,
-        )
-        .unwrap();
+    let (ev2, _) = record_via_deploy(&fx, &enclave_a, &anti_rb_a, "rec1-a", "app-a", 12);
     assert_eq!(ev2.seq, 2);
 
     // Case 2: Ledger is at seq=3 while state is at seq=2 (preserving last_exported_sequence=1).
@@ -297,20 +370,9 @@ fn state_ahead_of_ledger_or_corrupt_state_file_fails_closed() {
     let fx = Audit005Fixture::new();
     let enclave = fx.root.join("enclave-state-ahead");
     let anti_rb = FileAntiRollbackStore::new(enclave.join("anti_rollback")).unwrap();
-    let digest = format!("sha256:{}", "c".repeat(64));
     let scope = metering_scope_id("vendor-one", "app-a").unwrap();
 
-    let ledger = UsageLedger::open_scoped(&enclave, "vendor-one", "app-a").unwrap();
-    let ev1 = ledger
-        .record_event(
-            &anti_rb,
-            &digest,
-            "app-a",
-            "vendor-one",
-            "synthetic_demo_runs",
-            10,
-        )
-        .unwrap();
+    let (ev1, _) = record_via_deploy(&fx, &enclave, &anti_rb, "state-ahead", "app-a", 10);
 
     // Advance state monotonically to seq=2 externally while ledger still only has seq=1.
     anti_rb
@@ -377,20 +439,10 @@ fn incomplete_trailing_line_without_matching_pending_record_fails_closed() {
     let fx = Audit005Fixture::new();
     let enclave = fx.root.join("enclave-partial-fail");
     let anti_rb = FileAntiRollbackStore::new(enclave.join("anti_rollback")).unwrap();
-    let digest = format!("sha256:{}", "d".repeat(64));
     let scope = metering_scope_id("vendor-one", "app-a").unwrap();
 
+    let (_, digest) = record_via_deploy(&fx, &enclave, &anti_rb, "partial-fail", "app-a", 10);
     let ledger = UsageLedger::open_scoped(&enclave, "vendor-one", "app-a").unwrap();
-    ledger
-        .record_event(
-            &anti_rb,
-            &digest,
-            "app-a",
-            "vendor-one",
-            "synthetic_demo_runs",
-            10,
-        )
-        .unwrap();
 
     // Append incomplete partial trailing bytes WITHOUT pending_record.json.
     let mut raw = fs::read(ledger.path()).unwrap();
@@ -448,20 +500,10 @@ fn corrupted_event_hash_and_corrupted_journals_fail_closed() {
     let fx = Audit005Fixture::new();
     let enclave = fx.root.join("enclave-corrupt");
     let anti_rb = FileAntiRollbackStore::new(enclave.join("anti_rollback")).unwrap();
-    let digest = format!("sha256:{}", "e".repeat(64));
     let scope = metering_scope_id("vendor-one", "app-a").unwrap();
 
+    let _ = record_via_deploy(&fx, &enclave, &anti_rb, "corrupt-j", "app-a", 10);
     let ledger = UsageLedger::open_scoped(&enclave, "vendor-one", "app-a").unwrap();
-    ledger
-        .record_event(
-            &anti_rb,
-            &digest,
-            "app-a",
-            "vendor-one",
-            "synthetic_demo_runs",
-            10,
-        )
-        .unwrap();
 
     // Corrupt pending_record.json -> fail closed, file preserved.
     let pending_rec_path = enclave
@@ -505,20 +547,10 @@ fn leftover_tmp_files_do_not_corrupt_or_block_recovery_or_exports() {
     let fx = Audit005Fixture::new();
     let enclave = fx.root.join("enclave-leftover-tmp");
     let anti_rb = FileAntiRollbackStore::new(enclave.join("anti_rollback")).unwrap();
-    let digest = format!("sha256:{}", "f".repeat(64));
     let scope = metering_scope_id("vendor-one", "app-a").unwrap();
 
+    let _ = record_via_deploy(&fx, &enclave, &anti_rb, "leftover-tmp", "app-a", 10);
     let ledger = UsageLedger::open_scoped(&enclave, "vendor-one", "app-a").unwrap();
-    ledger
-        .record_event(
-            &anti_rb,
-            &digest,
-            "app-a",
-            "vendor-one",
-            "synthetic_demo_runs",
-            10,
-        )
-        .unwrap();
 
     // Drop arbitrary `.state-tmp-*` and `.tmp-*` junk files as from interrupted renames.
     fs::write(
@@ -539,16 +571,7 @@ fn leftover_tmp_files_do_not_corrupt_or_block_recovery_or_exports() {
     let rep = recover_scoped_metering(&enclave, &anti_rb, "vendor-one", "app-a").unwrap();
     assert_eq!(rep.committed_sequence, 1);
 
-    let ev2 = ledger
-        .record_event(
-            &anti_rb,
-            &digest,
-            "app-a",
-            "vendor-one",
-            "synthetic_demo_runs",
-            5,
-        )
-        .unwrap();
+    let (ev2, _) = record_via_deploy(&fx, &enclave, &anti_rb, "leftover-tmp", "app-a", 5);
     assert_eq!(ev2.seq, 2);
 
     let rcpt = export_signed_receipt(
@@ -569,20 +592,10 @@ fn pending_export_outbox_failure_modes_and_symlink_and_clobber_protections() {
     let fx = Audit005Fixture::new();
     let enclave = fx.root.join("enclave-export-edge");
     let anti_rb = FileAntiRollbackStore::new(enclave.join("anti_rollback")).unwrap();
-    let digest = format!("sha256:{}", "1".repeat(64));
     let scope = metering_scope_id("vendor-one", "app-a").unwrap();
 
+    let (ev1, _) = record_via_deploy(&fx, &enclave, &anti_rb, "export-edge", "app-a", 20);
     let ledger = UsageLedger::open_scoped(&enclave, "vendor-one", "app-a").unwrap();
-    let ev1 = ledger
-        .record_event(
-            &anti_rb,
-            &digest,
-            "app-a",
-            "vendor-one",
-            "synthetic_demo_runs",
-            20,
-        )
-        .unwrap();
 
     // 1. Fresh export refuses pre-existing regular file WITHOUT creating outbox or advancing checkpoint.
     let existing_out = fx.root.join("already-here.dsse.json");
@@ -644,16 +657,7 @@ fn pending_export_outbox_failure_modes_and_symlink_and_clobber_protections() {
     assert_eq!(rcpt.seq_end, 1);
 
     // Verify recovery handles a tampered/missing outbox referenced by pending_export_tx safely.
-    let ev2 = ledger
-        .record_event(
-            &anti_rb,
-            &digest,
-            "app-a",
-            "vendor-one",
-            "synthetic_demo_runs",
-            5,
-        )
-        .unwrap();
+    let (ev2, digest) = record_via_deploy(&fx, &enclave, &anti_rb, "export-edge", "app-a", 5);
     assert_eq!(ev2.seq, 2);
 
     let pending_exp_path = enclave

@@ -18,9 +18,9 @@ use serde::Serialize;
 use crate::cbor::{from_canonical_cbor, sha256_hex};
 use crate::error::{NsepError, Result};
 use crate::fs_safe::{
-    ensure_dir_nofollow, ensure_dir_tree_nofollow, ensure_private_dir_nofollow,
-    hash_opened_file_chunked, open_regular_file_nofollow, path_parent_or_dot,
-    publish_dir_noclobber_nofollow, read_bounded_regular_file_nofollow,
+    check_no_intermediate_user_symlinks, ensure_dir_nofollow, ensure_dir_tree_nofollow,
+    ensure_private_dir_nofollow, hash_opened_file_chunked, open_regular_file_nofollow,
+    path_parent_or_dot, publish_dir_noclobber_nofollow, read_bounded_regular_file_nofollow,
     set_dir_public_readable_nofollow, stream_package_payload_nofollow, sync_dir_nofollow,
     validate_new_dir_output_path_syntax, write_atomic_noclobber_nofollow,
     write_atomic_replace_nofollow, BoundedReadKind,
@@ -41,9 +41,9 @@ use crate::manifest::{
     PayloadEntry,
 };
 use crate::providers::{
-    validate_enclave_identity_and_challenge, validate_enclave_identity_and_challenge_locked,
-    EnclaveIdentityProvider, EnclaveInstanceIdentity, KeyCustodyProvider,
-    LocalSoftwareEnclaveIdentityProvider,
+    validate_enclave_identity_and_challenge,
+    validate_enclave_identity_and_challenge_with_trust_store_locked, EnclaveIdentityProvider,
+    EnclaveInstanceIdentity, KeyCustodyProvider, LocalSoftwareEnclaveIdentityProvider,
 };
 use crate::signing::{
     inspect_dsse_envelope_strict, sign_bytes_dsse, sign_cbor_dsse, verify_and_decode_cbor_dsse,
@@ -476,10 +476,11 @@ pub fn verify_capsule_for_enclave_with_limits(
         if let Some(dir) = expected_enclave_dir {
             let lock =
                 LocalSoftwareEnclaveIdentityProvider::acquire_enclave_lock_for_identity_load(dir)?;
-            let target_identity = validate_enclave_identity_and_challenge_locked(
+            let target_identity = validate_enclave_identity_and_challenge_with_trust_store_locked(
                 Some(lock.proof()),
                 identity_provider,
                 Some(dir),
+                Some(trust_store),
                 None,
             )?;
             if detect_enclave_root_for_capsule(capsule_dir).as_deref() == Some(dir) {
@@ -526,10 +527,12 @@ pub fn verify_capsule_for_local_enclave(
     ensure_regular_dir_no_symlink(capsule_dir)?;
     let lock =
         LocalSoftwareEnclaveIdentityProvider::acquire_enclave_lock_for_identity_load(enclave_dir)?;
-    let identity_provider = LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir_locked(
-        &lock.proof(),
-        enclave_dir,
-    )?;
+    let identity_provider =
+        LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir_with_trust_store_locked(
+            &lock.proof(),
+            enclave_dir,
+            trust_store,
+        )?;
     let target_identity = identity_provider.instance_identity()?;
     if detect_enclave_root_for_capsule(capsule_dir).as_deref() == Some(enclave_dir) {
         verify_capsule_internal(
@@ -551,6 +554,23 @@ pub fn verify_capsule_for_local_enclave(
             &limits,
         )
     }
+}
+
+/// Verifies a Sealed Capsule offline while continuously holding Level-0 shared lock on
+/// `trust_store_path` across identity load and capsule verification.
+pub fn verify_capsule_for_local_enclave_at_trust_store_path(
+    capsule_dir: &Path,
+    enclave_dir: &Path,
+    trust_store_path: &Path,
+    require_approval: bool,
+) -> Result<VerifiedCapsule> {
+    let locked_ts = TrustStore::open_locked(trust_store_path)?;
+    verify_capsule_for_local_enclave(
+        capsule_dir,
+        enclave_dir,
+        locked_ts.store(),
+        require_approval,
+    )
 }
 
 /// Verifies a Sealed Capsule offline against `trust_store` and a validated target
@@ -1152,10 +1172,12 @@ pub fn approve_capsule_for_local_enclave(
 
     if detect_enclave_root_for_capsule(capsule_dir).as_deref() == Some(enclave_dir) {
         let lock = acquire_enclave_lock(enclave_dir, LockMode::Exclusive, default_lock_wait())?;
-        let provider = LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir_locked(
-            &lock.proof(),
-            enclave_dir,
-        )?;
+        let provider =
+            LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir_with_trust_store_locked(
+                &lock.proof(),
+                enclave_dir,
+                trust_store,
+            )?;
         let target_identity = provider.instance_identity()?;
         validate_approve_preconditions(enterprise_signer, &target_identity, note)?;
         let approval_path = approve_capsule_unlocked_inner(
@@ -1168,8 +1190,11 @@ pub fn approve_capsule_for_local_enclave(
         Ok((approval_path, target_identity))
     } else {
         let target_identity =
-            LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir(enclave_dir)?
-                .instance_identity()?;
+            LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir_with_trust_store(
+                enclave_dir,
+                trust_store,
+            )?
+            .instance_identity()?;
         let approval_path = approve_capsule(
             capsule_dir,
             trust_store,
@@ -1179,6 +1204,25 @@ pub fn approve_capsule_for_local_enclave(
         )?;
         Ok((approval_path, target_identity))
     }
+}
+
+/// Variant of [`approve_capsule_for_local_enclave`] that continuously holds Level-0 shared lock on
+/// `trust_store_path` across identity verification and approval signing.
+pub fn approve_capsule_for_local_enclave_at_trust_store_path(
+    capsule_dir: &Path,
+    enclave_dir: &Path,
+    trust_store_path: &Path,
+    enterprise_signer: &dyn KeyCustodyProvider,
+    note: &str,
+) -> Result<(PathBuf, EnclaveInstanceIdentity)> {
+    let locked_ts = TrustStore::open_locked(trust_store_path)?;
+    approve_capsule_for_local_enclave(
+        capsule_dir,
+        enclave_dir,
+        locked_ts.store(),
+        enterprise_signer,
+        note,
+    )
 }
 
 fn validate_approve_preconditions(
@@ -1425,6 +1469,7 @@ pub fn inspect_path_strict(path: &Path) -> Result<serde_json::Value> {
             "inspect path must be non-empty without NUL bytes".to_string(),
         ));
     }
+    check_no_intermediate_user_symlinks(path_parent_or_dot(path))?;
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
         return Err(NsepError::UnsafePath(format!(

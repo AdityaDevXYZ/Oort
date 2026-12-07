@@ -4,11 +4,14 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use dsse::Envelope;
+use nsep_core::capsule::{approve_capsule, pack_capsule, PackRequest};
 use nsep_core::cbor::sha256_prefixed;
+use nsep_core::control_plane::{deploy_capsule, import_capsule, list_imported_capsules};
 use nsep_core::error::NsepError;
+use nsep_core::manifest::ExecutionRequirements;
 use nsep_core::metering::{
     export_signed_receipt, metering_scope_id, migrate_legacy_metering_if_present,
     recover_scoped_metering, validate_metering_unit_kind, validate_sha256_prefixed,
@@ -16,7 +19,11 @@ use nsep_core::metering::{
     UsageReceipt, USAGE_EVENT_HASH_DOMAIN, USAGE_EVENT_HASH_VERSION_V2,
 };
 use nsep_core::providers::{
-    AntiRollbackState, AntiRollbackStore, FileAntiRollbackStore, LocalSoftwareKeyProvider,
+    AntiRollbackState, AntiRollbackStore, DeploymentExecutionResult, DeploymentSpec,
+    EnclaveIdentityProvider, FileAntiRollbackStore, LocalSoftwareEnclaveIdentityProvider,
+    LocalSoftwareKeyProvider, MemoryEnforcementCapability, NetworkIsolationCapability,
+    RuntimeAttestationCapability, RuntimeCapabilities, RuntimeSimulationKind,
+    SimulatedAttestationProvider, WorkloadRuntime,
 };
 use nsep_core::signing::{sign_cbor_dsse, USAGE_RECEIPT_PAYLOAD_TYPE};
 use nsep_core::trust::{KeyRole, TrustDomain, TrustStore};
@@ -330,56 +337,159 @@ fn rejects_delimiters_control_chars_unicode_and_non_canonical_fields_everywhere(
     assert_eq!(USAGE_EVENT_HASH_VERSION_V2, 2);
 }
 
+struct FixedUnitsRt(u64);
+
+impl WorkloadRuntime for FixedUnitsRt {
+    fn capabilities(&self) -> RuntimeCapabilities {
+        RuntimeCapabilities {
+            runtime_id: "audit-009-nofork-rt".to_string(),
+            expected_enclave_id: None,
+            simulation: RuntimeSimulationKind::Simulated,
+            attestation: RuntimeAttestationCapability::SimulatedOnly,
+            network_isolation: NetworkIsolationCapability::None,
+            memory: MemoryEnforcementCapability::UnenforceableOrUnknown,
+        }
+    }
+
+    fn is_simulated(&self) -> bool {
+        true
+    }
+
+    fn deploy_and_run(
+        &self,
+        _spec: &DeploymentSpec,
+    ) -> nsep_core::error::Result<DeploymentExecutionResult> {
+        Ok(DeploymentExecutionResult {
+            entrypoint: None,
+            exit_code: 0,
+            simulated: true,
+            stdout: String::new(),
+            synthetic_usage_units: self.0,
+            notice: "audit-009 test".to_string(),
+        })
+    }
+}
+
+fn prepare_approved_capsule(
+    root: &Path,
+    tag: &str,
+    vendor_id: &str,
+    app_id: &str,
+    enclave_id_name: &str,
+    enclave: &Path,
+    trust_store: &mut TrustStore,
+) -> (PathBuf, String, LocalSoftwareKeyProvider) {
+    let vendor_key = LocalSoftwareKeyProvider::generate(
+        format!("v-{tag}"),
+        TrustDomain::Vendor,
+        KeyRole::VendorRelease,
+        vendor_id,
+    )
+    .unwrap();
+    let ent_key = LocalSoftwareKeyProvider::generate(
+        format!("e-{tag}"),
+        TrustDomain::Enterprise,
+        KeyRole::EnterpriseApproval,
+        enclave_id_name,
+    )
+    .unwrap();
+    trust_store.add_key(vendor_key.trusted_record()).unwrap();
+    trust_store.add_key(ent_key.trusted_record()).unwrap();
+
+    let id = if enclave.join("identity").exists() {
+        LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir(enclave).unwrap()
+    } else {
+        LocalSoftwareEnclaveIdentityProvider::initialize(enclave, enclave_id_name, enclave_id_name)
+            .unwrap()
+    };
+    let pub_id = id.instance_identity().unwrap();
+
+    let src = root.join(format!("src-{tag}"));
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("run.sh"), b"#!/bin/sh\necho ok\n").unwrap();
+    let cap = root.join(format!("cap-{tag}"));
+    let summary = pack_capsule(
+        &PackRequest {
+            source_dir: src,
+            output_dir: cap.clone(),
+            application_id: app_id.to_string(),
+            vendor_id: vendor_id.to_string(),
+            application_version: "1.0.0".to_string(),
+            release_sequence: 1,
+            execution_requirements: ExecutionRequirements::simulated_demo(Some(
+                "run.sh".to_string(),
+            )),
+        },
+        &vendor_key,
+    )
+    .unwrap();
+    approve_capsule(&cap, trust_store, &ent_key, &pub_id, "ok").unwrap();
+    (cap, summary.capsule_digest, ent_key)
+}
+
+fn record_via_deploy(
+    fx: &MeteringFixture,
+    trust_store: &mut TrustStore,
+    tag: &str,
+    vendor_id: &str,
+    app_id: &str,
+    units: u64,
+) -> UsageEvent {
+    let digest = if let Some(rec) = list_imported_capsules(&fx.enclave)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|r| r.vendor_id == vendor_id && r.application_id == app_id)
+    {
+        rec.capsule_digest
+    } else {
+        let (cap, _, _) = prepare_approved_capsule(
+            &fx.root,
+            tag,
+            vendor_id,
+            app_id,
+            "enclave-009",
+            &fx.enclave,
+            trust_store,
+        );
+        import_capsule(&cap, &fx.enclave, trust_store, &fx.anti_rb)
+            .unwrap()
+            .capsule_digest
+    };
+    let id = LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir(&fx.enclave).unwrap();
+    let pub_id = id.instance_identity().unwrap();
+    let att = SimulatedAttestationProvider::for_enclave(&pub_id).unwrap();
+    let rt = FixedUnitsRt(units);
+    deploy_capsule(
+        &digest,
+        &fx.enclave,
+        trust_store,
+        &id,
+        &att,
+        &fx.anti_rb,
+        &rt,
+    )
+    .unwrap()
+    .usage_event
+}
+
 #[test]
 fn rejected_events_and_malformed_jsonl_preserve_committed_ledger_and_anti_rollback() {
-    let fx = MeteringFixture::new();
+    let mut fx = MeteringFixture::new();
+    let mut trust_store = fx.trust_store.clone();
+
+    // Commit two valid events first via deploy_capsule (input-rejection checks also run inside nsep-core unit tests).
+    let ev1 = record_via_deploy(&fx, &mut trust_store, "guard", "vendor-009", "app-guard", 4);
+    let ev2 = record_via_deploy(
+        &fx,
+        &mut trust_store,
+        "guard",
+        "vendor-009",
+        "app-guard",
+        10,
+    );
+    fx.digest = ev1.capsule_digest.clone();
     let ledger = fx.ledger("vendor-009", "app-guard");
-    let scope_id = metering_scope_id("vendor-009", "app-guard").unwrap();
-
-    // Commit two valid events first.
-    let ev1 = ledger
-        .record_event(
-            &fx.anti_rb,
-            &fx.digest,
-            "app-guard",
-            "vendor-009",
-            "synthetic_demo_runs",
-            4,
-        )
-        .unwrap();
-    let ev2 = ledger
-        .record_event(
-            &fx.anti_rb,
-            &fx.digest,
-            "app-guard",
-            "vendor-009",
-            "tokens",
-            10,
-        )
-        .unwrap();
     let baseline_bytes = fs::read(ledger.path()).unwrap();
-    let baseline_state = fx.anti_rb.load_state(&scope_id).unwrap().unwrap();
-
-    // R. Invalid record_event inputs fail cleanly without mutating committed ledger or AntiRollbackStore.
-    let bad_rec_calls: Vec<(&str, &str, &str, &str, u64)> = vec![
-        ("sha256:UPPER", "app-guard", "vendor-009", "runs", 1),
-        ("sha256:bad|app=x", "app-guard", "vendor-009", "runs", 1),
-        (&fx.digest, "app-guard", "vendor-009", "bogus_unit", 1),
-        (&fx.digest, "app-guard", "vendor-009", "runs", 0),
-        (&fx.digest, "../evil", "vendor-009", "runs", 1),
-        (&fx.digest, "app-guard", "vendor\n", "runs", 1),
-        (&fx.digest, "app-guard", "vendor\u{00e9}", "runs", 1),
-    ];
-    for (dig, app, vend, unit, qty) in bad_rec_calls {
-        assert!(ledger
-            .record_event(&fx.anti_rb, dig, app, vend, unit, qty)
-            .is_err());
-        assert_eq!(fs::read(ledger.path()).unwrap(), baseline_bytes);
-        assert_eq!(
-            fx.anti_rb.load_state(&scope_id).unwrap().unwrap(),
-            baseline_state
-        );
-    }
 
     // Check raw malformed JSONL records rejected on verify_chain_summary / read_and_verify /
     // export_signed_receipt (M, E, G, H, I, J, K):
@@ -570,15 +680,25 @@ fn json_field_reordering_does_not_alter_v2_canonical_hash_verification() {
 #[test]
 fn valid_legacy_v1_ledgers_mixed_v1_v2_upgrade_and_v2_to_v1_downgrade_rejection() {
     let fx = MeteringFixture::new();
+    let mut trust_store = fx.trust_store.clone();
     let enclave_leg = fx.root.join("enclave-legacy-v1");
     let anti_rb_leg = FileAntiRollbackStore::new(enclave_leg.join("anti_rollback")).unwrap();
+    let (cap_leg, leg_digest, _) = prepare_approved_capsule(
+        &fx.root,
+        "legacy",
+        "vendor-leg",
+        "app-legacy",
+        "enclave-009",
+        &enclave_leg,
+        &mut trust_store,
+    );
     let legacy_path = enclave_leg.join("metering").join("usage-ledger.jsonl");
     fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
 
     // P. Authentic pre-AUDIT-009 unversioned legacy V1 JSONL events (hash_version omitted, V1 delimiter hash).
     let mut ev1_v1 = UsageEvent {
         seq: 1,
-        capsule_digest: fx.digest.clone(),
+        capsule_digest: leg_digest.clone(),
         application_id: "app-legacy".to_string(),
         vendor_id: "vendor-leg".to_string(),
         unit_kind: "synthetic_demo_runs".to_string(),
@@ -590,7 +710,7 @@ fn valid_legacy_v1_ledgers_mixed_v1_v2_upgrade_and_v2_to_v1_downgrade_rejection(
     ev1_v1.event_hash = ev1_v1.try_compute_legacy_v1_hash().unwrap();
     let mut ev2_v1 = UsageEvent {
         seq: 2,
-        capsule_digest: fx.digest.clone(),
+        capsule_digest: leg_digest.clone(),
         application_id: "app-legacy".to_string(),
         vendor_id: "vendor-leg".to_string(),
         unit_kind: "synthetic_demo_runs".to_string(),
@@ -629,17 +749,22 @@ fn valid_legacy_v1_ledgers_mixed_v1_v2_upgrade_and_v2_to_v1_downgrade_rejection(
         vec![ev1_v1, ev2_v1.clone()]
     );
 
-    // Q1. Appending a new event writes canonical V2 ("hash_version": 2) chained cleanly after V1 seq 2!
-    let ev3_v2 = scoped
-        .record_event(
-            &anti_rb_leg,
-            &fx.digest,
-            "app-legacy",
-            "vendor-leg",
-            "synthetic_demo_runs",
-            12,
-        )
-        .unwrap();
+    // Q1. Deploying onto the migrated enclave writes canonical V2 ("hash_version": 2) chained cleanly after V1 seq 2!
+    import_capsule(&cap_leg, &enclave_leg, &trust_store, &anti_rb_leg).unwrap();
+    let leg_id = LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir(&enclave_leg).unwrap();
+    let leg_pub = leg_id.instance_identity().unwrap();
+    let leg_att = SimulatedAttestationProvider::for_enclave(&leg_pub).unwrap();
+    let ev3_v2 = deploy_capsule(
+        &leg_digest,
+        &enclave_leg,
+        &trust_store,
+        &leg_id,
+        &leg_att,
+        &anti_rb_leg,
+        &FixedUnitsRt(12),
+    )
+    .unwrap()
+    .usage_event;
     assert_eq!(ev3_v2.seq, 3);
     assert_eq!(ev3_v2.prev_event_hash, ev2_v1.event_hash);
     assert_eq!(ev3_v2.event_hash, ev3_v2.try_compute_hash().unwrap());
@@ -677,7 +802,7 @@ fn valid_legacy_v1_ledgers_mixed_v1_v2_upgrade_and_v2_to_v1_downgrade_rejection(
     let saved_scoped = fs::read(scoped.path()).unwrap();
     let mut ev4_downgrade = UsageEvent {
         seq: 4,
-        capsule_digest: fx.digest.clone(),
+        capsule_digest: leg_digest,
         application_id: "app-legacy".to_string(),
         vendor_id: "vendor-leg".to_string(),
         unit_kind: "synthetic_demo_runs".to_string(),
@@ -751,11 +876,11 @@ fn recovery_legacy_migration_and_receipt_verification_fail_closed_on_invalid_eve
 
     // N2. PendingUsageRecord journal containing invalid event (unsupported unit_kind or bad digest)
     // fails recover_scoped_metering closed without modifying ledger or state.
+    let mut ts_rec = fx.trust_store.clone();
+    let ev1 = record_via_deploy(&fx, &mut ts_rec, "rec-fail", "vendor-rec", "app-rec", 3);
+    let rec_digest = ev1.capsule_digest.clone();
     let ledger = fx.ledger("vendor-rec", "app-rec");
     let scope = metering_scope_id("vendor-rec", "app-rec").unwrap();
-    let ev1 = ledger
-        .record_event(&fx.anti_rb, &fx.digest, "app-rec", "vendor-rec", "runs", 3)
-        .unwrap();
     let mut bad_pending_ev = UsageEvent {
         seq: 2,
         capsule_digest: format!("sha256:{}", "D".repeat(64)), // uppercase invalid hex!
@@ -867,7 +992,7 @@ fn recovery_legacy_migration_and_receipt_verification_fail_closed_on_invalid_eve
         &fx.trust_store,
         &ReceiptVerifyOptions {
             expected_vendor_id: Some("vendor-rec".to_string()),
-            expected_capsule_digest: Some(fx.digest),
+            expected_capsule_digest: Some(rec_digest),
             expected_min_seq_start: Some(1),
         },
     )

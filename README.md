@@ -1,11 +1,13 @@
 # OORT — Air-Gapped AI Distribution and Control Plane
 
 **Organization:** NECTRRA  
-**Protocol:** Nectrra Sealed Execution Protocol (NSEP)  
-**Phase:** Architecture and Specification Only (No application code implemented yet)
+**Protocol:** Nectrra Sealed Execution Protocol (NSEP v0.1)  
+**Phase:** Phase 1 Unix Prototype Implemented (`v0.1.0` — Phase 1.3-B Security-Assurance Closed)
 
 > [!IMPORTANT]
-> **Current Status:** This repository currently contains **only** the foundational architecture and specification documents for OORT. No Rust crates, CLIs, runtime services, or cryptographic integrations have been implemented yet. Any local MVP mechanisms described in these documents distinguish clearly between **simulated** local verification behaviors and **proposed** hardware-backed production controls.
+> **Current Status — Local Unix Prototype Only (`SIMULATED - NOT FOR PRODUCTION`):**  
+> This repository implements the **Phase 1 NSEP v0.1 Unix prototype** across `crates/nsep-core`, `crates/oort-pkg`, `crates/oort-cp`, and `examples/demo-workload` (`#![forbid(unsafe_code)]` across workspace crates).  
+> Phase 1 security boundaries use **software-simulated** enclave identity custody, attestation quotes, file-backed anti-rollback state, unencrypted `payload/sha256/<hex>` capsules, and a local subprocess demo runner on POSIX/Unix hosts supporting `openat(O_NOFOLLOW)`, `fchmod`, `fsync`, `flock`, and `RENAME_NOREPLACE`. **Do not** deploy Phase 1 on untrusted hosts, non-Unix systems, or with sensitive model IP / production secrets. AEAD payload sealing, SBOM/in-toto/OCI container isolation, TPM/TEE/HSM hardware roots, and full offline TUF are explicitly deferred to **Phase 2 / Phase 3** (`docs/ROADMAP.md`, `docs/ADR/0002-phase1-protocol-decisions.md`).
 
 ---
 
@@ -27,9 +29,11 @@ OORT separates **Vendor**, **Enterprise**, and **NECTRRA** trust domains so that
 | [Product Brief](docs/PRODUCT_BRIEF.md) | Problem statement, mission, personas, capabilities across the 7 subsystems, and non-goals |
 | [System Architecture](docs/ARCHITECTURE.md) | Detailed design of the 7 subsystems, NSEP protocol components, trust domains, and data flows |
 | [Threat Model](docs/THREAT_MODEL.md) | Trust boundaries, threat actors, attack surfaces, security assumptions, and explicit non-guarantees |
-| [MVP Scope](docs/MVP_SCOPE.md) | Local end-to-end lifecycle target, simulated vs. hardware-backed controls, and acceptance criteria |
-| [Roadmap](docs/ROADMAP.md) | Phased delivery milestones from specification through hardware-backed production readiness |
+| [MVP Scope](docs/MVP_SCOPE.md) | Local end-to-end lifecycle target, implemented vs. deferred controls, and acceptance criteria |
+| [Roadmap](docs/ROADMAP.md) | Phased delivery milestones from Phase 1 Unix prototype through hardware-backed production readiness |
 | [ADR 0001: Foundational Decisions](docs/ADR/0001-foundational-decisions.md) | Core technical choices, trade-offs, standards alignment, and abstraction boundaries |
+| [ADR 0002: Phase 1 Protocol Decisions](docs/ADR/0002-phase1-protocol-decisions.md) | Phase 1 crate selections, canonical CBOR/DSSE schemas, and security addenda |
+| [Security Assurance Closure](docs/SECURITY_ASSURANCE/PHASE_1_3_B_CONSOLIDATED_CLOSURE.md) | Phase 1.3-B consolidated security remediation, exit criteria, and residual risk status |
 
 ---
 
@@ -76,14 +80,14 @@ flowchart LR
 
 ## Core Protocol Components (NSEP)
 
-1. **Deterministic Sealed Capsule Format** — Reproducible, content-addressed, OCI-aligned bundle with AEAD-encrypted payload layers and canonical metadata.
-2. **Offline Hardware Attestation & Policy-Based Key Authorization** — Enclave identity and posture verification prior to key unwrapping (simulated in MVP; TPM/TEE-backed in production).
-3. **Vendor & Enterprise Dual-Authority Execution Approval** — Requires both vendor release/entitlement signatures and enterprise local approval signatures before workload execution.
-4. **Cryptographically Verifiable Usage Ledger** — Append-only, hash-chained metering log inside the enclave.
-5. **Anti-Rollback Accounting State** — Monotonic epoch/sequence state preventing replay or ledger truncation (file-backed simulation in MVP; hardware monotonic counters in production).
-6. **Schema-Constrained Signed Usage Receipts** — Strictly minimal, schema-validated export payloads that allow billing/compliance reconciliation without IP or classified payload leakage.
-7. **Verifiable Disconnected Software Updates** — TUF-aligned offline update bundles with rollback and freeze protection.
-8. **AI Model Provenance & Lifecycle Verification** — Content-addressed model weights, SBOMs, and in-toto provenance predicates tracked across deployment states.
+1. **Deterministic Sealed Capsule Format (`Phase 1 Integrity` / `Phase 2+ AEAD`)** — Phase 1 builds reproducible content-addressed directory bundles (`manifest.cbor`, `payload/sha256/<hex>`, `signatures/vendor.dsse.json`, `approvals/`). AEAD layer encryption and wrapped DEKs are deferred to Phase 2/3.
+2. **Enclave Identity & Policy-Based Execution Gate (`Simulated` in Phase 1)** — Persists software enclave identity (`LocalSoftwareEnclaveIdentityProvider`), validates live challenge PoP + `ExecutionRequirements` (`nsep-exec-req/v2`), and rejects non-simulated/hardware claims fail-closed until TPM/TEE providers land in Phase 3.
+3. **Vendor & Enterprise Dual-Authority Execution Approval (`Implemented`)** — Requires active trusted `VendorRelease` signatures on `manifest.cbor` and `EnterpriseApproval` v2 (`nsep-enterprise-approval/v2`) cryptographically bound to the target enclave instance key fingerprint and generation.
+4. **Cryptographically Verifiable Usage Ledger (`Implemented`)** — Per-application scoped append-only JSONL ledgers chained with RFC 8949 canonical CBOR v2 SHA-256 event hashes (`USAGE_EVENT_HASH_DOMAIN`, `simulated_metering: true`).
+5. **Anti-Rollback Accounting State & Locks (`Simulated` in Phase 1)** — Monotonic `release_sequence` activation floors separated from `import_capsule`, WAL recovery (`PendingActivationTx`, `PendingUsageRecord`, `PendingExportTx`, `PendingEnclaveRotationTx`), and cooperative Unix `flock` + in-process per-inode acyclic locking (`TsLock(0) -> Enclave(1) -> Capsule(2)/Metering(2) -> AntiRollback(3)`). Hardware monotonic counters are deferred to Phase 3.
+6. **Schema-Constrained Signed Usage Receipts (`Implemented`)** — Strictly allowlisted CBOR/DSSE receipts exported via `oort-cp usage export` and verified via `oort-cp receipt verify` / `oort-pkg receipt verify`.
+7. **Verifiable Disconnected Software Updates (`Phase 1 Floor` / `Phase 3 Full TUF`)** — Phase 1 enforces strictly increasing authenticated `release_sequence` updates (`oort-cp update`) without downgrade; full multi-role offline TUF (`root/targets/snapshot/timestamp`) is deferred to Phase 3.
+8. **AI Model Provenance, SBOMs & OCI Containment (`Deferred to Phase 2`)** — SPDX/CycloneDX SBOM verification, in-toto provenance predicates, and rootless OCI/containerd isolation are Phase 2 workstreams; Phase 1 runs local demo payloads via `SimulatedWorkloadRuntime`.
 
 ---
 

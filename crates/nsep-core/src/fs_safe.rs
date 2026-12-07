@@ -1220,6 +1220,8 @@ pub(crate) fn open_regular_file_rw_nofollow(path: &Path) -> Result<File> {
 
 fn open_regular_file_with_flags_nofollow(path: &Path, writable: bool) -> Result<File> {
     validate_regular_file_path_syntax(path)?;
+    let parent = path_parent_or_dot(path);
+    check_no_intermediate_user_symlinks(parent)?;
     let desc = path.display().to_string();
     let meta = fs::symlink_metadata(path).map_err(|e| map_io_path_err(&desc, e))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -1610,6 +1612,11 @@ pub(crate) fn remove_regular_file_nofollow(path: &Path) -> Result<()> {
             path.display()
         )));
     };
+    let parent_ref = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(NsepError::Io(e)),
@@ -1620,15 +1627,195 @@ pub(crate) fn remove_regular_file_nofollow(path: &Path) -> Result<()> {
                     path.display()
                 )));
             }
-            if !parent.as_os_str().is_empty() {
-                ensure_dir_nofollow(parent)?;
+            #[cfg(unix)]
+            {
+                use rustix::fs::{fsync, statat, unlinkat, AtFlags, FileType};
+                let dir_fd = open_dir_nofollow(parent_ref)?;
+                let name = path.file_name().ok_or_else(|| {
+                    NsepError::UnsafePath(format!("path `{}` has no filename", path.display()))
+                })?;
+                match statat(&dir_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(st) => {
+                        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                            return Err(NsepError::UnsafePath(format!(
+                                "refusing removal of symlink or non-regular path `{}`",
+                                path.display()
+                            )));
+                        }
+                    }
+                    Err(rustix::io::Errno::NOENT) => return Ok(()),
+                    Err(e) => return Err(map_nofollow_err(&path.display().to_string(), e)),
+                }
+                match unlinkat(&dir_fd, name, AtFlags::empty()) {
+                    Ok(()) => {}
+                    Err(rustix::io::Errno::NOENT) => return Ok(()),
+                    Err(e) => return Err(map_nofollow_err(&path.display().to_string(), e)),
+                }
+                fsync(&dir_fd).map_err(|e| NsepError::Io(e.into()))?;
             }
-            fs::remove_file(path)?;
-            if !parent.as_os_str().is_empty() {
-                sync_dir_nofollow(parent)?;
+            #[cfg(not(unix))]
+            {
+                ensure_dir_nofollow(parent_ref)?;
+                fs::remove_file(path)?;
             }
             Ok(())
         }
+    }
+}
+
+/// Safely removes a single-component temporary subdirectory tree inside an already-verified
+/// `parent_dir` without following symlinks or crossing mount/parent boundaries.
+///
+/// Rejects symlinks and non-regular/non-directory filesystem objects inside the tree rather than
+/// performing unchecked recursive deletion.
+pub(crate) fn remove_dir_tree_nofollow(
+    parent_dir: &Path,
+    entry_name: &str,
+    max_depth: usize,
+) -> Result<()> {
+    if entry_name.is_empty()
+        || entry_name == "."
+        || entry_name == ".."
+        || entry_name.contains(['/', '\\', '\0'])
+    {
+        return Err(NsepError::UnsafePath(format!(
+            "refusing invalid cleanup directory component `{entry_name}`"
+        )));
+    }
+    let target = parent_dir.join(entry_name);
+
+    #[cfg(unix)]
+    {
+        use rustix::fs::{fsync, openat, statat, unlinkat, AtFlags, FileType, OFlags};
+
+        fn clean_subdir_unix(
+            parent_fd: &File,
+            dir_path: &Path,
+            name: &str,
+            depth_left: usize,
+        ) -> Result<()> {
+            if depth_left == 0 {
+                return Err(NsepError::UnsafePath(format!(
+                    "cleanup directory nesting depth exceeded at `{}`",
+                    dir_path.display()
+                )));
+            }
+            match statat(parent_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => {
+                    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+                        return Err(NsepError::UnsafePath(format!(
+                            "refusing cleanup of symlink or non-directory `{}`",
+                            dir_path.display()
+                        )));
+                    }
+                }
+                Err(rustix::io::Errno::NOENT) => return Ok(()),
+                Err(e) => return Err(map_nofollow_err(&dir_path.display().to_string(), e)),
+            }
+
+            let dir_fd = File::from(
+                openat(
+                    parent_fd,
+                    name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                )
+                .map_err(|e| map_nofollow_err(&dir_path.display().to_string(), e))?,
+            );
+
+            for entry_res in fs::read_dir(dir_path)? {
+                let entry = entry_res?;
+                let child_name_os = entry.file_name();
+                let child_path = dir_path.join(&child_name_os);
+                let child_desc = child_path.display().to_string();
+                let st = match statat(&dir_fd, &child_name_os, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(st) => st,
+                    Err(rustix::io::Errno::NOENT) => continue,
+                    Err(e) => return Err(map_nofollow_err(&child_desc, e)),
+                };
+                match FileType::from_raw_mode(st.st_mode) {
+                    FileType::RegularFile => {
+                        unlinkat(&dir_fd, &child_name_os, AtFlags::empty())
+                            .map_err(|e| map_nofollow_err(&child_desc, e))?;
+                    }
+                    FileType::Directory => {
+                        let Some(child_str) = child_name_os.to_str() else {
+                            return Err(NsepError::UnsafePath(format!(
+                                "non-UTF-8 directory name inside cleanup tree `{child_desc}`"
+                            )));
+                        };
+                        clean_subdir_unix(&dir_fd, &child_path, child_str, depth_left - 1)?;
+                    }
+                    _ => {
+                        return Err(NsepError::UnsafePath(format!(
+                            "refusing cleanup across symlink or special file `{child_desc}`"
+                        )));
+                    }
+                }
+            }
+
+            unlinkat(parent_fd, name, AtFlags::REMOVEDIR)
+                .map_err(|e| map_nofollow_err(&dir_path.display().to_string(), e))?;
+            Ok(())
+        }
+
+        let parent_fd = open_dir_nofollow(parent_dir)?;
+        clean_subdir_unix(&parent_fd, &target, entry_name, max_depth)?;
+        fsync(&parent_fd).map_err(|e| NsepError::Io(e.into()))?;
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        fn clean_subdir_nonunix(dir_path: &Path, depth_left: usize) -> Result<()> {
+            if depth_left == 0 {
+                return Err(NsepError::UnsafePath(format!(
+                    "cleanup directory nesting depth exceeded at `{}`",
+                    dir_path.display()
+                )));
+            }
+            let meta = match fs::symlink_metadata(dir_path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(NsepError::Io(e)),
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(NsepError::UnsafePath(format!(
+                    "refusing cleanup of symlink or non-directory `{}`",
+                    dir_path.display()
+                )));
+            }
+            for entry_res in fs::read_dir(dir_path)? {
+                let entry = entry_res?;
+                let child = entry.path();
+                let child_meta = fs::symlink_metadata(&child)?;
+                if child_meta.file_type().is_symlink() {
+                    return Err(NsepError::UnsafePath(format!(
+                        "refusing cleanup across symlink `{}`",
+                        child.display()
+                    )));
+                } else if child_meta.is_file() {
+                    fs::remove_file(&child)?;
+                } else if child_meta.is_dir() {
+                    clean_subdir_nonunix(&child, depth_left - 1)?;
+                } else {
+                    return Err(NsepError::UnsafePath(format!(
+                        "refusing cleanup across non-regular object `{}`",
+                        child.display()
+                    )));
+                }
+            }
+            fs::remove_dir(dir_path)?;
+            Ok(())
+        }
+
+        ensure_dir_nofollow(parent_dir)?;
+        if fs::symlink_metadata(&target).is_ok() {
+            check_no_intermediate_user_symlinks(parent_dir)?;
+            let _ = target_desc;
+            clean_subdir_nonunix(&target, max_depth)?;
+        }
+        Ok(())
     }
 }
 

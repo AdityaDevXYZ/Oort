@@ -250,18 +250,23 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
             Ok(())
         }
         Commands::Verify(args) => {
-            let store = TrustStore::load_from_path(&args.trust_store)?;
+            let locked_store = TrustStore::open_locked(&args.trust_store)?;
             let verified = if let Some(id_path) = &args.target_identity {
                 let target_id = EnclaveInstanceIdentity::load_public_from_path(id_path)?;
                 verify_capsule_against_identity_with_limits(
                     &args.capsule,
-                    &store,
+                    locked_store.store(),
                     &target_id,
                     args.require_approval,
                     &ResourceLimits::default(),
                 )?
+            } else if args.require_approval {
+                return Err(NsepError::ApprovalRequired(
+                    "oort-pkg verify --require-approval requires --target-identity to verify enclave-bound EnterpriseApproval"
+                        .to_string(),
+                ));
             } else {
-                verify_capsule(&args.capsule, &store, args.require_approval)?
+                verify_capsule(&args.capsule, locked_store.store(), false)?
             };
             println!(
                 "{}",
@@ -282,13 +287,13 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
         }
         Commands::Receipt(cmd) => match cmd.action {
             ReceiptSubcommand::Verify(args) => {
-                let store = TrustStore::load_from_path(&args.trust_store)?;
+                let locked_store = TrustStore::open_locked(&args.trust_store)?;
                 let opts = ReceiptVerifyOptions {
                     expected_vendor_id: args.vendor_id,
                     expected_capsule_digest: args.capsule_digest,
                     expected_min_seq_start: args.min_seq_start,
                 };
-                let verified = verify_signed_receipt(&args.receipt, &store, &opts)?;
+                let verified = verify_signed_receipt(&args.receipt, locked_store.store(), &opts)?;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({

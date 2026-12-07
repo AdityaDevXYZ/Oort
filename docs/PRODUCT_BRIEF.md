@@ -2,8 +2,8 @@
 
 **Product:** OORT  
 **Organization:** NECTRRA  
-**Protocol:** Nectrra Sealed Execution Protocol (NSEP)  
-**Document Status:** Architecture & Specification Phase (Draft v0.1)
+**Protocol:** Nectrra Sealed Execution Protocol (NSEP v0.1)  
+**Document Status:** Phase 1 Unix Prototype Implemented (`v0.1.0` — Non-Production Local Prototype)
 
 ---
 
@@ -45,13 +45,13 @@ Enable software and AI vendors to package, securely distribute, execute, update,
 
 | # | Subsystem | Core Capability | Phase Status |
 | :--- | :--- | :--- | :--- |
-| 1 | **Capsule SDK / Vendor Packager** | Deterministic packaging of OCI workloads, AI model weights, SBOMs, and in-toto provenance into AEAD-sealed NSEP capsules | MVP Target (local CLI + simulated wrapping) |
-| 2 | **Air-Gapped Enterprise Control Plane** | Offline verification, enclave import, dual-authority approval check, attested key release, workload execution, and offline updates | MVP Target (local daemon/CLI + demo runner) |
-| 3 | **Automated Compliance & Assurance Engine** | Policy evaluation against SBOMs, signatures, and provenance; exports tamper-evident assurance evidence bundles | Proposed (basic policy checks in MVP) |
-| 4 | **Offline Metering & Licensing Engine** | Enforces offline entitlements, writes hash-chained usage ledger + anti-rollback state, exports schema-constrained signed receipts | MVP Target (simulated monotonic state) |
-| 5 | **Trust Registry** | Manages separated trust anchors and key rotation/revocation metadata across Vendor, Enterprise, and NECTRRA domains | MVP Target (local key-ring registry) |
-| 6 | **Vendor Distribution Portal** | Web/API portal for release management, disconnected entitlement issuance, and receipt reconciliation | Proposed (post-MVP) |
-| 7 | **Support & Diagnostics Layer** | Redacted, schema-constrained offline diagnostic bundle export and receipt verification utilities | Proposed (CLI verification in MVP; full diagnostics post-MVP) |
+| 1 | **Capsule SDK / Vendor Packager (`oort-pkg`)** | Deterministic packaging (`manifest.cbor`, `payload/sha256/<hex>`, DSSE signing); AEAD layer sealing and SBOM/in-toto provenance deferred to Phase 2/3 | **Phase 1 Implemented (Integrity/Signing Only)** |
+| 2 | **Air-Gapped Enterprise Control Plane (`oort-cp`)** | Offline verification, atomic import, enclave-bound v2 approval, simulated attestation/challenge gate, demo workload staging/execution, and offline `release_sequence` updates | **Phase 1 Implemented (Simulated Execution)** |
+| 3 | **Automated Compliance & Assurance Engine** | Phase 1 enforces `ExecutionRequirements` (`nsep-exec-req/v2`) fail-closed; OPA/Cedar policy-as-code & SBOM rules deferred to Phase 2 | **Basic Gate in Phase 1; Full Engine in Phase 2** |
+| 4 | **Offline Metering & Licensing Engine** | Scoped CBOR-v2 hash-chained usage ledger + WAL + idempotent schema-constrained signed receipts (`oort-cp usage export/recover`) + file-backed simulated anti-rollback | **Phase 1 Implemented (Simulated Counters)** |
+| 5 | **Trust Registry (`TrustStore`)** | Three-domain (`Vendor`/`Enterprise`/`Nectrra`), four-role Ed25519 JSON store with global key/ID uniqueness and `TsLock` serialization; full TUF/CRL revocation in Phase 3 | **Phase 1 Implemented (`TrustStore` v0.1)** |
+| 6 | **Vendor Distribution Portal** | Web/API portal for release management, disconnected entitlement issuance, and receipt reconciliation | Proposed (**Phase 4**) |
+| 7 | **Support & Diagnostics Layer** | Redacted, schema-constrained offline diagnostic bundle export (`oort-pkg inspect`, `oort-cp inspect` & receipt verify implemented in Phase 1) | Basic Inspect in Phase 1; Full Diagnostics (**Phase 4**) |
 
 ---
 
@@ -77,5 +77,5 @@ Enable software and AI vendors to package, securely distribute, execute, update,
 
 ## 7. Success Criteria (Specification & MVP Horizon)
 
-- **Specification Phase (Current):** Complete, consistent architectural documentation covering trust boundaries, threat model, protocol components, MVP boundaries, and foundational ADRs.
-- **MVP Phase (Next):** A locally runnable, deterministic end-to-end demonstration proving the full lifecycle (package -> seal -> verify offline -> import -> deploy -> meter -> export receipt -> verify receipt -> update) with transparent labeling of simulated security controls.
+- **Specification & Phase 1 Prototype (Current):** Core NSEP v0.1 protocol, crates, CLIs (`oort-pkg`, `oort-cp`), documentation (`ADR 0002`, `THREAT_MODEL.md`), and Phase 1.3-B security closure demonstrating the offline lifecycle on POSIX/Unix with transparent non-production simulation labeling.
+- **Phase 2/3 Evolution (Next):** Replace host subprocess runner with rootless OCI/containerd isolation and AEAD capsule sealing (Phase 2), and integrate TPM 2.0 / TEE attestation, HSM key custody, hardware monotonic counters, and full offline TUF governance (Phase 3).

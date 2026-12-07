@@ -1,9 +1,12 @@
 # ADR 0001: Foundational Architectural Decisions for OORT & NSEP
 
-**Status:** Proposed (Phase 0 — Architecture & Specification)  
+**Status:** Historical Foundational Baseline (Extended & Amended for Phase 1 by [ADR 0002](0002-phase1-protocol-decisions.md))  
 **Date:** 2026-12-06  
 **Authors:** OORT Founding Engineering / NECTRRA  
 **Scope:** Core language, trust boundaries, protocol format, standards integration, and simulated hardware abstractions
+
+> [!NOTE]
+> **Implementation Reconciliation Note:** Concrete crate selections (`serde_ipld_dagcbor`, `dsse`, `ed25519-dalek`, `sha2`, `rustix`), the Phase 1 integrity-only plaintext capsule decision (deferring AEAD/DEK sealing and SBOM/in-toto/OCI to Phase 2/3), and acyclic locking architecture are defined in [ADR 0002](0002-phase1-protocol-decisions.md).
 
 ---
 

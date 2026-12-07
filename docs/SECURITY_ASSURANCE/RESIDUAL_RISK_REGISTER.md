@@ -1,29 +1,32 @@
-# OORT Phase 1.3-A — Residual Risk Register
+# OORT Phase 1.3-B — Residual Risk Register (Updated Post-Closure)
 
-**Review Type:** Read-Only Source Assurance Review (`Phase 1.3-A`)  
+**Initial Review:** Read-Only Source Assurance Review (`Phase 1.3-A`)  
+**Updated:** Consolidated Security Closure (`Phase 1.3-B`, `COND-001` through `COND-006`)  
+**Protocol:** NSEP `v0.1`  
 **Severity Scale:** `CRITICAL` | `HIGH` | `MEDIUM` | `LOW` | `INFORMATIONAL`  
+**Disposition Vocabulary:** `RESOLVED`, `PARTIALLY RESOLVED`, `DOCUMENTED / ACCEPTED FOR PROTOTYPE`, `DEFERRED TO PHASE 2`, `DEFERRED TO PHASE 3`, `BLOCKED BY ENVIRONMENT`, `UNRESOLVED`  
 **Important Classification Rule:** Every finding below distinguishes **confirmed implementation defects/bypass paths** from **cross-audit interactions**, **supply-chain/verification evidence gaps**, and **documented Phase 1 simulated security boundaries**. Simulated hardware/sandbox limitations are rated on their production risk exposure while marked **Non-Blocking for Phase 1 Prototype Exit** because Phase 1 explicitly isolates them behind traits for Phase 2/3 replacement (`ADR/0001`, `ADR/0002`, `THREAT_MODEL.md`).
 
 ---
 
 ## Summary Table
 
-| ID | Category | Severity | Affected Component | Blocks Phase 1 Exit? |
-| :--- | :--- | :--- | :--- | :--- |
-| `RR-001` | Confirmed API Bypass | `MEDIUM` | `nsep-core::metering` (`UsageLedger::new`, `record_event`) | No (Phase 1.3-B Condition) |
-| `RR-002` | Confirmed Concurrency API Gap | `MEDIUM` | `nsep-core::{trust, metering}` (`load_or_init_for_update`, `export_local_enclave_signed_receipt`) | No (Phase 1.3-B Condition) |
-| `RR-003` | Confirmed Staging / Exec Gap | `MEDIUM` | `nsep-core::{control_plane, providers}` (`stage_verified_payloads`, `Command::new`) | No (Phase 1.3-B / Phase 2 Condition) |
-| `RR-004` | Confirmed CLI Policy Divergence | `MEDIUM` | `oort-pkg` CLI (`oort-pkg/src/main.rs` `verify --require-approval`) | No (Phase 1.3-B Condition) |
-| `RR-005` | Confirmed Recovery Hygiene Gap | `LOW` | `nsep-core::control_plane` (`staging/stage-*` orphan cleanup on `SIGKILL`) | No |
-| `RR-006` | Confirmed Read Symlink Gap | `LOW` | `nsep-core::{fs_safe, providers, capsule}` (`open_regular_file_path_nofollow`) | No (Phase 1.3-B Condition) |
-| `RR-007` | Confirmed Cross-Audit Recovery Gap | `MEDIUM` | `nsep-core::providers` (`PendingEnclaveRotationTx` recovery check) | No (Phase 1.3-B Condition) |
-| `RR-008` | Confirmed Cross-Audit State Gap | `LOW` | `nsep-core::control_plane` (`import_capsule_locked` + rotated `PendingActivationTx`) | No (Phase 1.3-B Condition) |
-| `RR-009` | Platform & Operational Constraint | `LOW` | `nsep-core::{fs_safe, lock, capsule, control_plane}` (Non-Unix, `RENAME_NOREPLACE`, re-import approvals) | No |
-| `RR-010` | Supply-Chain & Interop Evidence Gap | `MEDIUM` | Dependencies (`dsse 0.1.7`, `serde_ipld_dagcbor 0.7.0`, cache/advisories/vectors) | No (Pre-Pilot / Phase 2 Condition) |
-| `RR-011` | Design Limitation (Simulated Controls) | `HIGH` (in prod) | Simulated Providers & Plaintext Capsule Model (`providers.rs`, `capsule.rs`) | No (Blocked for Production until Phase 2/3) |
-| `RR-012` | Documentation & Spec Drift | `MEDIUM` | `README.md`, `docs/{ARCHITECTURE,MVP_SCOPE,PRODUCT_BRIEF,ROADMAP}.md` | No (Phase 1.3-B Condition) |
-| `RR-013` | Missing Verification Evidence | `LOW` | Test Suite (`114` tests; multi-GiB, real `SIGKILL` WAL, rotation races) | No |
-| `RR-014` | Protocol & Cryptographic Design Notes | `INFORMATIONAL` | `nsep-core::{metering, signing, control_plane}` | No |
+| ID | Category | Phase 1.3-A Severity | Affected Component | Phase 1.3-B Status | Phase 1 Exit Impact |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `RR-001` | Confirmed API Bypass | `MEDIUM` | `nsep-core::metering` (`UsageLedger::new`, `record_event`) | **`RESOLVED`** | Closed (`open_standalone_readonly` + `record_event_under_enclave_lock`) |
+| `RR-002` | Confirmed Concurrency API Gap | `MEDIUM` | `nsep-core::{trust, metering}` (`load_or_init_for_update`, `export_local_enclave_signed_receipt`) | **`RESOLVED`** | Closed (`LockedTrustStore` + continuous `TsLock -> L1 -> L2 -> L3`) |
+| `RR-003` | Confirmed Staging / Exec Gap | `MEDIUM` | `nsep-core::{control_plane, providers}` (`stage_verified_payloads`, `Command::new`) | **`PARTIALLY RESOLVED`** | Staging **`RESOLVED`**; child `execve` FD boundary **`DEFERRED TO PHASE 2`** |
+| `RR-004` | Confirmed CLI Policy Divergence | `MEDIUM` | `oort-pkg` CLI (`oort-pkg/src/main.rs` `verify --require-approval`) | **`RESOLVED`** | Closed (`--target-identity` mandatory when `--require-approval` is set) |
+| `RR-005` | Confirmed Recovery Hygiene Gap | `LOW` | `nsep-core::{control_plane, providers, fs_safe}` (`staging/stage-*`, `.state-tmp-*`) | **`RESOLVED`** | Closed (locked recovery sweeps + `remove_dir_tree_nofollow`) |
+| `RR-006` | Confirmed Read Symlink Gap | `LOW` | `nsep-core::{fs_safe, providers, capsule}` (`open_regular_file_with_flags_nofollow`) | **`RESOLVED`** | Closed (`check_no_intermediate_user_symlinks` on all read opens) |
+| `RR-007` | Confirmed Cross-Audit Recovery Gap | `MEDIUM` | `nsep-core::providers` (`PendingEnclaveRotationTx` recovery check) | **`RESOLVED`** | Closed (mandatory `TrustStore` verification + `oort-cp identity recover`) |
+| `RR-008` | Confirmed Cross-Audit State Gap | `LOW` | `nsep-core::control_plane` (`import_capsule_locked` + rotated `PendingActivationTx`) | **`RESOLVED`** | Closed (local identity propagated to `import_capsule_locked` & floor check) |
+| `RR-009` | Platform & Operational Constraint | `LOW` | `nsep-core::{fs_safe, lock, capsule, control_plane}` (Non-Unix, `RENAME_NOREPLACE`, re-import) | **`DOCUMENTED / ACCEPTED FOR PROTOTYPE`** | Accepted for Unix prototype; re-import approval merge **`DEFERRED TO PHASE 2`** |
+| `RR-010` | Supply-Chain & Interop Evidence Gap | `MEDIUM` | Dependencies (`deny.toml`, `.github/workflows/security-ci.yml`, `dsse 0.1.7`, `serde_ipld_dagcbor 0.7.0`) | **`PARTIALLY RESOLVED`** / **`BLOCKED BY ENVIRONMENT`** | CI gate committed (`BLOCKED BY ENVIRONMENT` offline locally); `cbor4ii` **`DEFERRED TO PHASE 2`**; ECDSA/Sigstore **`DEFERRED TO PHASE 3`** |
+| `RR-011` | Design Limitation (Simulated Controls) | `HIGH` (in prod) | Simulated Providers & Plaintext Capsule Model (`providers.rs`, `capsule.rs`) | **`DEFERRED TO PHASE 2`** / **`DEFERRED TO PHASE 3`** | Prototype boundary (`COND-001` / `COND-003`); blocks production use until Phase 2/3 |
+| `RR-012` | Documentation & Spec Drift | `MEDIUM` | `README.md`, `docs/{ARCHITECTURE,MVP_SCOPE,PRODUCT_BRIEF,ROADMAP,THREAT_MODEL}.md`, ADRs, Assurance docs | **`RESOLVED`** | Closed (`COND-004` documentation synchronization completed) |
+| `RR-013` | Missing Verification Evidence | `LOW` | Test Suite (`SIGKILL` `rotate`/`record`, pre-activation crash, concurrent `rotate`+`deploy`, >4 GiB / `ENOSPC`) | **`PARTIALLY RESOLVED`** | Crash & rotation race tests added (`COND-006`); multi-GiB `ENOSPC` / non-Unix CI **`DEFERRED TO PHASE 2`** |
+| `RR-014` | Protocol & Cryptographic Design Notes | `INFORMATIONAL` | `nsep-core::{metering, signing, control_plane}` | **`DOCUMENTED / ACCEPTED FOR PROTOTYPE`** | Accepted for Phase 1; revocation/threshold/trusted time **`DEFERRED TO PHASE 2`** / **`DEFERRED TO PHASE 3`** |
 
 ---
 
@@ -39,7 +42,9 @@
 - **Existing mitigation:** `oort-cp` CLI and `control_plane::deploy_capsule` never call `UsageLedger::new` on enclave storage; `open_scoped` enforces `enclave_root` + `expected_scope` + `ScopedLedgerMeta` + `L1 -> L2`.
 - **Recommended action:** Restrict `UsageLedger::new` (or deprecate/mark `#[doc(hidden)]` / reject paths under `metering/ledgers/`) and route enclave-scoped mutation APIs through `pub(crate)` or enclave-lock-authenticated capabilities before exposing `nsep-core` as a multi-consumer SDK in Phase 2.
 - **Phase dependency:** Phase 1.3-B API hardening / Phase 2 SDK boundary cleanup.
-- **Whether it blocks Phase 1 exit:** No (CLI binaries enforce scoped locking; documented library API caveat).
+- **Phase 1.3-B Closure Status:** **`RESOLVED`**
+- **Phase 1.3-B Remediation Evidence:** Removed public `UsageLedger::new`; replaced with read-only `UsageLedger::open_standalone_readonly` enforcing `reject_enclave_storage_path` and refusing writes/exports. Restricted `record_event` and `record_event_with_limits` to `#[cfg(test)] pub(crate)` so runtime metering writes go through `record_event_under_enclave_lock` under the `L1 -> L2` lock hierarchy. Verified by `standalone_readonly_and_internal_record_validation_and_large_streaming`.
+- **Whether it blocks Phase 1 exit:** No (`RESOLVED` in Phase 1.3-B).
 
 ---
 
@@ -53,7 +58,9 @@
 - **Existing mitigation:** `TrustStore::update_at_path` (`trust.rs:459-484`) holds exclusive `TsLock` continuously; `export_enclave_signed_receipt` holds continuous `L1 Shared -> L2 Exclusive` across ledger export/checkpoint update.
 - **Recommended action:** Deprecate or remove `pub fn TrustStore::load_or_init_for_update` (preferring `TrustStore::update_at_path`), and hold a single `L1` lock across identity validation, legacy migration, and export inside `export_local_enclave_signed_receipt`.
 - **Phase dependency:** Phase 1.3-B concurrency cleanup.
-- **Whether it blocks Phase 1 exit:** No.
+- **Phase 1.3-B Closure Status:** **`RESOLVED`**
+- **Phase 1.3-B Remediation Evidence:** Removed `TrustStore::load_or_init_for_update` and added `LockedTrustStore` + `TrustStore::{open_locked, open_locked_with_limits}` holding `TsLock` continuously; enforced global acyclic lock-tier ordering in [`crates/nsep-core/src/lock.rs`](file:///data/data/com.termux/files/home/crates/nsep-core/src/lock.rs) (`TrustStore(0) -> Enclave(1) -> Capsule(2) | Metering(2) [mutually non-nestable] -> AntiRollback(3)`); refactored `recover_scoped_metering_with_limits`, `recover_enclave_metering`, `export_signed_receipt_internal`, `export_enclave_signed_receipt*`, and `export_local_enclave_signed_receipt*` onto continuous `TsLock -> L1 -> L2 -> L3` holds; updated CLI paths (`oort-pkg`, `oort-cp`) to hold `TrustStore::open_locked`.
+- **Whether it blocks Phase 1 exit:** No (`RESOLVED` in Phase 1.3-B).
 
 ---
 
@@ -67,7 +74,9 @@
 - **Existing mitigation:** `deploy_capsule` holds exclusive `L1 enclave.lock` around staging and `deploy_and_run`; `verify_private_staging_dir` enforces `0o700` on `stage-*`.
 - **Recommended action:** Make `stage_verified_payloads` `pub(crate)` or acquire `L1`, enforce `ensure_private_dir_nofollow` + `verify_private_staging_dir` on `<enclave_dir>/staging`, and in Phase 2 replace subprocess execution with OCI/containerd rootfs mounting + read-only immutable image/verity bindings.
 - **Phase dependency:** Phase 1.3-B (`stage_verified_payloads`) / Phase 2 (container runtime).
-- **Whether it blocks Phase 1 exit:** No.
+- **Phase 1.3-B Closure Status:** **`PARTIALLY RESOLVED`** (Staging gating **`RESOLVED`**; child `execve` FD boundary **`DEFERRED TO PHASE 2`**)
+- **Phase 1.3-B Remediation Evidence:** Restricted `stage_verified_payloads` to `pub(crate)` requiring `&EnclaveLockProof<'_>` (`Exclusive`), enforced `verify_private_staging_dir(&staging_root)` (`0o700`), and added unit tests confirming non-private/symlinked staging roots fail closed. Host child-process `Command::new` execution remains a documented Phase 1 simulated boundary until Phase 2 OCI/container isolation.
+- **Whether it blocks Phase 1 exit:** No (`stage_verified_payloads` `RESOLVED`; Phase 2 runtime isolation deferred under `COND-001` / `COND-003`).
 
 ---
 
@@ -81,7 +90,9 @@
 - **Existing mitigation:** `oort-cp verify --require-approval`, `oort-cp deploy`, and `oort-cp update` strictly enforce target enclave identity binding.
 - **Recommended action:** Require `--target-identity` whenever `--require-approval` is supplied to `oort-pkg verify` (matching `oort-cp verify` fail-closed UX), or document explicitly in `oort-pkg` CLI output/help when identity matching was not performed.
 - **Phase dependency:** Phase 1.3-B CLI consistency fix.
-- **Whether it blocks Phase 1 exit:** No (`oort-cp` deployment gate unaffected).
+- **Phase 1.3-B Closure Status:** **`RESOLVED`**
+- **Phase 1.3-B Remediation Evidence:** Updated [`crates/oort-pkg/src/main.rs`](file:///data/data/com.termux/files/home/crates/oort-pkg/src/main.rs) so `oort-pkg verify --require-approval` requires `--target-identity` and rejects invocations omitting it, aligned with `oort-cp verify` and covered by [`crates/oort-cp/tests/cli_e2e.rs`](file:///data/data/com.termux/files/home/crates/oort-cp/tests/cli_e2e.rs).
+- **Whether it blocks Phase 1 exit:** No (`RESOLVED` in Phase 1.3-B).
 
 ---
 
@@ -95,7 +106,9 @@
 - **Existing mitigation:** Leftover `stage-*` and `.state-tmp-*` entries are never read as authoritative state or executed by any workflow.
 - **Recommended action:** Sweep stale `<enclave_dir>/staging/stage-*` directories under exclusive `L1 enclave.lock` inside `recover_active_deployment` (or `recover_imported_capsules`) and consider cleaning orphaned `.state-tmp-*` under `L3` recovery.
 - **Phase dependency:** Phase 1.3-B recovery polish.
-- **Whether it blocks Phase 1 exit:** No.
+- **Phase 1.3-B Closure Status:** **`RESOLVED`**
+- **Phase 1.3-B Remediation Evidence:** Added `remove_dir_tree_nofollow` in `fs_safe.rs`, scoped `FileAntiRollbackStore` temp files to `.state-tmp-<sha16>-*` with L3/L1 cleanup (`cleanup_all_orphaned_temps_under_enclave_lock`), and wired `cleanup_orphaned_staging_dirs_locked` + `cleanup_anti_rollback_temps_dir_locked` into `recover_active_deployment` and `recover_imported_capsules`, verified by unit/crash tests.
+- **Whether it blocks Phase 1 exit:** No (`RESOLVED` in Phase 1.3-B).
 
 ---
 
@@ -109,7 +122,9 @@
 - **Existing mitigation:** `O_NOFOLLOW` + `fstat` regular-file + `mode & 0o077 == 0` still prevents reading FIFOs, devices, direct symlinks, or world-readable key files.
 - **Recommended action:** Call `check_no_intermediate_user_symlinks` inside `open_regular_file_path_nofollow` (and `open_private_key_file_nofollow`) so ancestor directory symlink rejection is uniform across all read and write CLI inputs.
 - **Phase dependency:** Phase 1.3-B path-safety hardening.
-- **Whether it blocks Phase 1 exit:** No.
+- **Phase 1.3-B Closure Status:** **`RESOLVED`**
+- **Phase 1.3-B Remediation Evidence:** Added `check_no_intermediate_user_symlinks` inside `open_regular_file_with_flags_nofollow` in [`crates/nsep-core/src/fs_safe.rs`](file:///data/data/com.termux/files/home/crates/nsep-core/src/fs_safe.rs) and enforced intermediate-symlink checks in `inspect_path_strict` ([`crates/nsep-core/src/capsule.rs`](file:///data/data/com.termux/files/home/crates/nsep-core/src/capsule.rs)), uniformly covering key reads, standalone `.dsse.json` inspection, and trust/manifest opens; verified by CLI/unit ancestor-symlink rejection tests.
+- **Whether it blocks Phase 1 exit:** No (`RESOLVED` in Phase 1.3-B).
 
 ---
 
@@ -123,7 +138,9 @@
 - **Existing mitigation:** During normal rotation (`rotate_identity`), signature verification occurs prior to journaling; recovery requires exclusive `L1`, validates `old_identity`/`next_identity` field continuity + `key_identity == pending.next_identity`, and any un-approved next-gen key cannot run capsules without fresh `EnterpriseApproval` v2.
 - **Recommended action:** Pass `&TrustStore` (or accept an optional/mandatory store on recovery paths like `recover_active_deployment` / `deploy_capsule` / `identity rotate`) to re-verify `pending.rotation_statement_dsse` before finalizing an interrupted rotation journal.
 - **Phase dependency:** Phase 1.3-B / Phase 2 identity recovery hardening.
-- **Whether it blocks Phase 1 exit:** No.
+- **Phase 1.3-B Closure Status:** **`RESOLVED`**
+- **Phase 1.3-B Remediation Evidence:** Required `TrustStore` verification across `PendingEnclaveRotationTx` recovery (`load_from_enclave_dir_with_trust_store*`, `recover_identity*`, `rotate_identity_at_trust_store_path`), failing closed without `TrustStore` and verifying `rotation_statement_dsse` + field bindings prior to rolling forward; added CLI `oort-cp identity recover` and optional `--trust-store` support on `identity show`/`usage export`; verified by tampered-pending-rotation and real `SIGKILL` subprocess rotation tests.
+- **Whether it blocks Phase 1 exit:** No (`RESOLVED` in Phase 1.3-B).
 
 ---
 
@@ -137,7 +154,9 @@
 - **Existing mitigation:** `deploy_capsule` still rejects capsules lacking `g2` approval; `AntiRollbackState` already committed monotonically; `recover_active_deployment` blocks `g1` active records until re-deployed under `g2`.
 - **Recommended action:** Make `import_capsule_to_local_enclave` and CLI `import` pass the current local enclave identity into `enforce_active_release_floor_locked` (or only read floor without deleting/rolling forward mismatched-generation `PendingActivationTx`).
 - **Phase dependency:** Phase 1.3-B cross-audit consistency cleanup.
-- **Whether it blocks Phase 1 exit:** No.
+- **Phase 1.3-B Closure Status:** **`RESOLVED`**
+- **Phase 1.3-B Remediation Evidence:** Propagated initialized local enclave identity through `import_capsule_locked` and `active_release_floor*` in [`crates/nsep-core/src/control_plane.rs`](file:///data/data/com.termux/files/home/crates/nsep-core/src/control_plane.rs) (`import_capsule_to_local_enclave*` / `*_at_trust_store_path`), ensuring a mismatched-generation `PendingActivationTx` after rotation fails closed without rolling forward or mutating state; verified by `RR-008` unit/integration tests.
+- **Whether it blocks Phase 1 exit:** No (`RESOLVED` in Phase 1.3-B).
 
 ---
 
@@ -151,6 +170,8 @@
 - **Existing mitigation:** `L1` exclusive lock prevents OORT concurrency races around `RENAME_NOREPLACE` fallback; `oort-cp approve` accepts `<enclave_dir>/capsules/<sha256>` directly.
 - **Recommended action:** Document re-import vs in-enclave approval CLI workflow explicitly; consider merging verified new `approvals/*.dsse.json` on idempotent import in Phase 2; restrict production targets to Linux/POSIX kernels supporting `openat(O_NOFOLLOW)`, `RENAME_NOREPLACE`, and `flock` on local filesystems (never NFS).
 - **Phase dependency:** Phase 2 operational ergonomics & OS target baseline.
+- **Phase 1.3-B Closure Status:** **`DOCUMENTED / ACCEPTED FOR PROTOTYPE`** (Re-import approval merge **`DEFERRED TO PHASE 2`**)
+- **Phase 1.3-B Remediation Evidence:** Documented the Unix local-filesystem requirement (`O_NOFOLLOW`, `RENAME_NOREPLACE`, `flock`), single-approval-per-`(key_id, identity_key_id)` replacement semantics, and idempotent re-import behavior across `ARCHITECTURE.md`, `ADR/0002`, and `AUDIT_CLOSURE_MATRIX.md`.
 - **Whether it blocks Phase 1 exit:** No.
 
 ---
@@ -165,7 +186,9 @@
 - **Existing mitigation:** Zero `unsafe` in OORT crates; `Cargo.lock` commits exact versions; `CustodyDsseSigner` bypasses `dsse::Ed25519Signer`; pre-parse DSSE bounds cap envelopes at `8 MiB`; offline `cargo test --locked --offline` validates bundled `go-securesystemslib` Ed25519 vectors.
 - **Recommended action:** Run `cargo-audit` and `cargo-deny` in connected CI before Phase 2; cache full multi-target crates (`cargo vendor` for true air-gap builds); evaluate replacing `serde_ipld_dagcbor` with direct `cbor4ii` (eliminating `ipld-core`/`cid`/`multibase`/`syn 2.x` bloat) or monitoring `dsse` toward 1.0 / third-party crypto audit before Phase 4 pilot.
 - **Phase dependency:** Pre-Phase 2 CI pipeline & Phase 3/4 hardening.
-- **Whether it blocks Phase 1 exit:** No (acceptable for local offline Phase 1 prototype; blocking before external distribution/pilot).
+- **Phase 1.3-B Closure Status:** **`PARTIALLY RESOLVED`** / **`BLOCKED BY ENVIRONMENT`** (Direct `cbor4ii` migration **`DEFERRED TO PHASE 2`**; ECDSA P-256 / Sigstore JS interop **`DEFERRED TO PHASE 3`**)
+- **Phase 1.3-B Remediation Evidence:** Added [`deny.toml`](file:///data/data/com.termux/files/home/deny.toml) and pinned CI workflow [`.github/workflows/security-ci.yml`](file:///data/data/com.termux/files/home/.github/workflows/security-ci.yml) (`rustsec/audit-check@v2.0.0`, `EmbarkStudios/cargo-deny-action@v2`), audited host dependency graph (`cargo metadata --filter-platform aarch64-linux-android --locked --offline` -> `77` external + `4` workspace packages, all permissive SPDX licenses), and documented the `cbor4ii` / `dsse` migration path. Live `cargo-audit` and `cargo-deny` advisory execution remains **`BLOCKED BY ENVIRONMENT`** offline locally (`cargo-audit` / `cargo-deny` binaries and network RustSec DB absent) until the online GitHub Actions workflow runs.
+- **Whether it blocks Phase 1 exit:** No (`COND-005` satisfied at policy/CI configuration level; live CI execution required prior to Phase 2 distribution).
 
 ---
 
@@ -179,7 +202,9 @@
 - **Existing mitigation:** All simulated artifacts carry `SIMULATED - NOT FOR PRODUCTION`; `ExecutionRequirements` (`nsep-exec-req/v2`) and `validate_enclave_identity_and_challenge_locked` fail closed when real hardware attestation, network isolation, memory limits, or `ProhibitSimulated` policies are requested (`AUDIT-006`, `AUDIT-010`).
 - **Recommended action:** Implement rootless OCI + seccomp/network-namespace isolation and AEAD payload sealing in Phase 2, and TPM 2.0 / Intel TDX / AMD SEV-SNP / NVIDIA CC attestation + HSM/TPM key custody + hardware monotonic counters in Phase 3 before any real workloads or customer/sensitive IP enter enclaves.
 - **Phase dependency:** Phase 2 (OCI + AEAD) & Phase 3 (Hardware Roots).
-- **Whether it blocks Phase 1 exit:** No (explicitly outside Phase 1 local prototype boundary).
+- **Phase 1.3-B Closure Status:** **`DEFERRED TO PHASE 2`** (OCI runtime + AEAD payload encryption) & **`DEFERRED TO PHASE 3`** (TPM/TEE/HSM hardware roots)
+- **Phase 1.3-B Remediation Evidence:** Explicit Phase 1 prototype boundary codified across `THREAT_MODEL.md`, `ADR/0002`, `SECURITY_INVARIANTS.md`, and `PHASE_1_EXIT_CRITERIA.md` (`COND-001`, `COND-003`). Fail-closed rejection of `ProhibitSimulated` / hardware-backed `ExecutionRequirements` remains verified.
+- **Whether it blocks Phase 1 exit:** No (explicitly outside Phase 1 local prototype boundary; blocks any production deployment).
 
 ---
 
@@ -193,7 +218,9 @@
 - **Existing mitigation:** `docs/ADR/0002-phase1-protocol-decisions.md` Decision 4 explicitly narrowed Phase 1 capsules to integrity + authentication only, and `oort-pkg`/`oort-cp` `--help` documents real CLI commands.
 - **Recommended action:** Synchronize `README.md`, `docs/ARCHITECTURE.md`, `docs/MVP_SCOPE.md`, `docs/PRODUCT_BRIEF.md`, and `docs/ROADMAP.md` (status matrix + ADR index + Phase 1 vs Phase 2 feature separation) before concluding Phase 1 / onboarding Phase 2 contributors.
 - **Phase dependency:** Phase 1.3-B documentation synchronization.
-- **Whether it blocks Phase 1 exit:** No (with mandatory condition `COND-004` to update docs immediately).
+- **Phase 1.3-B Closure Status:** **`RESOLVED`**
+- **Phase 1.3-B Remediation Evidence:** Synchronized [`README.md`](file:///data/data/com.termux/files/home/README.md), [`docs/ARCHITECTURE.md`](file:///data/data/com.termux/files/home/docs/ARCHITECTURE.md), [`docs/MVP_SCOPE.md`](file:///data/data/com.termux/files/home/docs/MVP_SCOPE.md), [`docs/PRODUCT_BRIEF.md`](file:///data/data/com.termux/files/home/docs/PRODUCT_BRIEF.md), [`docs/ROADMAP.md`](file:///data/data/com.termux/files/home/docs/ROADMAP.md), [`docs/THREAT_MODEL.md`](file:///data/data/com.termux/files/home/docs/THREAT_MODEL.md), [`docs/ADR/0001-foundational-decisions.md`](file:///data/data/com.termux/files/home/docs/ADR/0001-foundational-decisions.md), [`docs/ADR/0002-phase1-protocol-decisions.md`](file:///data/data/com.termux/files/home/docs/ADR/0002-phase1-protocol-decisions.md), and [`docs/SECURITY_ASSURANCE/`](file:///data/data/com.termux/files/home/docs/SECURITY_ASSURANCE/AUDIT_CLOSURE_MATRIX.md) (`COND-004`).
+- **Whether it blocks Phase 1 exit:** No (`RESOLVED` in Phase 1.3-B).
 
 ---
 
@@ -207,7 +234,9 @@
 - **Existing mitigation:** Strong unit/integration coverage across happy and adversarial paths (`114` passing tests).
 - **Recommended action:** Add subprocess `SIGKILL` crash tests around `rotate_identity` + `deploy` + `import`, post-metering pre-activation crash tests, and CI cross-check for non-Unix compilation targets during Phase 1.3-B / Phase 2.
 - **Phase dependency:** Phase 1.3-B / Phase 2 verification expansion.
-- **Whether it blocks Phase 1 exit:** No.
+- **Phase 1.3-B Closure Status:** **`PARTIALLY RESOLVED`** (`SIGKILL` `rotate`/`record`, pre-activation crash, concurrent `rotate`+`deploy` resolved; multi-GiB `ENOSPC` / non-Unix CI target testing **`DEFERRED TO PHASE 2`**)
+- **Phase 1.3-B Remediation Evidence:** Added real OS `SIGKILL` subprocess tests (`sigkill_mid_rotate_identity_recovers_cleanly_under_ts_lock`, `sigkill_mid_record_event_recovers_cleanly`), post-metering pre-activation crash test, concurrent `rotate` + `deploy` interleavings, 350-event (`>64 KiB`) streaming ledger verification, and parallel per-scope write concurrency tests (`COND-006`). Multi-GiB `ENOSPC` stress testing and non-Unix target checks are deferred to Phase 2 CI.
+- **Whether it blocks Phase 1 exit:** No (`COND-006` Phase 1.3-B crash/concurrency tests complete).
 
 ---
 
@@ -221,4 +250,6 @@
 - **Existing mitigation:** Documented in `ADR/0001`, `ADR/0002`, and `THREAT_MODEL.md`.
 - **Recommended action:** Retain clear documentation; plan trusted epoch/time sources, TUF threshold key rotation/revocation, and idempotency semantics per deployment architecture in Phase 2/3.
 - **Phase dependency:** Phase 2 / Phase 3 architecture evolution.
+- **Phase 1.3-B Closure Status:** **`DOCUMENTED / ACCEPTED FOR PROTOTYPE`** (Revocation/threshold/trusted time **`DEFERRED TO PHASE 2`** / **`DEFERRED TO PHASE 3`**)
+- **Phase 1.3-B Remediation Evidence:** Documented pre-activation metering idempotency properties (and verified via `Workstream D` crash tests), missing timestamps/CRLs/k-of-n thresholds, and upstream `dsse 0.1.7` verification behavior in `ADR/0002`, `SECURITY_INVARIANTS.md`, and `AUDIT_CLOSURE_MATRIX.md`.
 - **Whether it blocks Phase 1 exit:** No.

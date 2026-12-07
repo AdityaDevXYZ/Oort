@@ -11,7 +11,7 @@ use nsep_core::capsule::{
     pack_capsule_with_limits, read_dsse_envelope_bounded, verify_capsule,
     verify_capsule_with_limits, PackRequest,
 };
-use nsep_core::cbor::{sha256_prefixed, to_canonical_cbor};
+use nsep_core::cbor::to_canonical_cbor;
 use nsep_core::control_plane::{deploy_capsule, import_capsule, load_active_deployment};
 use nsep_core::error::NsepError;
 use nsep_core::limits::{
@@ -31,9 +31,11 @@ use nsep_core::metering::{
     verify_signed_receipt_with_limits, ReceiptVerifyOptions, UsageEvent, UsageLedger,
 };
 use nsep_core::providers::{
-    AntiRollbackStore, EnclaveIdentityProvider, FileAntiRollbackStore, KeyCustodyProvider,
-    LocalSoftwareEnclaveIdentityProvider, LocalSoftwareKeyProvider, SimulatedAttestationProvider,
-    SimulatedWorkloadRuntime,
+    AntiRollbackStore, DeploymentExecutionResult, DeploymentSpec, EnclaveIdentityProvider,
+    FileAntiRollbackStore, KeyCustodyProvider, LocalSoftwareEnclaveIdentityProvider,
+    LocalSoftwareKeyProvider, MemoryEnforcementCapability, NetworkIsolationCapability,
+    RuntimeAttestationCapability, RuntimeCapabilities, RuntimeSimulationKind,
+    SimulatedAttestationProvider, SimulatedWorkloadRuntime, WorkloadRuntime,
 };
 use nsep_core::signing::{
     sign_cbor_dsse, CAPSULE_MANIFEST_PAYLOAD_TYPE, ENTERPRISE_APPROVAL_PAYLOAD_TYPE,
@@ -207,7 +209,7 @@ fn metadata_exact_boundaries_and_default_oversize_limits() {
     let src = fx.write_small_source("meta-limits");
     let cap_dir = fx.root.join("cap-meta-limits");
 
-    let summary = pack_capsule(
+    let _summary = pack_capsule(
         &PackRequest {
             source_dir: src,
             output_dir: cap_dir.clone(),
@@ -400,19 +402,49 @@ fn metadata_exact_boundaries_and_default_oversize_limits() {
 
     // 5. UsageReceipt exact boundary + default > 64 KiB fails.
     let enclave_dir = fx.root.join("enclave-bounds");
+    let id_b = LocalSoftwareEnclaveIdentityProvider::initialize(
+        &enclave_dir,
+        "enclave-audit-007",
+        "enclave-audit-007",
+    )
+    .expect("init enclave-bounds");
+    let pub_b = id_b.instance_identity().unwrap();
     let anti_rb = FileAntiRollbackStore::new(enclave_dir.join("anti_rollback")).expect("anti_rb");
+    let src_b = fx.root.join("src-bounds");
+    fs::create_dir_all(&src_b).unwrap();
+    fs::write(src_b.join("run.sh"), b"#!/bin/sh\necho b\n").unwrap();
+    let cap_b = fx.root.join("cap-bounds");
+    pack_capsule(
+        &PackRequest {
+            source_dir: src_b,
+            output_dir: cap_b.clone(),
+            application_id: "app.bounds".to_string(),
+            vendor_id: "vendor-audit-007".to_string(),
+            application_version: "1.0.0".to_string(),
+            release_sequence: 1,
+            execution_requirements: ExecutionRequirements::simulated_demo(Some(
+                "run.sh".to_string(),
+            )),
+        },
+        &fx.vendor_key,
+    )
+    .unwrap();
+    approve_capsule(&cap_b, &fx.trust_store, &fx.ent_approval_key, &pub_b, "b").unwrap();
+    let imp_b = import_capsule(&cap_b, &enclave_dir, &fx.trust_store, &anti_rb).unwrap();
+    let att_b = SimulatedAttestationProvider::for_enclave(&pub_b).unwrap();
+    let rt5 = FixedUnitsRuntime(5);
+    deploy_capsule(
+        &imp_b.capsule_digest,
+        &enclave_dir,
+        &fx.trust_store,
+        &id_b,
+        &att_b,
+        &anti_rb,
+        &rt5,
+    )
+    .expect("deploy bounds event");
     let ledger =
         UsageLedger::open_scoped(&enclave_dir, "vendor-audit-007", "app.bounds").expect("ledger");
-    ledger
-        .record_event(
-            &anti_rb,
-            &summary.capsule_digest,
-            "app.bounds",
-            "vendor-audit-007",
-            "synthetic_demo_runs",
-            5,
-        )
-        .expect("record event");
     let receipt_path = fx.root.join("receipt-bound.dsse.json");
     export_signed_receipt(
         &ledger,
@@ -469,11 +501,12 @@ fn metadata_exact_boundaries_and_default_oversize_limits() {
     assert!(err.to_string().contains("exceeds maximum allowed size"));
 
     // 6. ActiveDeploymentRecord > 32 KiB fails cleanly.
-    let active_path = enclave_dir
+    let active_enclave = fx.root.join("enclave-active-bounds");
+    let active_path = active_enclave
         .join("deployments")
         .join("vendor-audit-007__app.bounds.json");
     write_oversized_bytes(&active_path, MAX_ACTIVE_DEPLOYMENT_BYTES + 1);
-    let active_err = load_active_deployment(&enclave_dir, "vendor-audit-007", "app.bounds")
+    let active_err = load_active_deployment(&active_enclave, "vendor-audit-007", "app.bounds")
         .expect_err("active deployment > 32 KiB must fail");
     assert!(
         matches!(active_err, NsepError::RuntimeError(_)),
@@ -852,6 +885,39 @@ fn streaming_large_payload_pack_verify_stage_and_tamper_detection() {
     assert!(matches!(nonempty_err, NsepError::UnsafePath(_)));
 }
 
+struct FixedUnitsRuntime(u64);
+
+impl WorkloadRuntime for FixedUnitsRuntime {
+    fn capabilities(&self) -> RuntimeCapabilities {
+        RuntimeCapabilities {
+            runtime_id: "audit-007-nofork-rt".to_string(),
+            expected_enclave_id: None,
+            simulation: RuntimeSimulationKind::Simulated,
+            attestation: RuntimeAttestationCapability::SimulatedOnly,
+            network_isolation: NetworkIsolationCapability::None,
+            memory: MemoryEnforcementCapability::UnenforceableOrUnknown,
+        }
+    }
+
+    fn is_simulated(&self) -> bool {
+        true
+    }
+
+    fn deploy_and_run(
+        &self,
+        _spec: &DeploymentSpec,
+    ) -> nsep_core::error::Result<DeploymentExecutionResult> {
+        Ok(DeploymentExecutionResult {
+            entrypoint: None,
+            exit_code: 0,
+            simulated: true,
+            stdout: String::new(),
+            synthetic_usage_units: self.0,
+            notice: "audit-007 test".to_string(),
+        })
+    }
+}
+
 #[test]
 fn large_bounded_ledger_streaming_verification_and_receipt_export() {
     let fx = Audit007Fixture::new();
@@ -859,35 +925,71 @@ fn large_bounded_ledger_streaming_verification_and_receipt_export() {
     let anti_rb = FileAntiRollbackStore::new(enclave_dir.join("anti_rollback")).expect("anti_rb");
     let vendor_id = "vendor-audit-007";
     let app_id = "app.big-ledger";
-    let digest = sha256_prefixed(b"synthetic-big-ledger-manifest");
+    let id = LocalSoftwareEnclaveIdentityProvider::initialize(
+        &enclave_dir,
+        "enclave-audit-007",
+        "enclave-audit-007",
+    )
+    .expect("init enclave");
+    let pub_id = id.instance_identity().unwrap();
+    let att = SimulatedAttestationProvider::for_enclave(&pub_id).unwrap();
 
-    let ledger = UsageLedger::open_scoped(&enclave_dir, vendor_id, app_id).expect("open ledger");
-    // ~115-char unit_kind makes each JSON line ~340 bytes -> 350 events exceeds 115 KiB (> 64 KiB
-    // default stream chunk buffer and >> 4 KiB custom stream chunk size), exercising multi-chunk
-    // streaming verification and receipt aggregation.
-    let unit_kind = format!("inference_token_batch_{}", "x".repeat(90));
-    let event_count: u64 = 350;
+    let src = fx.root.join("src-big");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("run.sh"), b"#!/bin/sh\necho big\n").unwrap();
+    let cap = fx.root.join("cap-big");
+    pack_capsule(
+        &PackRequest {
+            source_dir: src,
+            output_dir: cap.clone(),
+            application_id: app_id.to_string(),
+            vendor_id: vendor_id.to_string(),
+            application_version: "1.0.0".to_string(),
+            release_sequence: 1,
+            execution_requirements: ExecutionRequirements::simulated_demo(Some(
+                "run.sh".to_string(),
+            )),
+        },
+        &fx.vendor_key,
+    )
+    .unwrap();
+    approve_capsule(&cap, &fx.trust_store, &fx.ent_approval_key, &pub_id, "big").unwrap();
+    let imp = import_capsule(&cap, &enclave_dir, &fx.trust_store, &anti_rb).unwrap();
+
+    // Deploy 20 times through the protected control-plane API (~5 KiB total ledger -> spans
+    // multiple 512-byte custom stream chunks). (The 350-event >64 KiB default chunk check also
+    // runs inside nsep-core unit tests.)
+    let rt2 = FixedUnitsRuntime(2);
+    let event_count: u64 = 20;
     for _ in 0..event_count {
-        ledger
-            .record_event(&anti_rb, &digest, app_id, vendor_id, &unit_kind, 2)
-            .expect("record event");
+        deploy_capsule(
+            &imp.capsule_digest,
+            &enclave_dir,
+            &fx.trust_store,
+            &id,
+            &att,
+            &anti_rb,
+            &rt2,
+        )
+        .expect("deploy event");
     }
 
+    let ledger = UsageLedger::open_scoped(&enclave_dir, vendor_id, app_id).expect("open ledger");
     let ledger_size = fs::metadata(ledger.path()).expect("ledger meta").len();
     assert!(
-        ledger_size > STREAM_CHUNK_SIZE_BYTES as u64,
-        "expected ledger ({ledger_size} bytes) to span multiple 64 KiB stream buffers"
+        ledger_size > 2048,
+        "expected ledger ({ledger_size} bytes) to span multiple 512-byte stream chunks"
     );
 
     let tight_stream_limits = ResourceLimits {
-        stream_chunk_size_bytes: 4096,
+        stream_chunk_size_bytes: 512,
         ..ResourceLimits::default()
     };
     let summary = ledger
         .verify_chain_summary_with_limits(&tight_stream_limits)
         .expect("O(1)-working-space verify_chain_summary");
     assert_eq!(summary.event_count, event_count);
-    assert_eq!(summary.stream_buffer_capacity, 4096);
+    assert_eq!(summary.stream_buffer_capacity, 512);
     assert_eq!(
         summary.last_event.as_ref().map(|ev| ev.seq),
         Some(event_count)
@@ -924,7 +1026,7 @@ fn large_bounded_ledger_streaming_verification_and_receipt_export() {
         &fx.trust_store,
         &ReceiptVerifyOptions {
             expected_vendor_id: Some(vendor_id.to_string()),
-            expected_capsule_digest: Some(digest),
+            expected_capsule_digest: Some(imp.capsule_digest),
             expected_min_seq_start: Some(1),
         },
     )
@@ -938,18 +1040,60 @@ fn oversized_ledger_line_journals_meta_and_state_fail_closed_preserving_prior_re
     let vendor_id = "vendor-audit-007";
     let app_id = "app.fail-closed";
     let scope_id = metering_scope_id(vendor_id, app_id).expect("scope id");
-    let digest = sha256_prefixed(b"manifest-bytes");
 
     let enclave_dir = fx.root.join("enclave-ledger-bounds");
     let anti_rb_dir = enclave_dir.join("anti_rollback");
     let anti_rb = FileAntiRollbackStore::new(&anti_rb_dir).expect("anti_rb");
-    let ledger = UsageLedger::open_scoped(&enclave_dir, vendor_id, app_id).expect("open ledger");
-
+    let id = LocalSoftwareEnclaveIdentityProvider::initialize(
+        &enclave_dir,
+        "enclave-audit-007",
+        "enclave-audit-007",
+    )
+    .expect("init enclave");
+    let pub_id = id.instance_identity().unwrap();
+    let att = SimulatedAttestationProvider::for_enclave(&pub_id).unwrap();
+    let src_fc = fx.root.join("src-fc");
+    fs::create_dir_all(&src_fc).unwrap();
+    fs::write(src_fc.join("run.sh"), b"#!/bin/sh\necho fc\n").unwrap();
+    let cap_fc = fx.root.join("cap-fc");
+    pack_capsule(
+        &PackRequest {
+            source_dir: src_fc,
+            output_dir: cap_fc.clone(),
+            application_id: app_id.to_string(),
+            vendor_id: vendor_id.to_string(),
+            application_version: "1.0.0".to_string(),
+            release_sequence: 1,
+            execution_requirements: ExecutionRequirements::simulated_demo(Some(
+                "run.sh".to_string(),
+            )),
+        },
+        &fx.vendor_key,
+    )
+    .unwrap();
+    approve_capsule(
+        &cap_fc,
+        &fx.trust_store,
+        &fx.ent_approval_key,
+        &pub_id,
+        "fc",
+    )
+    .unwrap();
+    let imp_fc = import_capsule(&cap_fc, &enclave_dir, &fx.trust_store, &anti_rb).unwrap();
+    let rt1 = FixedUnitsRuntime(1);
     for _ in 0..3 {
-        ledger
-            .record_event(&anti_rb, &digest, app_id, vendor_id, "runs", 1)
-            .expect("record baseline event");
+        deploy_capsule(
+            &imp_fc.capsule_digest,
+            &enclave_dir,
+            &fx.trust_store,
+            &id,
+            &att,
+            &anti_rb,
+            &rt1,
+        )
+        .expect("record baseline event via deploy");
     }
+    let ledger = UsageLedger::open_scoped(&enclave_dir, vendor_id, app_id).expect("open ledger");
     let committed_prefix = fs::read_to_string(ledger.path()).expect("read baseline ledger");
     let max_baseline_line = committed_prefix
         .lines()
@@ -985,7 +1129,7 @@ fn oversized_ledger_line_journals_meta_and_state_fail_closed_preserving_prior_re
     assert!(matches!(tight_err, NsepError::MeteringError(_)));
 
     // 21. Append oversized ledger line (> MAX_LEDGER_EVENT_LINE_BYTES = 16 KiB) without pending
-    // journal: verify_chain_summary, read_and_verify, record_event, and recover_scoped_metering
+    // journal: verify_chain_summary, read_and_verify, deploy_capsule, and recover_scoped_metering
     // must all fail closed AND preserve the committed 3 lines intact.
     {
         let mut f = OpenOptions::new()
@@ -1000,9 +1144,16 @@ fn oversized_ledger_line_journals_meta_and_state_fail_closed_preserving_prior_re
     for res in [
         ledger.verify_chain_summary().map(|_| ()),
         ledger.read_and_verify().map(|_| ()),
-        ledger
-            .record_event(&anti_rb, &digest, app_id, vendor_id, "runs", 1)
-            .map(|_| ()),
+        deploy_capsule(
+            &imp_fc.capsule_digest,
+            &enclave_dir,
+            &fx.trust_store,
+            &id,
+            &att,
+            &anti_rb,
+            &rt1,
+        )
+        .map(|_| ()),
         recover_scoped_metering(&enclave_dir, &anti_rb, vendor_id, app_id).map(|_| ()),
     ] {
         let err = res.expect_err("oversized ledger line must fail closed");

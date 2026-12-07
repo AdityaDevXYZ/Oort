@@ -7,18 +7,21 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use nsep_core::capsule::{
-    approve_capsule, approve_capsule_for_local_enclave, ensure_existing_dir_nofollow,
-    inspect_path_strict, verify_capsule, verify_capsule_against_identity_with_limits,
-    verify_capsule_for_local_enclave,
+    approve_capsule, approve_capsule_for_local_enclave_at_trust_store_path,
+    ensure_existing_dir_nofollow, inspect_path_strict, verify_capsule,
+    verify_capsule_against_identity_with_limits,
+    verify_capsule_for_local_enclave_at_trust_store_path,
 };
 use nsep_core::control_plane::{
-    deploy_for_local_enclave, import_capsule_to_local_enclave, update_for_local_enclave,
+    deploy_for_local_enclave_at_trust_store_path,
+    import_capsule_to_local_enclave_at_trust_store_path,
+    update_for_local_enclave_at_trust_store_path,
 };
 use nsep_core::error::NsepError;
 use nsep_core::limits::ResourceLimits;
 use nsep_core::metering::{
-    export_local_enclave_signed_receipt, recover_local_enclave_metering, verify_signed_receipt,
-    ReceiptVerifyOptions,
+    export_local_enclave_signed_receipt_at_trust_store_path, recover_local_enclave_metering,
+    verify_signed_receipt, ReceiptVerifyOptions,
 };
 use nsep_core::providers::{
     EnclaveIdentityProvider, EnclaveInstanceIdentity, LocalSoftwareEnclaveIdentityProvider,
@@ -107,6 +110,8 @@ enum IdentitySubcommand {
     Show(IdentityShowArgs),
     /// Rotate enclave instance identity to the next generation (`EnterpriseApproval` authenticated).
     Rotate(IdentityRotateArgs),
+    /// Recover or roll forward an interrupted enclave identity rotation authenticated by TrustStore.
+    Recover(IdentityRecoverArgs),
 }
 
 #[derive(Debug, Args)]
@@ -127,12 +132,25 @@ struct IdentityShowArgs {
     /// Enterprise enclave state root directory.
     #[arg(long)]
     enclave_dir: PathBuf,
+    /// Optional TrustStore JSON file to authenticate/recover an interrupted pending rotation.
+    #[arg(long)]
+    trust_store: Option<PathBuf>,
     /// Optional output path to write the public EnclaveInstanceIdentity JSON (zero secrets).
     #[arg(long)]
     out: Option<PathBuf>,
     /// Explicitly allow atomic replacement if `--out` already exists as a regular file.
     #[arg(long, requires = "out", default_value_t = false)]
     overwrite: bool,
+}
+
+#[derive(Debug, Args)]
+struct IdentityRecoverArgs {
+    /// Enterprise enclave state root directory.
+    #[arg(long)]
+    enclave_dir: PathBuf,
+    /// Path to offline TrustStore JSON file used to verify the pending rotation DSSE statement.
+    #[arg(long)]
+    trust_store: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -259,6 +277,9 @@ struct UsageExportArgs {
     /// Enterprise enclave state root directory.
     #[arg(long)]
     enclave_dir: PathBuf,
+    /// Optional TrustStore JSON file to authenticate any pending identity rotation during export.
+    #[arg(long)]
+    trust_store: Option<PathBuf>,
     /// Vendor identifier for the usage events being exported.
     #[arg(long)]
     vendor_id: String,
@@ -390,8 +411,9 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
             }
             IdentitySubcommand::Show(args) => {
                 let identity =
-                    LocalSoftwareEnclaveIdentityProvider::load_and_export_public_identity(
+                    LocalSoftwareEnclaveIdentityProvider::load_and_export_public_identity_at_trust_store_path(
                         &args.enclave_dir,
+                        args.trust_store.as_deref(),
                         args.out.as_deref(),
                         args.overwrite,
                     )?;
@@ -409,14 +431,14 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
                 eprintln!(
                     "[{SIMULATED_MARKER}] Rotating software enclave instance identity with EnterpriseApproval authorization."
                 );
-                let store = TrustStore::load_from_path(&args.trust_store)?;
                 let key = LocalSoftwareKeyProvider::load_from_path(&args.key)?;
-                let provider = LocalSoftwareEnclaveIdentityProvider::rotate_identity(
-                    &args.enclave_dir,
-                    &store,
-                    &key,
-                    &args.reason,
-                )?;
+                let provider =
+                    LocalSoftwareEnclaveIdentityProvider::rotate_identity_at_trust_store_path(
+                        &args.enclave_dir,
+                        &args.trust_store,
+                        &key,
+                        &args.reason,
+                    )?;
                 let identity = provider.instance_identity()?;
                 println!(
                     "{}",
@@ -428,6 +450,24 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
                 );
                 Ok(())
             }
+            IdentitySubcommand::Recover(args) => {
+                eprintln!(
+                    "[{SIMULATED_MARKER}] Reconciling pending enclave identity rotation against TrustStore."
+                );
+                let report =
+                    LocalSoftwareEnclaveIdentityProvider::recover_identity_at_trust_store_path(
+                        &args.enclave_dir,
+                        &args.trust_store,
+                    )?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "notice": SIMULATED_MARKER,
+                        "recovery": report,
+                    }))?
+                );
+                Ok(())
+            }
         },
         Commands::Inspect(args) => {
             let inspected = inspect_path_strict(&args.path)?;
@@ -435,19 +475,19 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
             Ok(())
         }
         Commands::Verify(args) => {
-            let store = TrustStore::load_from_path(&args.trust_store)?;
             let verified = if let Some(enclave_dir) = &args.enclave_dir {
-                verify_capsule_for_local_enclave(
+                verify_capsule_for_local_enclave_at_trust_store_path(
                     &args.capsule,
                     enclave_dir,
-                    &store,
+                    &args.trust_store,
                     args.require_approval,
                 )?
             } else if let Some(id_path) = &args.target_identity {
+                let locked_store = TrustStore::open_locked(&args.trust_store)?;
                 let target_id = EnclaveInstanceIdentity::load_public_from_path(id_path)?;
                 verify_capsule_against_identity_with_limits(
                     &args.capsule,
-                    &store,
+                    locked_store.store(),
                     &target_id,
                     args.require_approval,
                     &ResourceLimits::default(),
@@ -458,7 +498,8 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
                         .to_string(),
                 ));
             } else {
-                verify_capsule(&args.capsule, &store, false)?
+                let locked_store = TrustStore::open_locked(&args.trust_store)?;
+                verify_capsule(&args.capsule, locked_store.store(), false)?
             };
             println!(
                 "{}",
@@ -477,31 +518,38 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
         }
         Commands::Import(args) => {
             eprintln!("[{SIMULATED_MARKER}] Using FileAntiRollbackStore to verify against active release floor (import does not advance floor).");
-            let store = TrustStore::load_from_path(&args.trust_store)?;
             if std::fs::symlink_metadata(&args.enclave_dir).is_ok() {
                 ensure_existing_dir_nofollow(&args.enclave_dir)?;
             }
-            let summary =
-                import_capsule_to_local_enclave(&args.capsule, &args.enclave_dir, &store)?;
+            let summary = import_capsule_to_local_enclave_at_trust_store_path(
+                &args.capsule,
+                &args.enclave_dir,
+                &args.trust_store,
+            )?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
             Ok(())
         }
         Commands::Approve(args) => {
-            let store = TrustStore::load_from_path(&args.trust_store)?;
             let key = LocalSoftwareKeyProvider::load_from_path(&args.key)?;
             let (approval_path, target_identity) =
                 if let Some(enclave_dir) = &args.target.enclave_dir {
-                    approve_capsule_for_local_enclave(
+                    approve_capsule_for_local_enclave_at_trust_store_path(
                         &args.capsule,
                         enclave_dir,
-                        &store,
+                        &args.trust_store,
                         &key,
                         &args.note,
                     )?
                 } else if let Some(id_path) = &args.target.target_identity {
+                    let locked_store = TrustStore::open_locked(&args.trust_store)?;
                     let target_identity = EnclaveInstanceIdentity::load_public_from_path(id_path)?;
-                    let approval_path =
-                        approve_capsule(&args.capsule, &store, &key, &target_identity, &args.note)?;
+                    let approval_path = approve_capsule(
+                        &args.capsule,
+                        locked_store.store(),
+                        &key,
+                        &target_identity,
+                        &args.note,
+                    )?;
                     (approval_path, target_identity)
                 } else {
                     return Err(NsepError::ApprovalRequired(
@@ -527,12 +575,11 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
             eprintln!(
                 "[{SIMULATED_MARKER}] Using LocalSoftwareEnclaveIdentityProvider, SimulatedAttestationProvider, FileAntiRollbackStore, and SimulatedWorkloadRuntime."
             );
-            let store = TrustStore::load_from_path(&args.trust_store)?;
             let runtime = SimulatedWorkloadRuntime;
-            let summary = deploy_for_local_enclave(
+            let summary = deploy_for_local_enclave_at_trust_store_path(
                 &args.capsule_digest,
                 &args.enclave_dir,
-                &store,
+                &args.trust_store,
                 args.enclave_id.as_deref(),
                 &runtime,
             )?;
@@ -545,8 +592,9 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
                     "[{SIMULATED_MARKER}] Exporting synthetic usage receipt backed by FileAntiRollbackStore."
                 );
                 let key = LocalSoftwareKeyProvider::load_from_path(&args.key)?;
-                let receipt = export_local_enclave_signed_receipt(
+                let receipt = export_local_enclave_signed_receipt_at_trust_store_path(
                     &args.enclave_dir,
+                    args.trust_store.as_deref(),
                     &key,
                     args.enclave_id.as_deref(),
                     &args.vendor_id,
@@ -584,13 +632,13 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
         },
         Commands::Receipt(cmd) => match cmd.action {
             ReceiptSubcommand::Verify(args) => {
-                let store = TrustStore::load_from_path(&args.trust_store)?;
+                let locked_store = TrustStore::open_locked(&args.trust_store)?;
                 let opts = ReceiptVerifyOptions {
                     expected_vendor_id: args.vendor_id,
                     expected_capsule_digest: args.capsule_digest,
                     expected_min_seq_start: args.min_seq_start,
                 };
-                let verified = verify_signed_receipt(&args.receipt, &store, &opts)?;
+                let verified = verify_signed_receipt(&args.receipt, locked_store.store(), &opts)?;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
@@ -607,12 +655,11 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
             eprintln!(
                 "[{SIMULATED_MARKER}] Processing disconnected update with LocalSoftwareEnclaveIdentityProvider, SimulatedAttestationProvider & FileAntiRollbackStore."
             );
-            let store = TrustStore::load_from_path(&args.trust_store)?;
             let runtime = SimulatedWorkloadRuntime;
-            let summary = update_for_local_enclave(
+            let summary = update_for_local_enclave_at_trust_store_path(
                 &args.capsule,
                 &args.enclave_dir,
-                &store,
+                &args.trust_store,
                 args.enclave_id.as_deref(),
                 &runtime,
             )?;

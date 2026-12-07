@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use nsep_core::capsule::{approve_capsule, pack_capsule, verify_capsule, PackRequest};
 use nsep_core::cbor::sha256_hex;
-use nsep_core::control_plane::{deploy_capsule, import_capsule, stage_verified_payloads};
+use nsep_core::control_plane::{deploy_capsule, import_capsule};
 use nsep_core::error::NsepError;
 use nsep_core::manifest::ExecutionRequirements;
 use nsep_core::providers::{
@@ -312,20 +312,24 @@ fn payload_modified_or_truncated_after_import_before_staging_is_rejected_and_cle
         .join(&second_entry.content_address);
     let orig_second = fs::read(&second_blob).unwrap();
 
-    // Case A: Modified byte content (same size, wrong SHA-256) rejected by stage_verified_payloads.
+    // Case A & B: Modified byte content or truncated payload fails deploy cleanly without leaving partial stage-* dirs.
     let mut flipped = orig_second.clone();
     flipped[0] ^= 0xFF;
     fs::write(&second_blob, &flipped).unwrap();
-
-    let err_hash = stage_verified_payloads(&imp.enclave_capsule_dir, &enclave_dir, &verified)
-        .expect_err("modified payload after verification must fail staging");
+    let err_hash = deploy_capsule(
+        &imp.capsule_digest,
+        &enclave_dir,
+        &fx.trust_store,
+        &enclave_id,
+        &att,
+        &anti_rb,
+        &NeverInvokeRuntime,
+    )
+    .expect_err("modified payload after verification must fail deploy");
     assert!(matches!(err_hash, NsepError::IntegrityFailure(_)));
 
-    // Case B: Incorrect byte count (truncated payload) rejected by stage_verified_payloads and deploy.
+    // Case B: Incorrect byte count (truncated payload) rejected by deploy.
     fs::write(&second_blob, &orig_second[..4]).unwrap();
-    let err_size = stage_verified_payloads(&imp.enclave_capsule_dir, &enclave_dir, &verified)
-        .expect_err("truncated payload must fail staging");
-    assert!(matches!(err_size, NsepError::IntegrityFailure(_)));
 
     let err_deploy = deploy_capsule(
         &imp.capsule_digest,
@@ -360,17 +364,13 @@ fn payload_replaced_with_symlink_after_verify_is_rejected_without_executing() {
     let imp = import_capsule(&transfer_cap, &enclave_dir, &fx.trust_store, &anti_rb).unwrap();
     let verified = verify_capsule(&imp.enclave_capsule_dir, &fx.trust_store, true).unwrap();
 
-    // Replace stored payload blob with symlink after verification.
+    // Replace stored payload blob with symlink after verification -> deploy rejects without executing.
     let first_blob = imp
         .enclave_capsule_dir
         .join("payload")
         .join(&verified.manifest.payloads[0].content_address);
     fs::remove_file(&first_blob).unwrap();
     symlink("/etc/hosts", &first_blob).unwrap();
-
-    let err_stage = stage_verified_payloads(&imp.enclave_capsule_dir, &enclave_dir, &verified)
-        .expect_err("symlinked payload must be rejected");
-    assert!(matches!(err_stage, NsepError::UnsafePath(_)));
 
     let err_deploy = deploy_capsule(
         &imp.capsule_digest,
@@ -395,35 +395,30 @@ fn mismatched_manifest_digest_expectation_and_unauthenticated_entrypoint_are_rej
     let imp = import_capsule(&transfer_cap, &enclave_dir, &fx.trust_store, &anti_rb).unwrap();
     let verified = verify_capsule(&imp.enclave_capsule_dir, &fx.trust_store, true).unwrap();
 
-    // 1. Tamper verified copy's expected payload SHA-256 (simulating copied bytes != manifest digest).
-    let mut wrong_digest_verified = verified.clone();
-    wrong_digest_verified.manifest.payloads[0].sha256 = "0".repeat(64);
-    wrong_digest_verified.manifest.payloads[0].content_address =
-        format!("sha256/{}", "0".repeat(64));
-    // Note: validate() passes syntax, and opening missing blob fails; test keeping valid content_address
-    // by testing runtime verification directly AND validate() mismatch!
-    assert!(stage_verified_payloads(
-        &imp.enclave_capsule_dir,
-        &enclave_dir,
-        &wrong_digest_verified
-    )
-    .is_err());
-
-    // 2. Entrypoint not matching any authenticated payload is rejected by stage_verified_payloads.
-    let mut bad_entry_verified = verified.clone();
-    bad_entry_verified
-        .manifest
-        .execution_requirements
-        .entrypoint = Some("nonexistent/payload.sh".to_string());
-    let err_entry =
-        stage_verified_payloads(&imp.enclave_capsule_dir, &enclave_dir, &bad_entry_verified)
-            .expect_err("unauthenticated entrypoint must be rejected");
-    assert!(matches!(err_entry, NsepError::InvalidManifest(_)));
-
-    // 3. SimulatedWorkloadRuntime directly rejects mismatched staged_capsule_digest,
-    //    mismatched staged payload bytes, or missing entrypoint expectation.
-    let staged =
-        stage_verified_payloads(&imp.enclave_capsule_dir, &enclave_dir, &verified).unwrap();
+    // Build local staged test directory directly for SimulatedWorkloadRuntime runtime-defense tests.
+    let stage_tmp = tempfile::Builder::new()
+        .prefix("test-stage-")
+        .tempdir_in(enclave_dir.join("staging").parent().unwrap())
+        .unwrap();
+    let mut expected_payloads = BTreeMap::new();
+    for entry in &verified.manifest.payloads {
+        let src_blob = imp
+            .enclave_capsule_dir
+            .join("payload")
+            .join(&entry.content_address);
+        let dst = stage_tmp.path().join(&entry.logical_path);
+        if let Some(p) = dst.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::copy(&src_blob, &dst).unwrap();
+        expected_payloads.insert(
+            entry.logical_path.clone(),
+            StagedPayloadExpectation {
+                sha256: entry.sha256.clone(),
+                size: entry.size,
+            },
+        );
+    }
     let att = SimulatedAttestationProvider::new("enclave-stage").unwrap();
     let challenge = build_deployment_challenge(
         &verified.capsule_digest,
@@ -438,8 +433,8 @@ fn mismatched_manifest_digest_expectation_and_unauthenticated_entrypoint_are_rej
         application_version: verified.manifest.application_version.clone(),
         capsule_digest: verified.capsule_digest.clone(),
         staged_capsule_digest: format!("sha256:{}", "f".repeat(64)),
-        staging_dir: staged.path().to_path_buf(),
-        expected_payloads: staged.expected_payloads().clone(),
+        staging_dir: stage_tmp.path().to_path_buf(),
+        expected_payloads: expected_payloads.clone(),
         execution_requirements: verified.manifest.execution_requirements.clone(),
         authenticated_manifest_cbor: verified.manifest_bytes.clone(),
         deployment_challenge: challenge.clone(),
@@ -453,7 +448,7 @@ fn mismatched_manifest_digest_expectation_and_unauthenticated_entrypoint_are_rej
     ));
 
     let mut bad_spec_entry = DeploymentSpec {
-        staged_capsule_digest: staged.capsule_digest().to_string(),
+        staged_capsule_digest: verified.capsule_digest.clone(),
         ..bad_spec_digest
     };
     bad_spec_entry.execution_requirements.entrypoint = Some("evil.sh".to_string());
@@ -465,7 +460,7 @@ fn mismatched_manifest_digest_expectation_and_unauthenticated_entrypoint_are_rej
     ));
 
     // Tamper staged file inside staging_dir before runtime executes -> runtime catches it!
-    fs::write(staged.path().join("entry.txt"), b"tampered-after-stage").unwrap();
+    fs::write(stage_tmp.path().join("entry.txt"), b"tampered-after-stage").unwrap();
     let tampered_stage_spec = DeploymentSpec {
         execution_requirements: verified.manifest.execution_requirements.clone(),
         ..bad_spec_entry

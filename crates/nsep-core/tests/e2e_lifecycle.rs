@@ -396,16 +396,16 @@ fn full_end_to_end_lifecycle_and_tamper_rejections() {
     let ledger_file = ledger.path().to_path_buf();
     let saved_ledger = fs::read_to_string(&ledger_file).expect("save ledger");
     fs::write(&ledger_file, "").expect("truncate ledger");
-    let trunc_err = ledger
-        .record_event(
-            &anti_rb,
-            &packed.capsule_digest,
-            "demo-ai-app",
-            "nectrra-demo-vendor",
-            "synthetic_demo_runs",
-            5,
-        )
-        .expect_err("truncated ledger must be detected by anti-rollback store");
+    let trunc_err = deploy_capsule(
+        &packed.capsule_digest,
+        &enclave_dir,
+        &fx.trust_store,
+        &enclave_identity,
+        &attestation,
+        &anti_rb,
+        &runtime,
+    )
+    .expect_err("truncated ledger must be detected by anti-rollback store");
     assert!(matches!(trunc_err, NsepError::AntiRollbackViolation(_)));
     fs::write(&ledger_file, saved_ledger).expect("restore ledger");
 
@@ -413,7 +413,8 @@ fn full_end_to_end_lifecycle_and_tamper_rejections() {
     let corrupted_ledger_path = fx.root.join("corrupted-ledger.jsonl");
     let ev1_line = fs::read_to_string(&ledger_file).expect("read line");
     fs::write(&corrupted_ledger_path, format!("{ev1_line}{ev1_line}")).expect("write dup seq");
-    let bad_ledger = UsageLedger::new(&corrupted_ledger_path).expect("open bad ledger");
+    let bad_ledger =
+        UsageLedger::open_standalone_readonly(&corrupted_ledger_path).expect("open bad ledger");
     assert!(matches!(
         bad_ledger.read_and_verify().unwrap_err(),
         NsepError::AntiRollbackViolation(_)

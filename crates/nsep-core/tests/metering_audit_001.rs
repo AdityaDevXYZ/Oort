@@ -14,9 +14,11 @@ use nsep_core::metering::{
     verify_signed_receipt, ReceiptVerifyOptions, UsageEvent, UsageLedger,
 };
 use nsep_core::providers::{
-    AntiRollbackState, AntiRollbackStore, EnclaveIdentityProvider, EnclaveInstanceIdentity,
-    FileAntiRollbackStore, LocalSoftwareEnclaveIdentityProvider, LocalSoftwareKeyProvider,
-    SimulatedAttestationProvider, SimulatedWorkloadRuntime,
+    AntiRollbackState, AntiRollbackStore, DeploymentExecutionResult, DeploymentSpec,
+    EnclaveIdentityProvider, EnclaveInstanceIdentity, FileAntiRollbackStore,
+    LocalSoftwareEnclaveIdentityProvider, LocalSoftwareKeyProvider, MemoryEnforcementCapability,
+    NetworkIsolationCapability, RuntimeAttestationCapability, RuntimeCapabilities,
+    RuntimeSimulationKind, SimulatedAttestationProvider, SimulatedWorkloadRuntime, WorkloadRuntime,
 };
 use nsep_core::trust::{KeyRole, TrustDomain, TrustStore};
 use tempfile::TempDir;
@@ -296,19 +298,6 @@ fn events_from_one_app_cannot_advance_or_contaminate_another_app() {
     let ledger_a = UsageLedger::open_scoped(&enclave_dir, "vendor-one", "app-alpha").unwrap();
     let ledger_b = UsageLedger::open_scoped(&enclave_dir, "vendor-one", "app-beta").unwrap();
 
-    // Recording app-beta event into app-alpha's scoped ledger must fail.
-    let err = ledger_a
-        .record_event(
-            &anti_rb,
-            &imp_b.capsule_digest,
-            "app-beta",
-            "vendor-one",
-            "synthetic_demo_runs",
-            5,
-        )
-        .expect_err("cross-app record_event must fail");
-    assert!(matches!(err, NsepError::MeteringError(_)));
-
     // Swapping app-alpha's ledger file into app-beta's ledger path must fail verification.
     let saved_b = fs::read(ledger_b.path()).unwrap();
     fs::copy(ledger_a.path(), ledger_b.path()).unwrap();
@@ -464,24 +453,67 @@ fn receipt_export_across_capsule_updates_exports_contiguous_groups_in_order() {
     assert!(matches!(err, NsepError::AntiRollbackViolation(_)));
 }
 
+struct FixedUnitsRuntime(u64);
+
+impl WorkloadRuntime for FixedUnitsRuntime {
+    fn capabilities(&self) -> RuntimeCapabilities {
+        RuntimeCapabilities {
+            runtime_id: "fixed-units-test-rt".to_string(),
+            expected_enclave_id: None,
+            simulation: RuntimeSimulationKind::Simulated,
+            attestation: RuntimeAttestationCapability::SimulatedOnly,
+            network_isolation: NetworkIsolationCapability::None,
+            memory: MemoryEnforcementCapability::UnenforceableOrUnknown,
+        }
+    }
+
+    fn is_simulated(&self) -> bool {
+        true
+    }
+
+    fn deploy_and_run(
+        &self,
+        _spec: &DeploymentSpec,
+    ) -> nsep_core::error::Result<DeploymentExecutionResult> {
+        Ok(DeploymentExecutionResult {
+            entrypoint: None,
+            exit_code: 0,
+            simulated: true,
+            stdout: String::new(),
+            synthetic_usage_units: self.0,
+            notice: "test".to_string(),
+        })
+    }
+}
+
 #[test]
 fn tampered_ledger_and_inconsistent_anti_rollback_are_rejected() {
     let fx = MultiAppFixture::new();
     let enclave_dir = fx.root.join("enclave");
+    let id = LocalSoftwareEnclaveIdentityProvider::initialize(
+        &enclave_dir,
+        "enclave-one",
+        "enclave-one",
+    )
+    .unwrap();
+    let pub_id = id.instance_identity().unwrap();
     let anti_rb = FileAntiRollbackStore::new(enclave_dir.join("anti_rollback")).unwrap();
+    let att = SimulatedAttestationProvider::for_enclave(&pub_id).unwrap();
+    let cap_a = fx.build_approved_capsule("tamper-a", "app-alpha", "1.0.0", 1, &pub_id);
+    let imp_a = import_capsule(&cap_a, &enclave_dir, &fx.trust_store, &anti_rb).unwrap();
+    let rt = FixedUnitsRuntime(10);
+    let dep = deploy_capsule(
+        &imp_a.capsule_digest,
+        &enclave_dir,
+        &fx.trust_store,
+        &id,
+        &att,
+        &anti_rb,
+        &rt,
+    )
+    .unwrap();
     let ledger = UsageLedger::open_scoped(&enclave_dir, "vendor-one", "app-alpha").unwrap();
-
-    let digest = format!("sha256:{}", "a".repeat(64));
-    let ev1 = ledger
-        .record_event(
-            &anti_rb,
-            &digest,
-            "app-alpha",
-            "vendor-one",
-            "synthetic_demo_runs",
-            10,
-        )
-        .unwrap();
+    let ev1 = dep.usage_event;
 
     // Tamper units in the ledger file -> hash check rejects.
     let raw = fs::read_to_string(ledger.path()).unwrap();
