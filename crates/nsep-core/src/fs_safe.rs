@@ -10,7 +10,7 @@
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
@@ -604,6 +604,189 @@ pub(crate) fn verify_private_staging_dir(dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[derive(Debug)]
+enum PrivateTempDirInner {
+    #[cfg(unix)]
+    Unix {
+        parent_dir: PathBuf,
+        entry_name: String,
+        path: PathBuf,
+        keep: bool,
+    },
+    #[cfg(not(unix))]
+    NonUnix(Option<tempfile::TempDir>),
+}
+
+/// Owns a uniquely created private temporary subdirectory inside an already-verified parent
+/// directory on the same filesystem.
+///
+/// On Unix platforms, the directory is created exclusively via `mkdirat(0o700)` inside an
+/// `O_NOFOLLOW` parent directory descriptor so it is owner-only from the exact instant of
+/// creation even under permissive process umasks such as `0o022`, and removed safely on `Drop`
+/// via [`remove_dir_tree_nofollow`].
+///
+/// Platform limitation: non-Unix targets lack `mkdirat` and POSIX `0o700` directory mode bits
+/// and fall back to `tempfile::Builder` inside the verified parent directory.
+#[derive(Debug)]
+pub(crate) struct PrivateTempDir {
+    inner: PrivateTempDirInner,
+}
+
+impl PrivateTempDir {
+    pub(crate) fn path(&self) -> &Path {
+        match &self.inner {
+            #[cfg(unix)]
+            PrivateTempDirInner::Unix { path, .. } => path,
+            #[cfg(not(unix))]
+            PrivateTempDirInner::NonUnix(td) => td
+                .as_ref()
+                .expect("PrivateTempDir accessed after keep")
+                .path(),
+        }
+    }
+
+    pub(crate) fn keep(mut self) -> PathBuf {
+        match &mut self.inner {
+            #[cfg(unix)]
+            PrivateTempDirInner::Unix { path, keep, .. } => {
+                *keep = true;
+                path.clone()
+            }
+            #[cfg(not(unix))]
+            PrivateTempDirInner::NonUnix(td) => {
+                td.take().expect("PrivateTempDir keep called once").keep()
+            }
+        }
+    }
+}
+
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        match &mut self.inner {
+            #[cfg(unix)]
+            PrivateTempDirInner::Unix {
+                parent_dir,
+                entry_name,
+                keep,
+                ..
+            } => {
+                if !*keep {
+                    let _ = remove_dir_tree_nofollow(parent_dir, entry_name, 64);
+                }
+            }
+            #[cfg(not(unix))]
+            PrivateTempDirInner::NonUnix(td) => {
+                drop(td.take());
+            }
+        }
+    }
+}
+
+/// Creates a unique, private temporary subdirectory named `<prefix><random-hex>` directly inside
+/// `parent_dir` on the same filesystem.
+///
+/// On Unix, opens `parent_dir` with `O_NOFOLLOW`, validates ancestor symlinks, creates the child
+/// exclusively with `mkdirat(..., 0o700)` at creation time (immune to permissive `umask` values
+/// such as `0o022` and without a `0o755 -> chmod 0o700` race window), and verifies descriptor
+/// type and exact `0o700` owner-only permissions.
+pub(crate) fn create_private_temp_dir_nofollow(
+    parent_dir: &Path,
+    prefix: &str,
+) -> Result<PrivateTempDir> {
+    if prefix.is_empty() || prefix == "." || prefix == ".." || prefix.contains(['/', '\\', '\0']) {
+        return Err(NsepError::UnsafePath(format!(
+            "invalid temporary directory prefix `{prefix}`"
+        )));
+    }
+    check_no_intermediate_user_symlinks(parent_dir)?;
+    ensure_dir_nofollow(parent_dir)?;
+
+    #[cfg(unix)]
+    {
+        use rustix::fs::{fstat, mkdirat, unlinkat, AtFlags, FileType, Mode};
+        let parent_fd = open_dir_nofollow(parent_dir)?;
+        let mut entropy = [0u8; 8];
+        for _ in 0..64 {
+            getrandom::fill(&mut entropy).map_err(|e| {
+                NsepError::Io(std::io::Error::other(format!(
+                    "getrandom failed generating temporary directory name: {e}"
+                )))
+            })?;
+            let entry_name = format!("{prefix}{}", hex::encode(entropy));
+            let candidate_path = parent_dir.join(&entry_name);
+            match mkdirat(
+                &parent_fd,
+                &entry_name,
+                Mode::RUSR | Mode::WUSR | Mode::XUSR,
+            ) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(e) => {
+                    return Err(map_nofollow_err(&candidate_path.display().to_string(), e));
+                }
+            }
+
+            let child_fd =
+                match open_subdir_os_nofollow(&parent_fd, std::ffi::OsStr::new(&entry_name)) {
+                    Ok(fd) => fd,
+                    Err(err) => {
+                        let _ = unlinkat(&parent_fd, &entry_name, AtFlags::REMOVEDIR);
+                        return Err(err);
+                    }
+                };
+            let st = match fstat(&child_fd) {
+                Ok(st) => st,
+                Err(e) => {
+                    let _ = unlinkat(&parent_fd, &entry_name, AtFlags::REMOVEDIR);
+                    return Err(NsepError::Io(e.into()));
+                }
+            };
+            if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+                return Err(NsepError::UnsafePath(format!(
+                    "created temporary staging entry `{}` is not a regular directory",
+                    candidate_path.display()
+                )));
+            }
+            let mode = st.st_mode & 0o777;
+            if mode != 0o700 {
+                let _ = unlinkat(&parent_fd, &entry_name, AtFlags::REMOVEDIR);
+                return Err(NsepError::UnsafePath(format!(
+                    "created temporary staging directory `{}` has unexpected mode {mode:03o} (expected 700)",
+                    candidate_path.display()
+                )));
+            }
+            drop(child_fd);
+            verify_private_staging_dir(&candidate_path)?;
+            return Ok(PrivateTempDir {
+                inner: PrivateTempDirInner::Unix {
+                    parent_dir: parent_dir.to_path_buf(),
+                    entry_name,
+                    path: candidate_path,
+                    keep: false,
+                },
+            });
+        }
+        Err(NsepError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "exhausted attempts creating unique temporary directory under `{}`",
+                parent_dir.display()
+            ),
+        )))
+    }
+
+    #[cfg(not(unix))]
+    {
+        // Limitation: non-Unix targets lack `mkdirat` and POSIX `0o700` mode enforcement.
+        let td = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(parent_dir)?;
+        Ok(PrivateTempDir {
+            inner: PrivateTempDirInner::NonUnix(Some(td)),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

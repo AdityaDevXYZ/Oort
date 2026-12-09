@@ -5,7 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use tempfile::{Builder, TempDir};
+#[cfg(test)]
+use tempfile::TempDir;
 
 use crate::capsule::{
     ensure_regular_dir_no_symlink, verify_capsule_internal, verify_capsule_with_enclave_lock,
@@ -14,14 +15,15 @@ use crate::capsule::{
 use crate::cbor::{sha256_hex, sha256_prefixed, to_canonical_cbor};
 use crate::error::{NsepError, Result};
 use crate::fs_safe::{
-    check_no_intermediate_user_symlinks, create_staged_file_nofollow, ensure_dir_nofollow,
-    ensure_private_dir_nofollow, open_dir_nofollow, open_regular_file_nofollow, path_parent_or_dot,
+    check_no_intermediate_user_symlinks, create_private_temp_dir_nofollow,
+    create_staged_file_nofollow, ensure_dir_nofollow, ensure_private_dir_nofollow,
+    open_dir_nofollow, open_regular_file_nofollow, path_parent_or_dot,
     publish_dir_noclobber_nofollow, read_bounded_opened_file,
     read_optional_bounded_regular_file_nofollow, remove_dir_tree_nofollow,
     remove_regular_file_nofollow, set_staged_file_permissions, stream_copy_and_verify_with_hook,
     sync_dir_nofollow, validate_new_dir_output_path_syntax, verify_private_staging_dir,
     write_atomic_noclobber_nofollow, write_atomic_replace_nofollow, BoundedReadKind,
-    WriteCorruptionHook,
+    PrivateTempDir, WriteCorruptionHook,
 };
 use crate::limits::{
     checked_accumulate_payload_bytes, validate_single_payload_size, ResourceLimits,
@@ -213,7 +215,7 @@ pub struct DeploymentSummary {
 /// unrelated directories.
 #[derive(Debug)]
 pub struct StagedWorkload {
-    dir: TempDir,
+    dir: PrivateTempDir,
     capsule_digest: String,
     expected_payloads: BTreeMap<String, StagedPayloadExpectation>,
 }
@@ -1055,7 +1057,7 @@ fn update_capsule_locked(
 /// symlinks and verifying destination byte counts and SHA-256 digests.
 ///
 /// If any payload fails validation or copying, the temporary staging directory is cleaned up
-/// automatically when the internal `TempDir` drops without affecting unrelated directories.
+/// automatically when the internal [`PrivateTempDir`] drops without affecting unrelated directories.
 pub(crate) fn stage_verified_payloads(
     enclave_lock: &EnclaveLockProof<'_>,
     capsule_dir: &Path,
@@ -1100,7 +1102,7 @@ pub(crate) fn stage_verified_payloads_with_hook(
     ensure_private_dir_nofollow(&staging_root)?;
     verify_private_staging_dir(&staging_root)?;
 
-    let temp_dir = Builder::new().prefix("stage-").tempdir_in(&staging_root)?;
+    let temp_dir = create_private_temp_dir_nofollow(&staging_root, "stage-")?;
     verify_private_staging_dir(temp_dir.path())?;
 
     let limits = ResourceLimits::default();
@@ -2550,9 +2552,7 @@ fn copy_verified_capsule_internal(
         )));
     }
 
-    let stage_tmp = Builder::new()
-        .prefix(IMPORT_TMP_PREFIX)
-        .tempdir_in(dest_parent)?;
+    let stage_tmp = create_private_temp_dir_nofollow(dest_parent, IMPORT_TMP_PREFIX)?;
     let stage_root = stage_tmp.path();
     verify_private_staging_dir(stage_root)?;
 
@@ -3595,6 +3595,162 @@ mod audit_008_tests {
             .unwrap_err(),
             NsepError::AntiRollbackViolation(_)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn umask_0022_import_and_staging_dirs_are_0700() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        if std::env::var_os("OORT_UMASK022_WORKER").is_none() {
+            let exe = std::env::current_exe().expect("locate test binary");
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg("umask 0022 && exec \"$1\" \"control_plane::audit_008_tests::umask_0022_import_and_staging_dirs_are_0700\" --exact --nocapture")
+                .arg("oort-umask022-harness")
+                .arg(&exe)
+                .env("OORT_UMASK022_WORKER", "1")
+                .output()
+                .expect("spawn umask 0022 subprocess");
+            assert!(
+                out.status.success(),
+                "umask 0022 subprocess failed ({}):\nstdout:{}\nstderr:{}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("UMASK_0022_WORKER_VERIFIED"),
+                "worker confirmation missing in stdout:\n{stdout}"
+            );
+            return;
+        }
+
+        let (_tmp, root, vendor, ent, store) = setup_fixture();
+
+        // 1. Prove the child process truly runs with umask 0022 (ordinary mkdir -> 0755)
+        //    and verify_private_staging_dir still rejects 0755 directories.
+        let plain_probe = root.join("plain_umask_probe");
+        fs::create_dir(&plain_probe).unwrap();
+        let probe_mode = fs::symlink_metadata(&plain_probe)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            probe_mode, 0o755,
+            "subprocess expected umask 0022 (mkdir should produce 0755, got {probe_mode:03o})"
+        );
+        assert!(matches!(
+            verify_private_staging_dir(&plain_probe).unwrap_err(),
+            NsepError::UnsafePath(_)
+        ));
+
+        // 2. Initialize enclave and prepare an approved capsule.
+        let enclave = root.join("enclave-umask022");
+        let enclave_id = LocalSoftwareEnclaveIdentityProvider::initialize(
+            &enclave,
+            "enclave-008",
+            "enclave-008",
+        )
+        .unwrap();
+        let target_id = enclave_id.instance_identity().unwrap();
+        let anti_rb = FileAntiRollbackStore::new(enclave.join("anti_rollback")).unwrap();
+        let (cap, _dig) = build_cap(&root, "umask", &vendor, Some((&store, &ent, &target_id)), 1);
+
+        // 3. Simulate crash right after copying into `.import-tmp-*` under umask 0022:
+        //    `.import-tmp-*` and all subdirectories must be exact 0700 from creation.
+        let _crash_err = import_capsule_internal(
+            &cap,
+            &enclave,
+            &store,
+            &anti_rb,
+            &ResourceLimits::default(),
+            Some(ImportFaultPoint::CrashLeavingTempDirAfterCopyPayloads),
+            None,
+        )
+        .expect_err("crash injection should leave .import-tmp-* behind");
+
+        let capsules_dir = enclave.join("capsules");
+        let mut import_tmps = Vec::new();
+        for entry in fs::read_dir(&capsules_dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(IMPORT_TMP_PREFIX) {
+                import_tmps.push(entry.path());
+            }
+        }
+        assert_eq!(
+            import_tmps.len(),
+            1,
+            "expected 1 left-behind .import-tmp-* dir"
+        );
+        let tmp_path = &import_tmps[0];
+        let tmp_mode = fs::symlink_metadata(tmp_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            tmp_mode, 0o700,
+            ".import-tmp-* must be created 0700 under umask 0022 (got {tmp_mode:03o})"
+        );
+        for sub in ["payload", "payload/sha256", "signatures", "approvals"] {
+            let sub_mode = fs::symlink_metadata(tmp_path.join(sub))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                sub_mode, 0o700,
+                "staged subdir `{sub}` must be 0700 under umask 0022 (got {sub_mode:03o})"
+            );
+        }
+
+        // Safe recovery cleans up `.import-tmp-*`.
+        let rec = recover_imported_capsules(&enclave, &store).unwrap();
+        assert_eq!(rec.removed_temp_dirs, 1);
+        assert!(!tmp_path.exists());
+
+        // 4. Full import + stage_verified_payloads under umask 0022 succeed and keep `stage-*` 0700.
+        let imp = import_capsule(&cap, &enclave, &store, &anti_rb).unwrap();
+        assert!(imp.enclave_capsule_dir.exists());
+        let verified =
+            verify_capsule_for_enclave(&imp.enclave_capsule_dir, &store, &enclave_id, true)
+                .unwrap();
+        {
+            let lock =
+                acquire_enclave_lock(&enclave, LockMode::Exclusive, default_lock_wait()).unwrap();
+            let staged = stage_verified_payloads(
+                &lock.proof(),
+                &imp.enclave_capsule_dir,
+                &enclave,
+                &verified,
+            )
+            .unwrap();
+            let stage_mode = fs::symlink_metadata(staged.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                stage_mode, 0o700,
+                "staging stage-* dir must be 0700 under umask 0022 (got {stage_mode:03o})"
+            );
+            let staged_path = staged.path().to_path_buf();
+            drop(staged);
+            assert!(
+                !staged_path.exists(),
+                "dropping StagedWorkload must clean up stage-* via remove_dir_tree_nofollow"
+            );
+        }
+
+        // 5. Parent symlink rejection in create_private_temp_dir_nofollow.
+        let link_parent = root.join("symlink_parent");
+        symlink(&plain_probe, &link_parent).unwrap();
+        assert!(matches!(
+            create_private_temp_dir_nofollow(&link_parent, ".import-tmp-").unwrap_err(),
+            NsepError::UnsafePath(_)
+        ));
+
+        println!("UMASK_0022_WORKER_VERIFIED");
     }
 }
 

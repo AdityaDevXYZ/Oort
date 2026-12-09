@@ -396,8 +396,14 @@ fn mismatched_manifest_digest_expectation_and_unauthenticated_entrypoint_are_rej
     let verified = verify_capsule(&imp.enclave_capsule_dir, &fx.trust_store, true).unwrap();
 
     // Build local staged test directory directly for SimulatedWorkloadRuntime runtime-defense tests.
-    let stage_tmp = tempfile::Builder::new()
-        .prefix("test-stage-")
+    let mut stage_builder = tempfile::Builder::new();
+    stage_builder.prefix("test-stage-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        stage_builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let stage_tmp = stage_builder
         .tempdir_in(enclave_dir.join("staging").parent().unwrap())
         .unwrap();
     let mut expected_payloads = BTreeMap::new();

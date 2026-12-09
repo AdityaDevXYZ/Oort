@@ -18,12 +18,12 @@ use serde::Serialize;
 use crate::cbor::{from_canonical_cbor, sha256_hex};
 use crate::error::{NsepError, Result};
 use crate::fs_safe::{
-    check_no_intermediate_user_symlinks, ensure_dir_nofollow, ensure_dir_tree_nofollow,
-    ensure_private_dir_nofollow, hash_opened_file_chunked, open_regular_file_nofollow,
-    path_parent_or_dot, publish_dir_noclobber_nofollow, read_bounded_regular_file_nofollow,
-    set_dir_public_readable_nofollow, stream_package_payload_nofollow, sync_dir_nofollow,
-    validate_new_dir_output_path_syntax, write_atomic_noclobber_nofollow,
-    write_atomic_replace_nofollow, BoundedReadKind,
+    check_no_intermediate_user_symlinks, create_private_temp_dir_nofollow, ensure_dir_nofollow,
+    ensure_dir_tree_nofollow, ensure_private_dir_nofollow, hash_opened_file_chunked,
+    open_regular_file_nofollow, path_parent_or_dot, publish_dir_noclobber_nofollow,
+    read_bounded_regular_file_nofollow, set_dir_public_readable_nofollow,
+    stream_package_payload_nofollow, sync_dir_nofollow, validate_new_dir_output_path_syntax,
+    write_atomic_noclobber_nofollow, write_atomic_replace_nofollow, BoundedReadKind,
 };
 #[cfg(test)]
 use crate::fs_safe::{AfterChunkHook, StreamStats};
@@ -232,9 +232,7 @@ pub(crate) fn pack_capsule_internal(
     let out_parent = path_parent_or_dot(&output_dir);
     ensure_dir_tree_nofollow(out_parent, false)?;
 
-    let stage_tmp = tempfile::Builder::new()
-        .prefix(".pack-tmp-")
-        .tempdir_in(out_parent)?;
+    let stage_tmp = create_private_temp_dir_nofollow(out_parent, ".pack-tmp-")?;
     let stage_root = stage_tmp.path();
     let payload_dir = stage_root.join("payload");
     let payload_sha_dir = payload_dir.join("sha256");
