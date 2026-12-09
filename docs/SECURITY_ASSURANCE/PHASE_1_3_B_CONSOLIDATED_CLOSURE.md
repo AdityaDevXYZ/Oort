@@ -4,7 +4,7 @@
 **Protocol:** Nectrra Sealed Execution Protocol (`NSEP v0.1`)  
 **Mission:** Phase 1.3-B Consolidated Security Closure (`COND-001` through `COND-006`, `RR-001` through `RR-014`)  
 **Target Baseline:** Workspace crates [`nsep-core`](file:///data/data/com.termux/files/home/crates/nsep-core/src/lib.rs), [`oort-pkg`](file:///data/data/com.termux/files/home/crates/oort-pkg/src/main.rs), [`oort-cp`](file:///data/data/com.termux/files/home/crates/oort-cp/src/main.rs), and `demo-workload` on `rustc 1.97.1` / `aarch64-linux-android`  
-**Phase 1 Exit Decision:** **`PHASE 1 EXIT CONDITIONALLY APPROVED`** *(Local Unix Protocol Prototype Complete; Connected GitHub Actions Advisory/Deny Run Required Before Phase 2 Distribution)*
+**Phase 1 Exit Decision:** **`PHASE 1 EXIT CONDITIONALLY APPROVED`** *(Local & Connected Ubuntu Linux Protocol Prototype Complete; CI Security Gate `COND-005` Passed on Run `48267407659`; Phase 2/3 Production Guardrails Enforced)*
 
 ---
 
@@ -14,9 +14,7 @@ Phase 1.3-B consolidated all remaining actionable engineering, concurrency, reco
 
 Across six workstreams (**A–F**), all confirmed library API bypasses (`RR-001`, `RR-002`, `RR-003` staging), CLI verification policy divergence (`RR-004`), orphan cleanup gaps (`RR-005`), read-path ancestor symlink gaps (`RR-006`), unauthenticated identity rotation recovery (`RR-007`), identity-mismatched activation recovery during `import`/floor queries (`RR-008`), and documentation drift (`RR-012`) are **resolved and verified**. Genuine OS `SIGKILL` (`kill -9`) subprocess crash tests, post-metering pre-activation crash tests, and concurrent `rotate`+`deploy` subprocess contention tests (`RR-013` / `COND-006`) were added and pass offline under `--locked --offline`.
 
-Following the final formatting and code edits, the complete local verification suite passed cleanly on Termux (`aarch64-linux-android`, `rustc 1.97.1`) with **0 failures** (`123 passed; 0 failed; 0 ignored` across unit tests, 14 `nsep-core` audit/integration test binaries, and `cli_e2e`, plus zero warnings under `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and clean `cargo fmt --all -- --check`). On **2026-12-09**, the pinned security CI workflow ([`.github/workflows/security-ci.yml`](file:///data/data/com.termux/files/home/.github/workflows/security-ci.yml)) was published to `AdityaDevXYZ/Oort` (`main` commit `bdc9690d041f212765cddf6fae8879f128ac55d5`) and executed on GitHub Actions ([Run `48260840549`](https://github.com/AdityaDevXYZ/Oort/actions/runs/48260840549)): `cargo-audit v0.23.0` and `cargo-deny 0.22.2` **both executed successfully and reported genuine findings** (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, `RUSTSEC-2026-0659` on `serde_json 1.0.154`; yanked `serde`/`serde_core`/`serde_derive` `1.0.229`; and `cargo-deny` wildcard errors on internal `nsep-core` path dependencies), while `ubuntu-latest` (`umask 0022`) uncovered 8 `0o755` vs `0o700` temp-dir failures in `nsep-core` tests. Consequently, **`COND-005` remains OPEN (Executed with Unresolved Findings)** pending `Cargo.lock`/policy/umask remediation prior to Phase 2 distribution.
-
-OORT `v0.1.0` formally exits Phase 1 as **`PHASE 1 EXIT CONDITIONALLY APPROVED`**, strictly scoped as a local Unix protocol and control-plane prototype (`COND-001`, `COND-003`). Production deployment remains explicitly prohibited until Phase 2 (OCI isolation, AEAD payload sealing, SBOM/in-toto verification) and Phase 3 (hardware TEE/TPM/HSM roots and full offline TUF) are completed and third-party audited.
+Following `COND-005` Remediation Round 1 on **2026-12-09** (commit `2461d50dc178081af3ce73b039a1e3726db6ed4b`), `serde_json` was upgraded via Cargo to `1.0.157`, `serde`/`serde_core`/`serde_derive` were upgraded to non-yanked `1.0.230`, workspace `nsep-core` gained explicit `version = "0.1.0"`, and internal import/staging/pack temporary directories moved to `fs_safe::create_private_temp_dir_nofollow` (`mkdirat(0o700)` on Unix). Local Termux verification passed (`124 passed; 0 failed; 0 ignored` under both default and explicit `0022` umask), and connected GitHub Actions ([Run `48267407659`](https://github.com/AdityaDevXYZ/Oort/actions/runs/48267407659)) passed all three jobs: `cargo-audit v0.23.0` (`0` vulnerabilities, `0` warnings), `cargo-deny 0.22.2` (`advisories ok, bans ok, licenses ok, sources ok`), and `Format, Clippy, and Test Suite` (`124 passed; 0 failed` on `ubuntu-latest` + `cargo build --workspace --locked` success). On this basis, **`COND-005` is RESOLVED**. OORT `v0.1.0` formally holds **`PHASE 1 EXIT CONDITIONALLY APPROVED`** as a local Unix protocol and control-plane prototype (`COND-001`, `COND-003`), with production use remaining prohibited until Phase 2 (OCI, AEAD, SBOM/in-toto) and Phase 3 (hardware TEE/TPM/HSM roots, full TUF).
 
 ---
 
@@ -126,7 +124,7 @@ Workstream D expanded test evidence beyond deterministic in-process `FaultPoint`
 
 ### Local Dependency & Lockfile Inspection (`Cargo.lock` & `aarch64-linux-android`)
 - **`Cargo.lock` Total:** `90` packages across all target graphs, including 3 multi-version entries across platforms (`syn` `2.0.119` & `3.0.10`; Windows-only `windows-link` `0.2.1` & `0.101.0`, `windows-sys` `0.61.2` & `0.101.0`).
-- **Host Platform Graph (`cargo metadata --filter-platform aarch64-linux-android --locked --offline`):** Resolves `81` packages (`77` external crates + `4` workspace members), including `11` crates with build scripts (`curve25519-dalek 5.1.0`, `getrandom 0.4.3`, `libc 0.2.191`, `proc-macro2 1.0.107`, `quote 1.0.47`, `rustix 1.1.6`, `serde 1.0.229`, `serde_core 1.0.229`, `serde_json 1.0.154`, `thiserror 2.0.21`, `zmij 1.0.23`) and `5` proc-macro crates (`clap_derive 4.6.9`, `data-encoding-macro-internal 0.1.19`, `match-lookup 0.1.3`, `serde_derive 1.0.229`, `thiserror-impl 2.0.21`).
+- **Host Platform Graph (`cargo metadata --filter-platform aarch64-linux-android --locked --offline`):** Resolves `81` packages (`77` external crates + `4` workspace members), including `11` crates with build scripts (`curve25519-dalek 5.1.0`, `getrandom 0.4.3`, `libc 0.2.191`, `proc-macro2 1.0.107`, `quote 1.0.47`, `rustix 1.1.6`, `serde 1.0.230`, `serde_core 1.0.230`, `serde_json 1.0.157`, `thiserror 2.0.21`, `zmij 1.0.23`) and `5` proc-macro crates (`clap_derive 4.6.9`, `data-encoding-macro-internal 0.1.19`, `match-lookup 0.1.3`, `serde_derive 1.0.230`, `thiserror-impl 2.0.21`) after `COND-005` Round 1 (`serde* 1.0.229 -> 1.0.230`, `serde_json 1.0.154 -> 1.0.157`).
 - **Licenses:** All `77` resolved external host crates carry permissive SPDX licenses (`MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `BSD-3-Clause`, `Unlicense`, `Unicode-3.0`).
 - **Duplicate & Serialization Assessment (`RR-010`):**
   - Host duplicate: `syn 2.0.119` (pulled transitively via `serde_ipld_dagcbor 0.7.0 -> ipld-core 0.4.3 -> cid 0.11.4 -> multibase 0.9.3 -> base256emoji 1.0.2 -> match-lookup 0.1.3`) alongside `syn 3.0.10`. Direct `cbor4ii 1.2.5` replacement is deferred to Phase 2.
@@ -136,11 +134,17 @@ Workstream D expanded test evidence beyond deterministic in-process `FaultPoint`
 ### Committed CI Policy, Pinned Workflow & Connected Execution (`COND-005`)
 - Added [`deny.toml`](file:///data/data/com.termux/files/home/deny.toml) denying yanked crates, unmaintained workspace dependencies, unsound crates, wildcard versions, unknown registries, and unknown git sources; restricting licenses to approved permissive SPDX identifiers; and warning on duplicate crate versions (`syn`).
 - Published SHA-pinned [`.github/workflows/security-ci.yml`](file:///data/data/com.termux/files/home/.github/workflows/security-ci.yml) (`actions/checkout@11d5960a326750d5838078e36cf38b85af677262`, `actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659`, `rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998`, `EmbarkStudios/cargo-deny-action@2739ab21c6af9681b483ae4fe5f3d56604407b2b`) to `AdityaDevXYZ/Oort` (`main` commit [`bdc9690d041f212765cddf6fae8879f128ac55d5`](https://github.com/AdityaDevXYZ/Oort/blob/bdc9690d041f212765cddf6fae8879f128ac55d5/.github/workflows/security-ci.yml)).
-- **Connected GitHub Actions Run ([`48260840549`](https://github.com/AdityaDevXYZ/Oort/actions/runs/48260840549)) Results:**
-  - **`RustSec Vulnerability Scan (cargo-audit)` (`cargo-audit v0.23.0`, DB `35cac1c5054654c38bccc4e77818412dd03f1f3d`, `1629` advisories, `90` lockfile deps):** **Successful scan with findings** (Job `failure`). Reported **3 vulnerabilities** on `serde_json 1.0.154` (`RUSTSEC-2026-0649`, patched `>=1.0.157`; `RUSTSEC-2026-0650`, patched `>=1.0.157`; `RUSTSEC-2026-0659`, patched `>=1.0.156`) and **3 yanked warnings** (`serde 1.0.229`, `serde_core 1.0.229`, `serde_derive 1.0.229`).
-  - **`Dependency Policy Gate (cargo-deny)` (`cargo-deny 0.22.2`, `--all-features --locked`):** **Successful scan with findings** (`advisories FAILED, bans FAILED, licenses ok, sources ok`). Reported the same 3 `serde_json 1.0.154` advisories and 3 `error[yanked]` (`serde* 1.0.229`), plus 2 `error[wildcard]` failures for internal `nsep-core` workspace path dependencies in `oort-cp` and `oort-pkg` and `warning[duplicate]` (`syn` `2.0.119`/`3.0.10`). Licenses (`ok`, 2 unused allowance warnings for `BSD-2-Clause`, `Zlib`) and sources (`ok`) passed.
-  - **`Format, Clippy, and Test Suite` (`ubuntu-latest`, `rustc 1.100.1`):** `cargo fmt --all -- --check` (`success`) and `cargo clippy --workspace --all-targets --locked -- -D warnings` (`success`) passed; `cargo test --workspace --locked` failed `8/44` `nsep-core` lib tests (`UnsafePath("staging directory .../.import-tmp-... has overly permissive mode 755 (expected owner-only)")`) due to `ubuntu-latest` default `umask 0022` vs Termux `0077`.
-  - **Disposition:** Per Phase 1 CI activation rules, advisories were **not** suppressed and `Cargo.lock`/application code were **not** altered during this step; **`COND-005` remains OPEN with tracked findings** requiring dependency updates (`serde_json >=1.0.157`, un-yanked `serde` `1.0.229`), `deny.toml` `allow-wildcard-paths = true` assessment, and `0o700` temp-dir creation hardening for `umask 0022` hosts before Phase 2 distribution.
+- **Initial Run ([`48260840549`](https://github.com/AdityaDevXYZ/Oort/actions/runs/48260840549) on `bdc9690` — Findings Detected):**
+  - `cargo-audit v0.23.0` (`35cac1c5054654c38bccc4e77818412dd03f1f3d`) and `cargo-deny 0.22.2` detected `RUSTSEC-2026-0649`/`0650`/`0659` (`serde_json 1.0.154`), yanked `serde`/`serde_core`/`serde_derive` `1.0.229`, and 2 `error[wildcard]` hits on `nsep-core` path dependencies in `oort-cp` and `oort-pkg`; `ubuntu-latest` (`umask 0022`) failed 8 `nsep-core` tests where `tempfile::Builder::tempdir_in` created `0o755` temp dirs.
+- **`COND-005` Remediation Round 1 (Commit [`2461d50dc178081af3ce73b039a1e3726db6ed4b`](https://github.com/AdityaDevXYZ/Oort/commit/2461d50dc178081af3ce73b039a1e3726db6ed4b)):**
+  - Updated `Cargo.lock` via Cargo (`cargo update -p serde_json -p serde -p serde_core -p serde_derive`): `serde_json 1.0.154 -> 1.0.157`, `serde`/`serde_core`/`serde_derive` `1.0.229 -> 1.0.230` (preserving `MSRV 1.71 <= 1.88`, normalizing `curve25519-dalek-derive`'s `syn` edge to `2.0.119`, zero other dependency churn).
+  - Pinned `nsep-core = { version = "0.1.0", path = "crates/nsep-core" }` in [`Cargo.toml`](file:///data/data/com.termux/files/home/Cargo.toml) while keeping `nsep-core.workspace = true` and `wildcards = "deny"` strict.
+  - Added [`PrivateTempDir`](file:///data/data/com.termux/files/home/crates/nsep-core/src/fs_safe.rs) & `create_private_temp_dir_nofollow` (Unix `mkdirat(0o700)` inside `O_NOFOLLOW` parent fd + `fstat` verification + `remove_dir_tree_nofollow` cleanup) across [`control_plane.rs`](file:///data/data/com.termux/files/home/crates/nsep-core/src/control_plane.rs) (`.import-tmp-*`, `stage-*`) and [`capsule.rs`](file:///data/data/com.termux/files/home/crates/nsep-core/src/capsule.rs) (`.pack-tmp-*`), updated [`staging_audit_003.rs`](file:///data/data/com.termux/files/home/crates/nsep-core/tests/staging_audit_003.rs) `test-stage-*` permissions to `0o700`, and added subprocess regression test `control_plane::audit_008_tests::umask_0022_import_and_staging_dirs_are_0700`.
+- **Verified Connected CI Run ([`48267407659`](https://github.com/AdityaDevXYZ/Oort/actions/runs/48267407659) on `2461d50` — `conclusion = success`):**
+  - **`RustSec Vulnerability Scan (cargo-audit)` (`148176242499`, `rustsec/audit-check@v2.0.0`, cached `cargo-audit v0.23.0`, DB `94bf588e60c2b4779286058de56a44d65725d6ec`, `1630` advisories, `last-updated: 2026-12-09T09:57:24+01:00`, `90` lockfile deps):** **Successful scan with zero findings** (`"vulnerabilities":{"found":false,"count":0,"list":[]}`, `"warnings":{}`).
+  - **`Dependency Policy Gate (cargo-deny)` (`148176242027`, `cargo-deny 0.22.2`, `check --all-features --locked`):** **Successful gate pass** (`advisories ok, bans ok, licenses ok, sources ok`). Remaining non-blocking warnings: `license-not-encountered` (`BSD-2-Clause`, `Zlib` unused in `deny.toml`) and `duplicate` (`syn` `2.0.119` & `3.0.10`, tracked for Phase 2 `cbor4ii` evaluation).
+  - **`Format, Clippy, and Test Suite` (`148176242954`, `ubuntu-latest`, `rustc 1.100.1`):** **`success`** (`cargo fmt --check` clean, `clippy -D warnings` clean, `124 passed; 0 failed; 0 ignored`, `cargo build --workspace --locked` clean).
+  - **Disposition:** **`COND-005` RESOLVED.** Zero advisories suppressed; `deny.toml` policy unweakened. Note that local Termux still lacks installed `cargo-audit`/`cargo-deny` binaries (`RUST-CACHE`/`offline`), so ongoing advisory verification relies on GitHub Actions CI, and multi-target offline `cargo vendor` remains recommended before Phase 2 external source distribution (`RR-010`).
 
 ---
 
@@ -168,7 +172,7 @@ Full per-finding mappings, code paths, and regression tests are maintained in [`
 | **AUDIT-005** | Crash Consistency & WAL/Outbox Recovery | **VERIFIED** | Scoped `.state-tmp-<sha16>-*` isolation + `cleanup_all_orphaned_temps_under_enclave_lock`; real `SIGKILL` metering test & pre-activation crash test. |
 | **AUDIT-006** | `ExecutionRequirements` v2 & Attestation | **VERIFIED** | Double enforcement preserved cleanly inside Phase 1 simulation boundary (`COND-001`). |
 | **AUDIT-007** | Resource Bounds & Streaming SHA-256 | **VERIFIED** | Added 350-event (`>64 KiB`) streaming ledger & read-only verification test. |
-| **AUDIT-008** | Release-Floor Separation & Atomic Import | **VERIFIED** | `remove_dir_tree_nofollow` cleanup for `.import-tmp-*`; initialized identity propagated through `import_capsule_locked` & `active_release_floor*` (`RR-005`, `RR-008`). |
+| **AUDIT-008** | Release-Floor Separation & Atomic Import | **VERIFIED** | `create_private_temp_dir_nofollow` / `PrivateTempDir` (`mkdirat(0o700)` immune to `umask 0022`), `remove_dir_tree_nofollow` cleanup for `.import-tmp-*`, initialized identity propagated through `import_capsule_locked` & `active_release_floor*` (`RR-005`, `RR-008`, `umask_0022_import_and_staging_dirs_are_0700`). |
 | **AUDIT-009** | Canonical CBOR v2 Event Hashing | **VERIFIED** | Unambiguous CBOR v2 preimage + `open_standalone_readonly` & `sigkill_mid_record_event_recovers_cleanly`. |
 | **AUDIT-010** | Enclave Identity Binding & v2 Approvals | **VERIFIED** | `PendingEnclaveRotationTx` recovery verifies DSSE + fields against `TrustStore` (`oort-cp identity recover`), `oort-pkg verify --require-approval` requires `--target-identity`, plus `SIGKILL` rotation test (`RR-004`, `RR-007`). |
 | **AUDIT-011** | CLI File Safety & Strict Capsule Layout | **VERIFIED** | `open_regular_file_with_flags_nofollow` and `inspect_path_strict` reject ancestor symlinks across reads/inspects (`RR-006`). |
@@ -204,7 +208,7 @@ Updated per [`RESIDUAL_RISK_REGISTER.md`](file:///data/data/com.termux/files/hom
 | `RR-007` | Unverified `PendingEnclaveRotationTx` recovery | **`RESOLVED`** | Mandatory `TrustStore` DSSE verification + `oort-cp identity recover` |
 | `RR-008` | `import` / floor missing enclave identity after rotation | **`RESOLVED`** | Local enclave identity propagated; mismatched pending fails closed |
 | `RR-009` | Re-import approval merge, `RENAME_NOREPLACE`, non-Unix FS | **`DOCUMENTED / ACCEPTED FOR PROTOTYPE`** | Re-import merge **`DEFERRED TO PHASE 2`**; Unix local-FS baseline enforced |
-| `RR-010` | Dependency audit, `serde_ipld_dagcbor`, interop vectors | **`PARTIALLY RESOLVED`** / **`BLOCKED BY ENVIRONMENT`** | CI gate added (`BLOCKED BY ENVIRONMENT` offline locally); `cbor4ii` **`DEFERRED TO PHASE 2`**; ECDSA/Sigstore **`DEFERRED TO PHASE 3`** |
+| `RR-010` | Dependency audit, `serde_ipld_dagcbor`, interop vectors | **`PARTIALLY RESOLVED`** | `serde_json`/`serde*`/CI gate **`RESOLVED`** (`Run 48267407659`); `cargo vendor` & `cbor4ii` **`DEFERRED TO PHASE 2`**; ECDSA/Sigstore **`DEFERRED TO PHASE 3`** |
 | `RR-011` | Simulated trust roots, plaintext payloads/keys | **`DEFERRED TO PHASE 2`** / **`DEFERRED TO PHASE 3`** | Prototype boundary (`COND-001` / `COND-003`); blocks production |
 | `RR-012` | Documentation & spec drift (`README.md`, `docs/`) | **`RESOLVED`** | Synchronized with `v0.1.0` code and ADRs (`COND-004`) |
 | `RR-013` | Crash, `SIGKILL`, rotation race & multi-GiB test gaps | **`PARTIALLY RESOLVED`** | `SIGKILL` & race tests added (`COND-006`); multi-GiB `ENOSPC`/non-Unix CI **`DEFERRED TO PHASE 2`** |
@@ -217,32 +221,35 @@ Updated per [`RESIDUAL_RISK_REGISTER.md`](file:///data/data/com.termux/files/hom
 Per [`PHASE_1_EXIT_CRITERIA.md`](file:///data/data/com.termux/files/home/docs/SECURITY_ASSURANCE/PHASE_1_EXIT_CRITERIA.md):
 
 - **`COND-001` (Strict Non-Production Prototype Boundary):** Enforced in code (`ExecutionRequirements` / `SimulationPolicy` / `EnclaveIdentityAssurance`) and explicitly stated across `README.md`, `THREAT_MODEL.md`, `ADR/0002`, and assurance docs (**Permanent Prototype Boundary**).
-- **`COND-002` (Library API & CLI Consistency Hardening `RR-001`..`RR-008`):** **Completed & Verified** (`123/123` passing tests, `Command::new` OCI replacement cleanly deferred per `RR-003`).
+- **`COND-002` (Library API & CLI Consistency Hardening `RR-001`..`RR-008`):** **Completed & Verified** (`124/124` passing tests across Termux & Ubuntu Linux, `Command::new` OCI replacement cleanly deferred per `RR-003`).
 - **`COND-003` (Unix Local-Filesystem Operational Constraint `RR-009`):** Documented in `THREAT_MODEL.md` / `MVP_SCOPE.md` and enforced via fail-closed `LockError` (**Documented & Enforced**).
 - **`COND-004` (Documentation Synchronization `RR-012`):** **Completed & Verified** across `README.md`, `docs/*.md`, `docs/ADR/*.md`, and `docs/SECURITY_ASSURANCE/*.md`.
-- **`COND-005` (Supply-Chain Advisory/Deny Gate `RR-010`):** **Executed in Connected CI (`bdc9690d041f212765cddf6fae8879f128ac55d5`, Run [`48260840549`](https://github.com/AdityaDevXYZ/Oort/actions/runs/48260840549)) — OPEN WITH UNRESOLVED FINDINGS** (`cargo-audit v0.23.0`: 3 `serde_json 1.0.154` advisories `RUSTSEC-2026-0649`/`0650`/`0659` + 3 yanked `serde* 1.0.229`; `cargo-deny 0.22.2`: `advisories FAILED`, `bans FAILED` on `nsep-core` path wildcards, `licenses ok`, `sources ok`; `ubuntu-latest` `umask 0022` test failures). Remediation required prior to Phase 2 distribution.
+- **`COND-005` (Supply-Chain Advisory/Deny Gate `RR-010`):** **RESOLVED & VERIFIED IN CONNECTED CI** (Commit [`2461d50dc178081af3ce73b039a1e3726db6ed4b`](https://github.com/AdityaDevXYZ/Oort/commit/2461d50dc178081af3ce73b039a1e3726db6ed4b), Run [`48267407659`](https://github.com/AdityaDevXYZ/Oort/actions/runs/48267407659): `cargo-audit v0.23.0` `0` vulns/`0` warnings; `cargo-deny 0.22.2` `advisories ok, bans ok, licenses ok, sources ok`; `ubuntu-latest` `124/124` tests + `build` `success`). Multi-target `cargo vendor` remains a pre-distribution packaging item if air-gap multi-target builds are shipped.
 - **`COND-006` (Crash & Concurrency Test Expansion `RR-013`):** **Completed & Verified** (subprocess `kill -9` rotation and metering WAL tests, pre-activation crash test, >64 KiB streaming ledger test, parallel scope test, and concurrent `rotate`+`deploy` subprocess contention test).
 
 ---
 
 ## 14. Verification Output & Test Metrics
 
-All commands below executed **after the final Rust formatting and source edits** under `rustc 1.97.1` / `aarch64-linux-android` with `--locked --offline` (`0` failures, `0` warnings, `0` ignored tests):
+All commands below executed **after `COND-005` Remediation Round 1 edits** on local Termux (`rustc 1.97.1` / `aarch64-linux-android`, `--locked`) AND in connected GitHub Actions CI (`ubuntu-latest`, `rustc 1.100.1` / `x86_64-unknown-linux-gnu`, Run [`48267407659`](https://github.com/AdityaDevXYZ/Oort/actions/runs/48267407659)):
 
-| Command | Scope | Observed Result |
+| Command / Job | Environment | Observed Result |
 | :--- | :--- | :--- |
-| `cargo fmt --all` | All workspace Rust files | Exit `0` |
-| `cargo fmt --all -- --check` | Formatting verification | Exit `0` (clean) |
-| `cargo check --workspace --all-targets --locked --offline` | Library, bins, tests | Exit `0` (`11.06s`) |
-| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | Strict workspace lints | Exit `0` (`8.52s`, 0 warnings) |
-| `cargo build --workspace --locked --offline` | Workspace build | Exit `0` (`0.38s`) |
-| `cargo test --workspace --locked --offline` | Full unit + integration + E2E suite | **Exit `0` (`123 passed; 0 failed; 0 ignored`)** |
+| `cargo fmt --all -- --check` | Local + Ubuntu CI | Exit `0` (`success`) |
+| `cargo check --workspace --all-targets --locked` | Local | Exit `0` |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Local + Ubuntu CI | Exit `0` (`success`, 0 warnings) |
+| `cargo build --workspace --locked` | Local + Ubuntu CI | Exit `0` (`success`) |
+| `cargo test --workspace --locked` | Local (default umask) | **Exit `0` (`124 passed; 0 failed; 0 ignored`)** |
+| `(umask 0022 && cargo test --workspace --locked)` | Local (`umask 0022` subprocess/shell) | **Exit `0` (`124 passed; 0 failed; 0 ignored`)** |
+| `cargo test --workspace --locked` (`Format, Clippy, and Test Suite`) | Ubuntu CI (`148176242954`, `umask 0022`) | **Exit `0` (`124 passed; 0 failed; 0 ignored`)** |
+| `cargo audit --json --file ./Cargo.lock` (`rustsec/audit-check`) | Ubuntu CI (`148176242499`) | **`success`** (`0` vulns, `0` warnings; DB `94bf588e60c2b4779286058de56a44d65725d6ec`) |
+| `cargo deny check --all-features --locked` (`0.22.2`) | Ubuntu CI (`148176242027`) | **`success`** (`advisories ok, bans ok, licenses ok, sources ok`) |
 
-### Per-Suite Test Breakdown (Observed from Final `cargo test --workspace --locked --offline` Run)
+### Per-Suite Test Breakdown (`cargo test --workspace --locked`, Local & Ubuntu CI)
 
 | Suite / Binary | Passed | Failed | Ignored |
 | :--- | :---: | :---: | :---: |
-| `nsep-core` unit tests (`src/lib.rs`) | 44 | 0 | 0 |
+| `nsep-core` unit tests (`src/lib.rs`) | 45 | 0 | 0 |
 | `tests/atomic_import_release_audit_008.rs` | 5 | 0 | 0 |
 | `tests/bounded_streaming_audit_007.rs` | 6 | 0 | 0 |
 | `tests/cli_file_safety_and_layout_audit_011.rs` | 3 | 0 | 0 |
@@ -259,9 +266,9 @@ All commands below executed **after the final Rust formatting and source edits**
 | `tests/trust_audit_002.rs` | 7 | 0 | 0 |
 | `oort-cp` integration (`tests/cli_e2e.rs`) | 4 | 0 | 0 |
 | `oort-cp` / `oort-pkg` / `demo-workload` bin unit runners + `nsep-core` doc-tests | 0 | 0 | 0 |
-| **Total Workspace Result** | **123** | **0** | **0** |
+| **Total Workspace Result** | **124** | **0** | **0** |
 
-*Note on Offline Non-Executed Checks:* `cargo audit` and `cargo deny check` were **not** executed locally because neither binary nor the RustSec advisory database is available in this offline Termux environment; both are configured to run automatically on GitHub Actions via [`.github/workflows/security-ci.yml`](file:///data/data/com.termux/files/home/.github/workflows/security-ci.yml). Unfiltered cross-platform `cargo metadata --locked --offline` exits `101` locally due to absent Windows-only crates in the offline Cargo cache, while platform-filtered metadata (`aarch64-linux-android`) resolves cleanly (`81` packages).
+*Note on Local Scanners:* `cargo-audit` and `cargo-deny` remain absent as local Termux binaries (`command -v cargo-audit cargo-deny`), so those two checks verified cleanly via connected GitHub Actions CI ([Run `48267407659`](https://github.com/AdityaDevXYZ/Oort/actions/runs/48267407659)). Unfiltered cross-platform `cargo metadata --locked --offline` still fails locally without Windows crates cached; if offline multi-platform source releases are needed in Phase 2, populate a complete `cargo vendor` bundle (`RR-010`).
 
 ---
 
@@ -269,6 +276,6 @@ All commands below executed **after the final Rust formatting and source edits**
 
 **Decision:** **`PHASE 1 EXIT CONDITIONALLY APPROVED`**
 
-### Conditions Governing Approval & Transition to Phase 2
+### Governing Conditions (Phase 1 Prototype Scope Boundary)
 1. **Prototype-Only Operation (`COND-001`, `COND-003`):** OORT `v0.1.0` may be used solely as a local Unix protocol and control-plane prototype with synthetic/non-sensitive test artifacts on POSIX local filesystems. Any production use, sensitive payload hosting, network/NFS enclave storage, or hostile-workload execution remains **prohibited** until Phase 2 (OCI containment + AEAD sealing) and Phase 3 (hardware TEE/TPM/HSM roots + full TUF) complete.
-2. **Connected CI Advisory, License & Linux `umask` Remediation (`COND-005`):** Resolve the open findings surfaced by GitHub Actions Run [`48260840549`](https://github.com/AdityaDevXYZ/Oort/actions/runs/48260840549) (`serde_json 1.0.154` `RUSTSEC-2026-0649`/`0650`/`0659` -> `>=1.0.157`; yanked `serde`/`serde_core`/`serde_derive` `1.0.229`; `cargo-deny` internal `nsep-core` path wildcard policy; and `ubuntu-latest` `umask 0022` `0o700` temp-dir handling) until all three CI jobs pass without suppressions, and populate a complete multi-platform `cargo vendor` cache (`RR-010`) if full cross-platform air-gapped builds are required.
+2. **Ongoing Supply-Chain Hygiene (`COND-005` Met; Phase 2 Packaging):** Continuous `rustsec-audit` and `cargo-deny` gates are active and passing on `main` ([Run `48267407659`](https://github.com/AdityaDevXYZ/Oort/actions/runs/48267407659)). Populate a complete multi-platform `cargo vendor` cache (`RR-010`) and evaluate migrating `serde_ipld_dagcbor` to direct `cbor4ii` before external air-gap distribution or Phase 2 milestones.
