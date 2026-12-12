@@ -2,7 +2,7 @@
 
 **Product:** OORT (by NECTRRA)  
 **Protocol:** Nectrra Sealed Execution Protocol (`NSEP v0.1`)  
-**Current Phase:** Phase 1 Unix Prototype Complete (Phase 1.3-B Security Assurance Closed) — Ready for Phase 2 Entry Gate
+**Current Phase:** Phase 1 Unix Prototype Complete (`COND-005` Resolved) — Phase 2-A OCI Runtime Design Gate Established (`ADR 0003`, Pending Implementation)
 
 ---
 
@@ -31,17 +31,16 @@ flowchart LR
   - `oort-pkg` CLI: `keygen`, atomic `pack`, strict `inspect`, `verify` (enforcing `--target-identity` when `--require-approval`), and `receipt verify`.
   - `oort-cp` CLI: `keygen`, `identity {init, show, rotate, recover}`, `inspect`, `verify`, `import`, `approve`, `deploy`, `usage {export, recover}`, `receipt verify`, and monotonic `update`.
   - Assurance & CI gates: `#![forbid(unsafe_code)]`, `cargo clippy -D warnings`, offline unit/integration/`SIGKILL`/concurrency suite, `deny.toml`, and `.github/workflows/security-ci.yml` (`cargo-audit` / `cargo-deny` connected CI gate).
-- **Phase 1 Exit Status:** `PHASE 1 EXIT CONDITIONALLY APPROVED` (approved for local Unix protocol prototype; non-production boundary `COND-001`, Unix/POSIX `flock` constraint `COND-003`, and connected CI advisory execution `COND-005` apply; see `docs/SECURITY_ASSURANCE/PHASE_1_3_B_CONSOLIDATED_CLOSURE.md`).
+- **Phase 1 Exit Status:** `PHASE 1 EXIT CONDITIONALLY APPROVED` (approved for local/Linux Unix protocol prototype; non-production boundary `COND-001` and Unix/POSIX `flock` constraint `COND-003` permanently apply; connected CI gate `COND-005` resolved on `2461d50` via Run `48267407659`; see `docs/SECURITY_ASSURANCE/PHASE_1_3_B_CONSOLIDATED_CLOSURE.md`).
 
 ---
 
-## Phase 2: Real Container Runtime, AEAD Sealing & Compliance Engine (`v0.2`) *(Next)*
-- **Objective:** Replace the local demo runner with rootless OCI workload isolation, add AEAD payload layer encryption/DEK wrapping, and integrate SBOM/provenance & policy-as-code enforcement.
+## Phase 2: Real Container Runtime, AEAD Sealing & Compliance Engine (`v0.2`) *(In Architecture Design / Next Implementation)*
+- **Objective:** Replace the local demo runner with rootless OCI workload isolation (`Phase 2-A`), add AEAD payload layer encryption/DEK wrapping (`Phase 2-B`), integrate SBOM/provenance (`Phase 2-C`), and enforce Policy-as-Code (`Phase 2-D`).
 - **Key Workstreams:**
-  - Execute connected CI `cargo-audit` + `cargo-deny` cleanly; evaluate direct `cbor4ii` simplification vs `serde_ipld_dagcbor` (`syn` deduplication) and complete multi-target offline vendor cache (`RR-010`).
-  - OCI Runtime Adapter (`containerd` / `crun` / rootless container execution with read-only rootfs, `seccomp`, and enforced network/memory constraints).
-  - Streaming AEAD layer encryption (`AES-256-GCM` / `ChaCha20-Poly1305`) and policy-gated DEK wrapping (`RR-011`).
-  - SPDX 2.3/3.0 / CycloneDX SBOM & in-toto SLSA provenance verification, Policy-as-Code Compliance Engine (OPA/Cedar), and re-import approval merging ergonomics (`RR-009`).
+  - **Phase 2-A (OCI Runtime Adapter — Design Gate Established):** Direct rootless OCI execution via `crun` (primary) / `runc` (compatible) per [ADR 0003](ADR/0003-oci-runtime-integration.md) and [`docs/PHASE_2/OCI_RUNTIME_ARCHITECTURE.md`](PHASE_2/OCI_RUNTIME_ARCHITECTURE.md) with read-only `rootfs`, private namespaces, cgroup v2 (`cpu`/`memory`/`pids`), `no_new_privileges`, explicit `seccomp` allowlist, host capability qualification, and `PendingExecutionTx` orphan reaping (`P2A-M1..M7`, pending implementation).
+  - **Phase 2-B (AEAD Sealing):** Streaming AEAD layer encryption (`AES-256-GCM` / `ChaCha20-Poly1305`) and policy-gated DEK wrapping (`RR-011`).
+  - **Phase 2-C / 2-D (Supply Chain & Compliance Engine):** SPDX 2.3/3.0 / CycloneDX SBOM & in-toto SLSA provenance verification, Policy-as-Code Compliance Engine (OPA/Cedar), re-import approval merging (`RR-009`), multi-target `cargo vendor`, and direct `cbor4ii` evaluation (`RR-010`).
 - **Exit Gate:** Unmodified containerized AI inference demo runs in network-isolated OCI runtime under NSEP dual-authority and produces signed assurance bundles.
 
 ---

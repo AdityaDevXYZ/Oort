@@ -2,7 +2,7 @@
 
 **Product:** OORT (by NECTRRA)  
 **Protocol:** Nectrra Sealed Execution Protocol (`NSEP v0.1`)  
-**Status:** Phase 1 Unix Prototype Implemented (`Implemented`: Core Protocol/CLIs | `Simulated`: Attestation, Key Custody, Identity Custody, Anti-Rollback, Demo Runner | `Deferred`: AEAD/SBOM/OCI in Phase 2, Hardware Roots/Full TUF in Phase 3; see [ADR 0002](ADR/0002-phase1-protocol-decisions.md))
+**Status:** Phase 1 Unix Prototype Conditionally Approved (`Implemented`: Core Protocol/CLIs | `Simulated`: Attestation, Key Custody, Identity Custody, Anti-Rollback, Demo Runner | `Phase 2-A Design Gate`: Direct Rootless OCI Runtime via `crun`/`runc` — [ADR 0003](ADR/0003-oci-runtime-integration.md) & [OCI_RUNTIME_ARCHITECTURE.md](PHASE_2/OCI_RUNTIME_ARCHITECTURE.md), Not Yet Implemented | `Deferred`: AEAD/SBOM/in-toto in Phase 2-B/C/D, Hardware Roots/Full TUF in Phase 3; see [ADR 0002](ADR/0002-phase1-protocol-decisions.md))
 
 ---
 
@@ -97,7 +97,7 @@ OORT enforces structural separation across three trust domains so no single part
   - **Offline Import & Verification:** Validates capsule digests, canonical CBOR, strict layout, and Vendor DSSE signatures offline, staging atomically into `<enclave_dir>/capsules/<sha256>` without advancing release floors (`oort-cp import`). (Full multi-role TUF and SBOM/in-toto checks defer to Phase 2/3.)
   - **Dual-Authority Gate:** Checks both trusted `VendorRelease` signature and target-enclave-bound `EnterpriseApproval` v2 (`nsep-enterprise-approval/v2`) signed against the persisted enclave instance identity (`oort-cp identity init/rotate/recover`).
   - **Attestation & Policy Gate:** Enforces `ExecutionRequirements` (`nsep-exec-req/v2`) fail-closed and validates simulated attestation evidence tied to a 32-byte random deployment challenge before staging payloads.
-  - **Workload Lifecycle:** Stages verified payloads into `0o700` `staging/stage-*` and runs `SimulatedWorkloadRuntime` (local host subprocess stub with empty env); real rootless OCI/containerd isolation awaits Phase 2.
+  - **Workload Lifecycle:** Stages verified payloads into `0o700` `staging/stage-*` and runs `SimulatedWorkloadRuntime` (local host subprocess stub with empty env). Phase 2-A establishes the direct rootless OCI integration architecture (`OciRuntimeAdapter` -> `crun` primary / `runc` compatible, read-only rootfs, private namespaces, cgroups v2, `no_new_privileges`, `seccomp`, and pre-exec `PendingExecutionTx` recovery per [ADR 0003](ADR/0003-oci-runtime-integration.md) and [OCI_RUNTIME_ARCHITECTURE.md](PHASE_2/OCI_RUNTIME_ARCHITECTURE.md) — design gate complete, implementation pending).
 
 ### 3.3 Automated Compliance and Assurance Engine
 - **Role:** Policy-as-code enforcement and audit evidence generation.
@@ -201,6 +201,7 @@ Execution of capsule $C$ at version $V$ requires:
 | Core NSEP Rust Crates (`nsep-core`, `oort-pkg`, `oort-cp`, `demo-workload`) | **Implemented (Phase 1 Unix Prototype)** | `#![forbid(unsafe_code)]`; integrity/signing capsules without AEAD; cooperative `flock` locking (`TsLock(0) -> L1(1) -> L2/Capsule(2) -> L3(3)`) |
 | Software-Simulated Providers (`Identity`, `Attestation`, `KeyCustody`, `AntiRollback`) | **Simulated (`NOT FOR PRODUCTION`)** | Isolated behind Rust traits (`providers.rs`); host-admin/snapshot clonable |
 | Local Demonstration Workload Execution (`SimulatedWorkloadRuntime`) | **Simulated (Host Subprocess)** | Runs staged `0o700` artifacts with cleared env; non-sandboxed |
-| Real OCI Runtime, AEAD Sealing, SBOM/in-toto & Policy-as-Code | **Deferred to Phase 2** | Rootless OCI/containerd/crun + AEAD/DEK + OPA/Cedar |
+| Phase 2-A Direct Rootless OCI Runtime (`OciRuntimeAdapter`, `crun`/`runc`, `ADR 0003`) | **Design Gate Established (Not Yet Implemented)** | Architecture, capability probe, state machine & milestones specified in `docs/PHASE_2/`; no Rust runtime code yet |
+| AEAD Sealing, SBOM/in-toto & Policy-as-Code (`Phase 2-B/C/D`) | **Deferred to Phase 2-B/C/D** | AEAD/DEK + SPDX/CycloneDX + OPA/Cedar |
 | TPM 2.0 / TEE Attestation, HSM Custody, Hardware Counters & Full TUF | **Deferred to Phase 3** | Intel TDX / AMD SEV-SNP / TPM 2.0 / HSM / threshold & CRLs |
 | Vendor Distribution Portal & Full Diagnostics Layer | **Deferred to Phase 4** | Connected vendor UI/API + redacted support bundles |
