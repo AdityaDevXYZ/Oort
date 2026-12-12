@@ -1914,3 +1914,186 @@ fn cli_multiprocess_locks_prevent_races_and_interleaving() {
     let rec_json: serde_json::Value = serde_json::from_slice(&rec_out.stdout).unwrap();
     assert_eq!(rec_json["recovery"]["identity"]["identity_generation"], 4);
 }
+
+#[test]
+fn cli_runtime_check_reports_honestly_and_fails_closed_on_invalid_inputs() {
+    let cp = oort_cp_bin();
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+
+    // 1. Human-readable `oort-cp runtime check` executes cleanly without panicking and never claims OCI qualification.
+    let human_out = run_ok(&cp, &["runtime", "check"]);
+    let human_stdout = String::from_utf8_lossy(&human_out.stdout);
+    assert!(human_stdout.contains("Execution Qualification Pending: true"));
+    assert!(human_stdout.contains("Host Prerequisites Satisfied: false"));
+
+    // 2. Structured `--json` output matches host expectation and exposes `execution_qualification_pending: true`.
+    let json_out = run_ok(&cp, &["runtime", "check", "--json"]);
+    let parsed: serde_json::Value = serde_json::from_slice(&json_out.stdout).expect("valid JSON");
+    assert_eq!(parsed["report"]["schema_version"], "oort-oci-host-probe/v1");
+    assert_eq!(parsed["report"]["execution_qualification_pending"], true);
+    assert_eq!(parsed["host_prerequisites_satisfied"], false);
+
+    // 3. Passing `--runtime-sha256` without `--runtime-bin` fails at CLI argument validation.
+    let bad_args = Command::new(&cp)
+        .args(["runtime", "check", "--runtime-sha256", &"0".repeat(64)])
+        .output()
+        .expect("spawn bad args");
+    assert!(!bad_args.status.success());
+
+    // 4. Relative `--runtime-bin crun` ($PATH discovery attempt) fails nonzero cleanly.
+    let rel_out = Command::new(&cp)
+        .args(["runtime", "check", "--runtime-bin", "crun", "--json"])
+        .output()
+        .expect("spawn relative runtime-bin");
+    assert!(!rel_out.status.success());
+    let rel_json: serde_json::Value = serde_json::from_slice(&rel_out.stdout).unwrap();
+    assert_eq!(
+        rel_json["report"]["runtime_binary"]["status"],
+        "unavailable"
+    );
+
+    // 5. Unpinned `--runtime-bin` stays `configured_unverified`, NEVER executes the script, and passes only non-strict mode.
+    let sh = [
+        "/bin/sh",
+        "/usr/bin/sh",
+        "/data/data/com.termux/files/usr/bin/sh",
+        "/system/bin/sh",
+    ]
+    .into_iter()
+    .find(|p| Path::new(p).exists())
+    .unwrap_or("/bin/sh");
+
+    let bin_dir = root.join("trusted-bin");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let marker_file = root.join("unpinned-executed-marker");
+    let fake_crun = bin_dir.join("crun");
+    let script = format!(
+        "#!{sh}\ntouch '{}'\necho 'crun version 1.14.4'\n",
+        marker_file.display()
+    );
+    fs::write(&fake_crun, script.as_bytes()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_crun, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let unpinned_out = run_ok(
+        &cp,
+        &[
+            "runtime",
+            "check",
+            "--runtime-bin",
+            fake_crun.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    let unpinned_json: serde_json::Value = serde_json::from_slice(&unpinned_out.stdout).unwrap();
+    assert_eq!(
+        unpinned_json["report"]["runtime_binary"]["status"],
+        "configured_unverified"
+    );
+    assert!(
+        !marker_file.exists(),
+        "CLI must never execute unpinned binary"
+    );
+
+    // `--strict` MUST fail nonzero when unpinned or host unsupported/incomplete.
+    let strict_fail = Command::new(&cp)
+        .args([
+            "runtime",
+            "check",
+            "--runtime-bin",
+            fake_crun.to_str().unwrap(),
+            "--strict",
+        ])
+        .output()
+        .expect("spawn strict check");
+    assert!(!strict_fail.status.success());
+
+    // 6. Pinned `--runtime-bin` + valid `0700` `--state-dir` verifies both without claiming full OCI qualification.
+    let prefixed = nsep_core::cbor::sha256_prefixed(script.as_bytes());
+    let pin = prefixed.strip_prefix("sha256:").unwrap().to_string();
+    let pinned_out = run_ok(
+        &cp,
+        &[
+            "runtime",
+            "check",
+            "--runtime-bin",
+            fake_crun.to_str().unwrap(),
+            "--runtime-sha256",
+            &pin,
+            "--runtime-kind",
+            "crun",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    let pinned_json: serde_json::Value = serde_json::from_slice(&pinned_out.stdout).unwrap();
+    assert_eq!(
+        pinned_json["report"]["runtime_binary"]["status"],
+        "verified"
+    );
+    assert_eq!(
+        pinned_json["report"]["runtime_binary"]["detected_kind"],
+        "crun"
+    );
+    assert_eq!(
+        pinned_json["report"]["runtime_state_dir"]["status"],
+        "verified"
+    );
+
+    // 7. Mismatched SHA-256 fails nonzero cleanly.
+    let bad_pin = Command::new(&cp)
+        .args([
+            "runtime",
+            "check",
+            "--runtime-bin",
+            fake_crun.to_str().unwrap(),
+            "--runtime-sha256",
+            &"f".repeat(64),
+            "--json",
+        ])
+        .output()
+        .expect("spawn mismatched pin");
+    assert!(!bad_pin.status.success());
+    let bad_pin_json: serde_json::Value = serde_json::from_slice(&bad_pin.stdout).unwrap();
+    assert_eq!(
+        bad_pin_json["report"]["runtime_binary"]["status"],
+        "unavailable"
+    );
+
+    // 8. Permissive `0755` `--state-dir` fails nonzero cleanly.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let bad_state = Command::new(&cp)
+            .args([
+                "runtime",
+                "check",
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .expect("spawn permissive state-dir");
+        assert!(!bad_state.status.success());
+        let bad_state_json: serde_json::Value = serde_json::from_slice(&bad_state.stdout).unwrap();
+        assert_eq!(
+            bad_state_json["report"]["runtime_state_dir"]["status"],
+            "unavailable"
+        );
+    }
+}

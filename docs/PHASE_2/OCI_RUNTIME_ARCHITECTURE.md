@@ -1,7 +1,7 @@
 # OORT Phase 2-A: OCI Workload Runtime Architecture
 
 **Product:** OORT (by NECTRRA) | **Protocol:** NSEP (`nsep/v0.1` -> Phase 2 Runtime Bridge)  
-**Document Role:** Phase 2-A Architecture & Design Gate Specification *(No Runtime Code Implemented Yet)*  
+**Document Role:** Phase 2-A Architecture Specification *(`P2A-M1` Probe/Schema Foundation Implemented; Container Execution & Qualification Pending)*  
 **Architectural Decision:** [ADR 0003: Direct Rootless OCI Runtime Engine Integration](file:///data/data/com.termux/files/home/docs/ADR/0003-oci-runtime-integration.md)  
 **Phase 1 Baseline:** Conditionally Approved Local Unix Prototype (`2461d50dc178081af3ce73b039a1e3726db6ed4b`, `COND-005` Resolved)
 
@@ -84,11 +84,11 @@ flowchart TB
     MON -->|"3. stop / kill / delete"| CLN["OrphanReaper & BundleCleaner\n(remove_dir_tree_nofollow + oci delete)"]
 ```
 
-1. **Runtime Discovery & Binary Verification (`RuntimeBinaryVerifier`):**
-   - Never resolves `crun` or `runc` via mutable `$PATH` lookup at deploy time.
-   - Accepts an explicit absolute runtime path from enclave configuration/CLI (or operator-approved allowlist e.g. `/usr/bin/crun`), validates ancestor symlinks + `open_regular_file_path_nofollow`, checks owner-only/root-owned permissions (`(mode & 0o022) == 0`, not group/world-writable), hashes the binary in 64 KiB chunks against an optional enclave-pinned SHA-256 digest (`TrustStore` or enterprise runtime policy), and verifies `<bin> --version` matches supported OCI engine floors.
-2. **Host Capability Detection (`HostCapabilityProbe`):**
-   - Assesses kernel, OS, userns, cgroups v2, delegated controllers, netns, seccomp kernel support, and `$XDG_RUNTIME_DIR` / `--root` state dir security prior to populating `RuntimeCapabilities`. Produces a typed `HostCapabilityReport` (see Section 5 & [RUNTIME_CAPABILITY_MATRIX.md](file:///data/data/com.termux/files/home/docs/PHASE_2/RUNTIME_CAPABILITY_MATRIX.md)).
+1. **Runtime Discovery & Binary Verification (`RuntimeBinaryVerifier`, implemented in `P2A-M1`):**
+   - Never resolves `crun` or `runc` via mutable `$PATH` lookup at probe or deploy time.
+   - Accepts an explicit absolute runtime path from enclave configuration/CLI, validates ancestor symlinks via `check_no_intermediate_user_symlinks` + `open_regular_file_path_nofollow`, checks owner (`UID 0` or current effective UID) and permissions (`(mode & 0o022) == 0`, executable bit present, parent directory non-group/world-writable), hashes the opened executable in 64 KiB chunks against an enterprise-pinned SHA-256 digest, and ONLY when the digest pin matches interrogates `<bin> --version` with `env_clear()`, null `stdin`, bounded pipes (`16 KiB`), and finite timeout (`crun >= 1.8.0` or `runc >= 1.1.0`). When no trusted pin is supplied (`expected_sha256: None`), reports `ConfiguredUnverified` without executing the binary, and always attaches a TOCTOU note requiring pre-launch revalidation in `P2A-M2`/`P2A-M3`.
+2. **Host Capability Detection (`HostCapabilityProbe`, implemented in `P2A-M1`):**
+   - Assesses OS/arch/Android-Termux, kernel release (`>= 5.13`), user namespaces + `/etc/subuid`/`/etc/subgid` + explicit helper binaries (`newuidmap`/`newgidmap`), unified cgroup v2 (`cpu`/`memory`/`pids` + optional transient child cgroup cleanup), netns procfs indicator, seccomp filter availability, and `--state-dir` (`0o700`, non-symlink, local filesystem) security. Produces a typed `HostCapabilityReport` (`host_kernel_prerequisites_met()`, `host_prerequisites_satisfied()` — active runtime enforcement stays `ConfiguredUnverified` until `P2A-M3`/`P2A-M5`).
 3. **OCI Bundle & Rootfs Assembler (`RootfsAssembler` & `OciBundleBuilder`):**
    - Materializes an enclave-private bundle directory `<enclave_dir>/staging/oci-<exec_id>/` created via `create_private_temp_dir_nofollow` (`0o700` at creation time) containing:
      - `rootfs/`: Assembled cleanly from verified staged payloads (`bin/`, `lib/`, `weights/`, etc.) with `0o755`/`0o555`/`0o444` mapped ownership compatible with the container UID, mounted **read-only** (`root.readonly = true`).
@@ -111,15 +111,14 @@ flowchart TB
   - `OciRuntimeAdapter` implements `WorkloadRuntime` (reporting `RuntimeSimulationKind::NonSimulated`, `attestation: None` in Phase 2 until Phase 3 TPM/TEE, verified `NetworkIsolationCapability`, and verified `MemoryEnforcementCapability`).
 - **Additive OCI Resource / Profile Contract (Protecting `nsep-exec-req/v2`):**
   - Existing `ExecutionRequirements` (`"nsep-exec-req/v2"`) keeps `min_memory_mb`, `network_isolated`, `requires_attestation`, `simulation_policy`, and `entrypoint` untouched so Phase 1 capsules validate cleanly.
-  - Phase 2-A defines a companion schema or `nsep-exec-req/v3` extension (`OciExecutionProfile`) specifying explicit container controls:
-    - `max_memory_mb: u64` (cgroup `memory.max` hard cap, distinct from `min_memory_mb` capacity minimum!)
-    - `cpu_quota_us: Option<u64>`, `cpu_period_us: Option<u64>` (cgroup `cpu.max`)
-    - `max_pids: u64` (cgroup `pids.max`, fail-closed non-zero default e.g. `64`)
+  - Phase 2-A defines `nsep-exec-req/v3` (`OciExecutionProfile` in [`manifest.rs`](file:///data/data/com.termux/files/home/crates/nsep-core/src/manifest.rs), implemented in `P2A-M1`) enforcing strict serialization boundaries (`"oci_profile"` wire key forbidden in `v2`, mandatory non-null in `v3`, `RequireSimulated` forbidden in `v3`, and `SimulatedWorkloadRuntime` rejects any `v3` `oci_profile`) with bounded fields:
+    - `max_memory_mb: u64` (`1..=1_048_576`, `>= min_memory_mb`, overflow-checked `i64` bytes for cgroup `memory.max`)
+    - `cpu_quota_us: u64`, `cpu_period_us: u64` (bounded CFS `cpu.max` parameters: period `1_000..=1_000_000`, quota `1_000..=64_000_000`)
+    - `max_pids: u64` (`1..=65_536` for `pids.max`)
     - `readonly_rootfs: bool` (must be `true` in Phase 2-A baseline)
-    - `writable_tmpfs_mb: Option<u64>` (`tmpfs` `/tmp` cap; `0` = no writable `/tmp`)
-    - `max_execution_seconds: u64` (bounded oneshot runtime timeout)
-    - `seccomp_profile: SeccompPolicyKind` (`StrictAllowlist` required by default; `Unconfined` forbidden unless explicit policy allows)
-    - `args: Vec<String>`, `workdir: String`
+    - `writable_tmpfs_mb: u64` (`0..=min(65_536, max_memory_mb)` for bounded `/tmp` `tmpfs`)
+    - `max_execution_seconds: u64` (`1..=86_400` bounded wall-clock timeout)
+    - `seccomp_profile: SeccompProfile` (closed enum `StrictAllowlist`; `"unconfined"`/unknown variants rejected at deserialization)
   - **Enclave Policy Floor Rule:** If a manifest uses legacy `nsep-exec-req/v2` and targets `OciRuntimeAdapter`, enclave defaults apply fail-closed ceilings (strict seccomp, `pids.max = 64`, `readonly_rootfs = true`, `network_isolated` enforced per manifest, `max_memory_mb = max(min_memory_mb, enclave_default_cap)`), **never** relaxed defaults.
 
 ### 3.3 Trust Boundaries & Locking Interaction

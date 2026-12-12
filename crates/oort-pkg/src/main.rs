@@ -238,6 +238,7 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
                     requires_attestation: args.requires_attestation,
                     min_memory_mb: args.min_memory_mb,
                     network_isolated: args.network_isolated,
+                    oci_profile: None,
                 },
             };
             let summary = pack_capsule(&req, &key)?;

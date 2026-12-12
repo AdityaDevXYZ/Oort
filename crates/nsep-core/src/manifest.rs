@@ -1,8 +1,10 @@
 //! NSEP v0.1 Capsule Manifest, Enterprise Approval, and deterministic path validation.
 
 use std::collections::BTreeSet;
+use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::cbor::{sha256_prefixed, to_canonical_cbor};
 use crate::error::{NsepError, Result};
@@ -25,11 +27,170 @@ pub struct PayloadEntry {
     pub sha256: String,
 }
 
-/// Schema version identifier for [`ExecutionRequirements`].
+/// Schema version identifier for [`ExecutionRequirements`] v2 (`"nsep-exec-req/v2"`).
 pub const EXECUTION_REQUIREMENTS_SCHEMA_VERSION: &str = "nsep-exec-req/v2";
+
+/// Explicit alias for the Phase 1 v2 execution-requirements schema version.
+pub const EXECUTION_REQUIREMENTS_SCHEMA_VERSION_V2: &str = EXECUTION_REQUIREMENTS_SCHEMA_VERSION;
+
+/// Schema version identifier for v3 OCI-enabled execution requirements (`"nsep-exec-req/v3"`).
+pub const EXECUTION_REQUIREMENTS_SCHEMA_VERSION_V3: &str = "nsep-exec-req/v3";
 
 /// Number of bytes per MiB (`2^20`) used by [`ExecutionRequirements::min_memory_mb`].
 pub const BYTES_PER_MIB: u64 = 1024 * 1024;
+
+/// Maximum permitted OCI memory limit in MiB (1 TiB, fitting safely within signed 64-bit cgroup limits).
+pub const MAX_OCI_MEMORY_MIB: u64 = 1_048_576;
+
+/// Minimum CFS CPU period in microseconds (`cpu.cfs_period_us`: 1 ms).
+pub const MIN_OCI_CPU_PERIOD_US: u64 = 1_000;
+
+/// Maximum CFS CPU period in microseconds (`cpu.cfs_period_us`: 1 s).
+pub const MAX_OCI_CPU_PERIOD_US: u64 = 1_000_000;
+
+/// Minimum CFS CPU quota in microseconds (`cpu.cfs_quota_us`: 1 ms).
+pub const MIN_OCI_CPU_QUOTA_US: u64 = 1_000;
+
+/// Maximum CFS CPU quota in microseconds (up to 64 full CPU cores per 1 s period).
+pub const MAX_OCI_CPU_QUOTA_US: u64 = 64_000_000;
+
+/// Maximum permitted concurrent process/thread limit (`pids.max`) for Phase 2-A OCI containers.
+pub const MAX_OCI_PIDS: u64 = 65_536;
+
+/// Maximum permitted writable `tmpfs` `/tmp` size in MiB for Phase 2-A OCI containers.
+pub const MAX_OCI_TMPFS_MIB: u64 = 65_536;
+
+/// Maximum permitted wall-clock workload timeout in seconds (24 hours).
+pub const MAX_OCI_EXECUTION_SECONDS: u64 = 86_400;
+
+/// Closed seccomp syscall policy selection for `"nsep-exec-req/v3"` OCI manifests.
+///
+/// Unconfined/disabled seccomp modes are intentionally absent and rejected at deserialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeccompProfile {
+    /// Strict Phase 2-A syscall allowlist (`"strict_allowlist"`).
+    StrictAllowlist,
+}
+
+/// OCI container isolation and bounded resource requirements for `"nsep-exec-req/v3"` manifests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OciExecutionProfile {
+    /// Hard memory ceiling in MiB (`1..=MAX_OCI_MEMORY_MIB`, and `>= min_memory_mb`).
+    pub max_memory_mb: u64,
+    /// CFS CPU quota in microseconds per `cpu_period_us` (`MIN_OCI_CPU_QUOTA_US..=MAX_OCI_CPU_QUOTA_US`).
+    pub cpu_quota_us: u64,
+    /// CFS CPU period in microseconds (`MIN_OCI_CPU_PERIOD_US..=MAX_OCI_CPU_PERIOD_US`).
+    pub cpu_period_us: u64,
+    /// Hard maximum process/thread count (`1..=MAX_OCI_PIDS`).
+    pub max_pids: u64,
+    /// Read-only container root filesystem requirement (must be `true` in Phase 2-A).
+    pub readonly_rootfs: bool,
+    /// Bounded writable `tmpfs` `/tmp` allocation in MiB (`0..=min(MAX_OCI_TMPFS_MIB, max_memory_mb)`).
+    pub writable_tmpfs_mb: u64,
+    /// Maximum workload execution duration in seconds (`1..=MAX_OCI_EXECUTION_SECONDS`).
+    pub max_execution_seconds: u64,
+    /// Required closed seccomp syscall policy.
+    pub seccomp_profile: SeccompProfile,
+}
+
+impl OciExecutionProfile {
+    /// Returns conservative Phase 2-A baseline OCI profile parameters (`512 MiB`, 1 vCPU,
+    /// `64` PIDs, read-only rootfs, `64 MiB` `/tmp`, `300s` timeout, `strict_allowlist` seccomp).
+    pub fn baseline_default() -> Self {
+        Self {
+            max_memory_mb: 512,
+            cpu_quota_us: 100_000,
+            cpu_period_us: 100_000,
+            max_pids: 64,
+            readonly_rootfs: true,
+            writable_tmpfs_mb: 64,
+            max_execution_seconds: 300,
+            seccomp_profile: SeccompProfile::StrictAllowlist,
+        }
+    }
+
+    /// Computes `max_memory_mb * BYTES_PER_MIB`, verifying it fits within both `u64` and `i64`
+    /// byte limits required by OCI and Linux cgroup interfaces.
+    pub fn max_memory_bytes(&self) -> Result<u64> {
+        let bytes = self
+            .max_memory_mb
+            .checked_mul(BYTES_PER_MIB)
+            .ok_or_else(|| {
+                NsepError::InvalidManifest(format!(
+                    "oci_profile.max_memory_mb {} overflows u64 byte representation",
+                    self.max_memory_mb
+                ))
+            })?;
+        if i64::try_from(bytes).is_err() {
+            return Err(NsepError::InvalidManifest(format!(
+                "oci_profile.max_memory_mb {} exceeds i64 byte ceiling",
+                self.max_memory_mb
+            )));
+        }
+        Ok(bytes)
+    }
+
+    /// Strictly validates all Phase 2-A OCI resource bounds and mandatory isolation flags.
+    pub fn validate(&self, min_memory_mb: u64) -> Result<()> {
+        if self.max_memory_mb == 0 || self.max_memory_mb > MAX_OCI_MEMORY_MIB {
+            return Err(NsepError::InvalidManifest(format!(
+                "oci_profile.max_memory_mb {} must be in 1..={MAX_OCI_MEMORY_MIB}",
+                self.max_memory_mb
+            )));
+        }
+        if self.max_memory_mb < min_memory_mb {
+            return Err(NsepError::InvalidManifest(format!(
+                "oci_profile.max_memory_mb ({}) must be >= min_memory_mb ({min_memory_mb})",
+                self.max_memory_mb
+            )));
+        }
+        let _ = self.max_memory_bytes()?;
+
+        if !(MIN_OCI_CPU_PERIOD_US..=MAX_OCI_CPU_PERIOD_US).contains(&self.cpu_period_us) {
+            return Err(NsepError::InvalidManifest(format!(
+                "oci_profile.cpu_period_us {} must be in {MIN_OCI_CPU_PERIOD_US}..={MAX_OCI_CPU_PERIOD_US}",
+                self.cpu_period_us
+            )));
+        }
+        if !(MIN_OCI_CPU_QUOTA_US..=MAX_OCI_CPU_QUOTA_US).contains(&self.cpu_quota_us) {
+            return Err(NsepError::InvalidManifest(format!(
+                "oci_profile.cpu_quota_us {} must be in {MIN_OCI_CPU_QUOTA_US}..={MAX_OCI_CPU_QUOTA_US}",
+                self.cpu_quota_us
+            )));
+        }
+        if self.max_pids == 0 || self.max_pids > MAX_OCI_PIDS {
+            return Err(NsepError::InvalidManifest(format!(
+                "oci_profile.max_pids {} must be in 1..={MAX_OCI_PIDS}",
+                self.max_pids
+            )));
+        }
+        if !self.readonly_rootfs {
+            return Err(NsepError::InvalidManifest(
+                "oci_profile.readonly_rootfs must be true for Phase 2-A OCI execution".to_string(),
+            ));
+        }
+        if self.writable_tmpfs_mb > MAX_OCI_TMPFS_MIB || self.writable_tmpfs_mb > self.max_memory_mb
+        {
+            return Err(NsepError::InvalidManifest(format!(
+                "oci_profile.writable_tmpfs_mb {} exceeds permitted tmpfs ceiling (max={}, memory={})",
+                self.writable_tmpfs_mb, MAX_OCI_TMPFS_MIB, self.max_memory_mb
+            )));
+        }
+        if self.max_execution_seconds == 0 || self.max_execution_seconds > MAX_OCI_EXECUTION_SECONDS
+        {
+            return Err(NsepError::InvalidManifest(format!(
+                "oci_profile.max_execution_seconds {} must be in 1..={MAX_OCI_EXECUTION_SECONDS}",
+                self.max_execution_seconds
+            )));
+        }
+        match self.seccomp_profile {
+            SeccompProfile::StrictAllowlist => {}
+        }
+        Ok(())
+    }
+}
 
 /// Explicit runtime simulation policy declared in [`CapsuleManifest`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,10 +207,9 @@ pub enum SimulationPolicy {
 }
 
 /// Execution requirements authenticated inside [`CapsuleManifest`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExecutionRequirements {
-    /// Explicit execution-requirements schema version (`"nsep-exec-req/v2"`).
+    /// Explicit execution-requirements schema version (`"nsep-exec-req/v2"` or `"nsep-exec-req/v3"`).
     pub schema_version: String,
     /// Optional normalized logical path of the workload entrypoint executable inside `payloads`.
     pub entrypoint: Option<String>,
@@ -64,6 +224,147 @@ pub struct ExecutionRequirements {
     pub min_memory_mb: u64,
     /// When `true`, requires a runtime that actively enforces workload network isolation.
     pub network_isolated: bool,
+    /// Optional OCI workload isolation and resource profile (strictly forbidden on `nsep-exec-req/v2`,
+    /// mandatory on `nsep-exec-req/v3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci_profile: Option<OciExecutionProfile>,
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum ExecReqField {
+    SchemaVersion,
+    Entrypoint,
+    SimulationPolicy,
+    RequiresAttestation,
+    MinMemoryMb,
+    NetworkIsolated,
+    OciProfile,
+}
+
+const EXEC_REQ_V2_FIELDS: &[&str] = &[
+    "schema_version",
+    "entrypoint",
+    "simulation_policy",
+    "requires_attestation",
+    "min_memory_mb",
+    "network_isolated",
+];
+
+impl<'de> Deserialize<'de> for ExecutionRequirements {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ExecReqVisitor;
+
+        impl<'de> Visitor<'de> for ExecReqVisitor {
+            type Value = ExecutionRequirements;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a map representing ExecutionRequirements (v2 or v3)")
+            }
+
+            fn visit_map<V>(
+                self,
+                mut map: V,
+            ) -> std::result::Result<ExecutionRequirements, V::Error>
+            where
+                V: MapAccess<'de>,
+            {
+                let mut schema_version: Option<String> = None;
+                let mut entrypoint: Option<Option<String>> = None;
+                let mut simulation_policy: Option<SimulationPolicy> = None;
+                let mut requires_attestation: Option<bool> = None;
+                let mut min_memory_mb: Option<u64> = None;
+                let mut network_isolated: Option<bool> = None;
+                let mut oci_profile: Option<OciExecutionProfile> = None;
+                let mut saw_oci_profile = false;
+
+                while let Some(key) = map.next_key::<ExecReqField>()? {
+                    match key {
+                        ExecReqField::SchemaVersion => {
+                            if schema_version.is_some() {
+                                return Err(de::Error::duplicate_field("schema_version"));
+                            }
+                            schema_version = Some(map.next_value()?);
+                        }
+                        ExecReqField::Entrypoint => {
+                            if entrypoint.is_some() {
+                                return Err(de::Error::duplicate_field("entrypoint"));
+                            }
+                            entrypoint = Some(map.next_value()?);
+                        }
+                        ExecReqField::SimulationPolicy => {
+                            if simulation_policy.is_some() {
+                                return Err(de::Error::duplicate_field("simulation_policy"));
+                            }
+                            simulation_policy = Some(map.next_value()?);
+                        }
+                        ExecReqField::RequiresAttestation => {
+                            if requires_attestation.is_some() {
+                                return Err(de::Error::duplicate_field("requires_attestation"));
+                            }
+                            requires_attestation = Some(map.next_value()?);
+                        }
+                        ExecReqField::MinMemoryMb => {
+                            if min_memory_mb.is_some() {
+                                return Err(de::Error::duplicate_field("min_memory_mb"));
+                            }
+                            min_memory_mb = Some(map.next_value()?);
+                        }
+                        ExecReqField::NetworkIsolated => {
+                            if network_isolated.is_some() {
+                                return Err(de::Error::duplicate_field("network_isolated"));
+                            }
+                            network_isolated = Some(map.next_value()?);
+                        }
+                        ExecReqField::OciProfile => {
+                            if saw_oci_profile {
+                                return Err(de::Error::duplicate_field("oci_profile"));
+                            }
+                            saw_oci_profile = true;
+                            oci_profile = map.next_value()?;
+                        }
+                    }
+                }
+
+                let schema_version =
+                    schema_version.ok_or_else(|| de::Error::missing_field("schema_version"))?;
+                let entrypoint =
+                    entrypoint.ok_or_else(|| de::Error::missing_field("entrypoint"))?;
+                let simulation_policy = simulation_policy
+                    .ok_or_else(|| de::Error::missing_field("simulation_policy"))?;
+                let requires_attestation = requires_attestation
+                    .ok_or_else(|| de::Error::missing_field("requires_attestation"))?;
+                let min_memory_mb =
+                    min_memory_mb.ok_or_else(|| de::Error::missing_field("min_memory_mb"))?;
+                let network_isolated =
+                    network_isolated.ok_or_else(|| de::Error::missing_field("network_isolated"))?;
+
+                if schema_version == EXECUTION_REQUIREMENTS_SCHEMA_VERSION_V2 && saw_oci_profile {
+                    return Err(de::Error::unknown_field("oci_profile", EXEC_REQ_V2_FIELDS));
+                }
+                if schema_version == EXECUTION_REQUIREMENTS_SCHEMA_VERSION_V3
+                    && (!saw_oci_profile || oci_profile.is_none())
+                {
+                    return Err(de::Error::missing_field("oci_profile"));
+                }
+
+                Ok(ExecutionRequirements {
+                    schema_version,
+                    entrypoint,
+                    simulation_policy,
+                    requires_attestation,
+                    min_memory_mb,
+                    network_isolated,
+                    oci_profile,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(ExecReqVisitor)
+    }
 }
 
 impl Default for ExecutionRequirements {
@@ -79,6 +380,7 @@ impl Default for ExecutionRequirements {
             requires_attestation: true,
             min_memory_mb: 64,
             network_isolated: true,
+            oci_profile: None,
         }
     }
 }
@@ -95,6 +397,26 @@ impl ExecutionRequirements {
             requires_attestation: false,
             min_memory_mb: 0,
             network_isolated: false,
+            oci_profile: None,
+        }
+    }
+
+    /// Constructs strict `"nsep-exec-req/v3"` requirements carrying an explicit
+    /// [`OciExecutionProfile`], prohibiting simulated runtimes and requiring network isolation.
+    pub fn oci_v3(
+        entrypoint: Option<String>,
+        requires_attestation: bool,
+        min_memory_mb: u64,
+        oci_profile: OciExecutionProfile,
+    ) -> Self {
+        Self {
+            schema_version: EXECUTION_REQUIREMENTS_SCHEMA_VERSION_V3.to_string(),
+            entrypoint,
+            simulation_policy: SimulationPolicy::ProhibitSimulated,
+            requires_attestation,
+            min_memory_mb,
+            network_isolated: true,
+            oci_profile: Some(oci_profile),
         }
     }
 
@@ -111,14 +433,37 @@ impl ExecutionRequirements {
             })
     }
 
-    /// Validates schema version, arithmetic bounds, canonical entrypoint path, and optional
-    /// payload membership.
+    /// Validates schema version (`v2` vs `v3`), OCI profile bounds (when `v3`), arithmetic
+    /// bounds, canonical entrypoint path, and optional payload membership.
     pub fn validate(&self, known_payload_paths: Option<&BTreeSet<String>>) -> Result<()> {
-        if self.schema_version != EXECUTION_REQUIREMENTS_SCHEMA_VERSION {
-            return Err(NsepError::InvalidManifest(format!(
-                "unsupported execution_requirements schema_version `{}` (expected `{}`)",
-                self.schema_version, EXECUTION_REQUIREMENTS_SCHEMA_VERSION
-            )));
+        match self.schema_version.as_str() {
+            EXECUTION_REQUIREMENTS_SCHEMA_VERSION_V2 => {
+                if self.oci_profile.is_some() {
+                    return Err(NsepError::InvalidManifest(
+                        "nsep-exec-req/v2 must not include `oci_profile` (use nsep-exec-req/v3)"
+                            .to_string(),
+                    ));
+                }
+            }
+            EXECUTION_REQUIREMENTS_SCHEMA_VERSION_V3 => {
+                if self.simulation_policy == SimulationPolicy::RequireSimulated {
+                    return Err(NsepError::InvalidManifest(
+                        "nsep-exec-req/v3 forbids `simulation_policy = require_simulated`"
+                            .to_string(),
+                    ));
+                }
+                let profile = self.oci_profile.as_ref().ok_or_else(|| {
+                    NsepError::InvalidManifest(
+                        "nsep-exec-req/v3 requires `oci_profile`".to_string(),
+                    )
+                })?;
+                profile.validate(self.min_memory_mb)?;
+            }
+            other => {
+                return Err(NsepError::InvalidManifest(format!(
+                    "unsupported execution_requirements schema_version `{other}` (expected `{EXECUTION_REQUIREMENTS_SCHEMA_VERSION_V2}` or `{EXECUTION_REQUIREMENTS_SCHEMA_VERSION_V3}`)"
+                )));
+            }
         }
         let _ = self.min_memory_bytes()?;
         if let Some(entrypoint) = &self.entrypoint {
@@ -693,5 +1038,163 @@ mod tests {
             overflow.validate(Some(&paths)).unwrap_err(),
             NsepError::InvalidManifest(_)
         ));
+    }
+
+    #[test]
+    fn v2_canonical_cbor_and_digest_remain_byte_for_byte_identical() {
+        use crate::cbor::{from_canonical_cbor, to_canonical_cbor};
+
+        let expected_demo_hex = "a66a656e747279706f696e746672756e2e73686d6d696e5f6d656d6f72795f6d62006e736368656d615f76657273696f6e706e7365702d657865632d7265712f7632706e6574776f726b5f69736f6c61746564f47173696d756c6174696f6e5f706f6c69637971726571756972655f73696d756c617465647472657175697265735f6174746573746174696f6ef4";
+        let expected_prod_hex = "a66a656e747279706f696e74f66d6d696e5f6d656d6f72795f6d6218406e736368656d615f76657273696f6e706e7365702d657865632d7265712f7632706e6574776f726b5f69736f6c61746564f57173696d756c6174696f6e5f706f6c6963797270726f68696269745f73696d756c617465647472657175697265735f6174746573746174696f6ef5";
+        let expected_manifest_hex = "a7687061796c6f61647381a56473697a6500667368613235367840653362306334343239386663316331343961666266346338393936666239323432376165343165343634396239333463613439353939316237383532623835356a6d656469615f7479706578186170706c69636174696f6e2f6f637465742d73747265616d6c6c6f676963616c5f706174686672756e2e73686f636f6e74656e745f6164647265737378477368613235362f653362306334343239386663316331343961666266346338393936666239323432376165343165343634396239333463613439353939316237383532623835356976656e646f725f69646761636d652d61696e6170706c69636174696f6e5f69646864656d6f2d6170707070726f746f636f6c5f76657273696f6e696e7365702f76302e317072656c656173655f73657175656e636501736170706c69636174696f6e5f76657273696f6e65312e302e3076657865637574696f6e5f726571756972656d656e7473a66a656e747279706f696e746672756e2e73686d6d696e5f6d656d6f72795f6d62006e736368656d615f76657273696f6e706e7365702d657865632d7265712f7632706e6574776f726b5f69736f6c61746564f47173696d756c6174696f6e5f706f6c69637971726571756972655f73696d756c617465647472657175697265735f6174746573746174696f6ef4";
+
+        let demo = ExecutionRequirements::simulated_demo(Some("run.sh".to_string()));
+        assert_eq!(
+            hex::encode(to_canonical_cbor(&demo).unwrap()),
+            expected_demo_hex
+        );
+        let decoded_demo: ExecutionRequirements =
+            from_canonical_cbor(&hex::decode(expected_demo_hex).unwrap()).unwrap();
+        assert_eq!(decoded_demo, demo);
+
+        let prod = ExecutionRequirements::default();
+        assert_eq!(
+            hex::encode(to_canonical_cbor(&prod).unwrap()),
+            expected_prod_hex
+        );
+        let decoded_prod: ExecutionRequirements =
+            from_canonical_cbor(&hex::decode(expected_prod_hex).unwrap()).unwrap();
+        assert_eq!(decoded_prod, prod);
+
+        let empty_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let manifest = CapsuleManifest {
+            protocol_version: NSEP_PROTOCOL_VERSION.to_string(),
+            application_id: "demo-app".to_string(),
+            vendor_id: "acme-ai".to_string(),
+            application_version: "1.0.0".to_string(),
+            release_sequence: 1,
+            payloads: vec![PayloadEntry {
+                logical_path: "run.sh".to_string(),
+                content_address: format!("sha256/{empty_sha}"),
+                media_type: "application/octet-stream".to_string(),
+                size: 0,
+                sha256: empty_sha.to_string(),
+            }],
+            execution_requirements: demo,
+        };
+        let (bytes, digest) = manifest.canonical_bytes_and_digest().unwrap();
+        assert_eq!(hex::encode(&bytes), expected_manifest_hex);
+        assert_eq!(
+            digest,
+            "sha256:2d0c5e2d28506c509c0e28cb3911bb5e229debd3cf3dcdf711a0507b7dbeaebf"
+        );
+    }
+
+    #[test]
+    fn validates_oci_execution_profile_and_strict_v2_v3_boundaries() {
+        use crate::cbor::{from_canonical_cbor, to_canonical_cbor};
+
+        let mut paths = BTreeSet::new();
+        paths.insert("bin/app".to_string());
+
+        let v3 = ExecutionRequirements::oci_v3(
+            Some("bin/app".to_string()),
+            false,
+            128,
+            OciExecutionProfile::baseline_default(),
+        );
+        v3.validate(Some(&paths)).unwrap();
+        let cbor = to_canonical_cbor(&v3).unwrap();
+        let roundtrip: ExecutionRequirements = from_canonical_cbor(&cbor).unwrap();
+        assert_eq!(roundtrip, v3);
+
+        // v2 must reject non-None oci_profile on validate AND reject `"oci_profile": null` on wire.
+        let v2_with_profile = ExecutionRequirements {
+            oci_profile: Some(OciExecutionProfile::baseline_default()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            v2_with_profile.validate(None).unwrap_err(),
+            NsepError::InvalidManifest(_)
+        ));
+        let v2_null_profile_json = r#"{
+            "schema_version":"nsep-exec-req/v2",
+            "entrypoint":null,
+            "simulation_policy":"prohibit_simulated",
+            "requires_attestation":true,
+            "min_memory_mb":64,
+            "network_isolated":true,
+            "oci_profile":null
+        }"#;
+        assert!(serde_json::from_str::<ExecutionRequirements>(v2_null_profile_json).is_err());
+
+        // v3 must reject missing or null oci_profile, unknown fields, and RequireSimulated.
+        let v3_missing_profile_json = r#"{
+            "schema_version":"nsep-exec-req/v3",
+            "entrypoint":"bin/app",
+            "simulation_policy":"prohibit_simulated",
+            "requires_attestation":false,
+            "min_memory_mb":64,
+            "network_isolated":true
+        }"#;
+        assert!(serde_json::from_str::<ExecutionRequirements>(v3_missing_profile_json).is_err());
+
+        let v3_null_profile_json = r#"{
+            "schema_version":"nsep-exec-req/v3",
+            "entrypoint":"bin/app",
+            "simulation_policy":"prohibit_simulated",
+            "requires_attestation":false,
+            "min_memory_mb":64,
+            "network_isolated":true,
+            "oci_profile":null
+        }"#;
+        assert!(serde_json::from_str::<ExecutionRequirements>(v3_null_profile_json).is_err());
+
+        let mut v3_require_sim = v3.clone();
+        v3_require_sim.simulation_policy = SimulationPolicy::RequireSimulated;
+        assert!(matches!(
+            v3_require_sim.validate(Some(&paths)).unwrap_err(),
+            NsepError::InvalidManifest(_)
+        ));
+
+        // Seccomp must reject unconfined/unknown profiles.
+        let unconfined_json = v3_missing_profile_json.replace(
+            "\"network_isolated\":true",
+            "\"network_isolated\":true,\"oci_profile\":{\"max_memory_mb\":512,\"cpu_quota_us\":100000,\"cpu_period_us\":100000,\"max_pids\":64,\"readonly_rootfs\":true,\"writable_tmpfs_mb\":64,\"max_execution_seconds\":300,\"seccomp_profile\":\"unconfined\"}",
+        );
+        assert!(serde_json::from_str::<ExecutionRequirements>(&unconfined_json).is_err());
+
+        // Every OciExecutionProfile constraint must fail closed when violated.
+        let mut bad = v3.clone();
+        bad.oci_profile.as_mut().unwrap().readonly_rootfs = false;
+        assert!(bad.validate(Some(&paths)).is_err());
+
+        let mut bad = v3.clone();
+        bad.oci_profile.as_mut().unwrap().max_memory_mb = 0;
+        assert!(bad.validate(Some(&paths)).is_err());
+
+        let mut bad = v3.clone();
+        bad.oci_profile.as_mut().unwrap().max_memory_mb = 64; // < min_memory_mb (128)
+        assert!(bad.validate(Some(&paths)).is_err());
+
+        let mut bad = v3.clone();
+        bad.oci_profile.as_mut().unwrap().cpu_period_us = 100; // < 1000
+        assert!(bad.validate(Some(&paths)).is_err());
+
+        let mut bad = v3.clone();
+        bad.oci_profile.as_mut().unwrap().cpu_quota_us = 0;
+        assert!(bad.validate(Some(&paths)).is_err());
+
+        let mut bad = v3.clone();
+        bad.oci_profile.as_mut().unwrap().max_pids = 0;
+        assert!(bad.validate(Some(&paths)).is_err());
+
+        let mut bad = v3.clone();
+        bad.oci_profile.as_mut().unwrap().writable_tmpfs_mb = 1024; // > max_memory_mb (512)
+        assert!(bad.validate(Some(&paths)).is_err());
+
+        let mut bad = v3.clone();
+        bad.oci_profile.as_mut().unwrap().max_execution_seconds = 0;
+        assert!(bad.validate(Some(&paths)).is_err());
     }
 }

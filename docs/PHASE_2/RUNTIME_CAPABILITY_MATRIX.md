@@ -36,12 +36,11 @@
 
 ---
 
-## 3. Qualification Requirements for Linux Target Hosts
+## 3. Prerequisite Readiness (`P2A-M1`) vs. Execution Qualification (`P2A-M5`)
 
-A host reports `HostCapabilityReport::is_oci_qualified() == true` **only** if all baseline checks pass simultaneously:
-1. `os == "linux"` and `arch in {"x86_64", "aarch64"}` (**Termux/Android rejected**).
-2. Pure **cgroup v2** unified hierarchy mounted at `/sys/fs/cgroup` (`/sys/fs/cgroup/cgroup.controllers` exists).
-3. Active systemd user session (`$XDG_RUNTIME_DIR` regular `0o700` dir) with **`cpu`**, **`memory`**, and **`pids`** present in user session `cgroup.controllers` (`Delegate=yes` configured) AND transient scope creation test passes.
-4. Unprivileged user namespaces operational (`unshare(CLONE_NEWUSER | CLONE_NEWNET)` probe passes).
-5. Kernel `seccomp` BPF support active (`prctl` / `/proc/self/status` `Seccomp` field present).
-6. Configured `crun` (preferred, e.g. `>= 1.8`) or `runc` binary verified (`O_NOFOLLOW`, safe path ownership/permissions, pinned SHA-256 if configured, `--version` parsed cleanly).
+`HostCapabilityReport::host_prerequisites_satisfied() == true` (`P2A-M1`) indicates **only** that host kernel/OS prerequisites (`host_kernel_prerequisites_met()`), a pinned OCI runtime binary (`Verified`), and a private state directory (`Verified`) passed static/local checks; **`execution_qualification_pending` remains `true`** until behavioral OCI workload isolation (`user_namespaces`, `network_namespaces`, `seccomp`, and cgroup v2 limits) is executed and verified in **`P2A-M5`**:
+1. `os == "linux"`, `arch in {"x86_64", "aarch64"}`, kernel `>= 5.13`, and Android/Termux absent (**Termux/Android returns `Unsupported` without panic**).
+2. Unified **cgroup v2** mounted at `/sys/fs/cgroup` with **`cpu`**, **`memory`**, and **`pids`** present in both root and the process cgroup `cgroup.controllers` (missing delegated controllers reports `Unavailable`; optional read-only-safe transient child directory probe cleans up via RAII `Drop`).
+3. Private `--state-dir` verified non-symlink (`O_NOFOLLOW`), owner-only (`0o700`), and not on a remote/network filesystem (`nfs`, `cifs`, `smb`, etc.).
+4. User namespaces (`max_user_namespaces > 0`, `unprivileged_userns_clone != 0`, `/etc/subuid` & `/etc/subgid` ranges, explicit system-path `uid == 0` helpers `newuidmap`/`newgidmap`), `/proc/self/ns/net`, and seccomp (`Seccomp:` in `/proc/self/status` + `errno`/`kill` in `actions_avail`) report **`ConfiguredUnverified`** (never prematurely upgraded to `Verified` or runtime `Enforced`).
+5. Configured `crun >= 1.8.0` or `runc >= 1.1.0` binary verified via explicit absolute path (no `$PATH`), ancestor symlink guard, safe ownership/permissions (`(mode & 0o022) == 0`), and enterprise-supplied SHA-256 pin before bounded `--version` inspection (`expected_sha256: None` stays `ConfiguredUnverified` with zero binary execution; `P2A-M2`/`P2A-M3` must revalidate before launch to mitigate pre-flight TOCTOU).

@@ -17,6 +17,7 @@ pub mod limits;
 pub mod lock;
 pub mod manifest;
 pub mod metering;
+pub mod oci_runtime;
 pub mod providers;
 pub mod signing;
 pub mod trust;

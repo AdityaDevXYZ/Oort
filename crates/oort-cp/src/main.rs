@@ -23,6 +23,9 @@ use nsep_core::metering::{
     export_local_enclave_signed_receipt_at_trust_store_path, recover_local_enclave_metering,
     verify_signed_receipt, ReceiptVerifyOptions,
 };
+use nsep_core::oci_runtime::{
+    HostCapabilityProbe, HostCapabilityStatus, OciRuntimeKind, ProbeConfig, RuntimeBinaryConfig,
+};
 use nsep_core::providers::{
     EnclaveIdentityProvider, EnclaveInstanceIdentity, LocalSoftwareEnclaveIdentityProvider,
     LocalSoftwareKeyProvider, SimulatedWorkloadRuntime,
@@ -63,6 +66,60 @@ enum Commands {
     Receipt(ReceiptCommand),
     /// Verify and activate a non-downgrade disconnected capsule update.
     Update(UpdateArgs),
+    /// Host prerequisite probing and pinned OCI runtime verification commands (Phase 2-A).
+    Runtime(RuntimeCommand),
+}
+
+#[derive(Debug, Args)]
+struct RuntimeCommand {
+    #[command(subcommand)]
+    action: RuntimeSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum RuntimeSubcommand {
+    /// Inspect host prerequisites and optionally verify an explicitly pinned OCI runtime binary.
+    Check(RuntimeCheckArgs),
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum RuntimeKindArg {
+    Crun,
+    Runc,
+}
+
+impl From<RuntimeKindArg> for OciRuntimeKind {
+    fn from(value: RuntimeKindArg) -> Self {
+        match value {
+            RuntimeKindArg::Crun => OciRuntimeKind::Crun,
+            RuntimeKindArg::Runc => OciRuntimeKind::Runc,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct RuntimeCheckArgs {
+    /// Explicit absolute path to an OCI runtime binary (`crun` or `runc`; never uses `$PATH`).
+    #[arg(long)]
+    runtime_bin: Option<PathBuf>,
+    /// Expected enterprise-pinned lowercase hex SHA-256 digest (`64` hex chars) of `--runtime-bin`.
+    #[arg(long, requires = "runtime_bin")]
+    runtime_sha256: Option<String>,
+    /// Expected OCI runtime engine (`crun` or `runc`).
+    #[arg(long, value_enum, requires = "runtime_bin")]
+    runtime_kind: Option<RuntimeKindArg>,
+    /// Optional private runtime state directory (`0700`, non-symlink) to inspect read-only.
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+    /// Test creating and immediately cleaning a transient child cgroup under the process cgroup.
+    #[arg(long, default_value_t = false)]
+    active_cgroup_probe: bool,
+    /// Fail with a nonzero exit code unless all host prerequisites, pinned binary, and state dir pass.
+    #[arg(long, default_value_t = false)]
+    strict: bool,
+    /// Emit structured JSON output instead of human-readable diagnostics.
+    #[arg(long, default_value_t = false)]
+    json: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -666,5 +723,115 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
             println!("{}", serde_json::to_string_pretty(&summary)?);
             Ok(())
         }
+        Commands::Runtime(cmd) => match cmd.action {
+            RuntimeSubcommand::Check(args) => run_runtime_check(args),
+        },
     }
+}
+
+fn format_cap_status(status: HostCapabilityStatus) -> &'static str {
+    match status {
+        HostCapabilityStatus::Unsupported => "UNSUPPORTED",
+        HostCapabilityStatus::Unavailable => "UNAVAILABLE",
+        HostCapabilityStatus::ConfiguredUnverified => "CONFIGURED_UNVERIFIED",
+        HostCapabilityStatus::Verified => "VERIFIED",
+    }
+}
+
+fn run_runtime_check(args: RuntimeCheckArgs) -> nsep_core::error::Result<()> {
+    let runtime_binary = args.runtime_bin.map(|path| RuntimeBinaryConfig {
+        path,
+        expected_sha256: args.runtime_sha256,
+        expected_kind: args.runtime_kind.map(Into::into),
+        version_timeout_ms: 2_000,
+    });
+    let cfg = ProbeConfig {
+        runtime_binary,
+        state_dir: args.state_dir,
+        allow_active_cgroup_probe: args.active_cgroup_probe,
+    };
+
+    let report = HostCapabilityProbe::probe(&cfg)?;
+    let kernel_ok = report.host_kernel_prerequisites_met();
+    let all_ok = report.host_prerequisites_satisfied();
+
+    if args.json {
+        let payload = serde_json::json!({
+            "host_kernel_prerequisites_met": kernel_ok,
+            "host_prerequisites_satisfied": all_ok,
+            "report": report,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!("OORT OCI Runtime Host Prerequisite Check (P2A-M1)");
+        println!("Summary: {}", report.summary_status);
+        println!(
+            "Execution Qualification Pending: {}",
+            report.execution_qualification_pending
+        );
+        println!("Host Kernel Prerequisites Met: {kernel_ok}");
+        println!("Host Prerequisites Satisfied: {all_ok}");
+        println!(
+            "Platform: {} — os={} arch={} android_or_termux={} kernel={} ({})",
+            format_cap_status(report.platform.status),
+            report.platform_evidence.os,
+            report.platform_evidence.arch,
+            report.platform_evidence.is_android_or_termux,
+            report
+                .platform_evidence
+                .kernel_release
+                .as_deref()
+                .unwrap_or("unknown"),
+            report.platform.reason
+        );
+        for cap in [
+            &report.user_namespaces,
+            &report.cgroups_v2,
+            &report.network_namespaces,
+            &report.seccomp,
+        ] {
+            println!(
+                "{}: {} — {}",
+                cap.name,
+                format_cap_status(cap.status),
+                cap.reason
+            );
+        }
+        match &report.runtime_state_dir {
+            Some(cap) => println!(
+                "runtime_state_dir: {} — {}",
+                format_cap_status(cap.status),
+                cap.reason
+            ),
+            None => println!(
+                "runtime_state_dir: CONFIGURED_UNVERIFIED — no --state-dir provided to inspect"
+            ),
+        }
+        println!(
+            "runtime_binary: {} — {}",
+            format_cap_status(report.runtime_binary.status),
+            report.runtime_binary.reason
+        );
+        println!("TOCTOU Note: {}", report.runtime_binary.toctou_note);
+    }
+
+    if report.runtime_binary.status == HostCapabilityStatus::Unavailable {
+        return Err(NsepError::RuntimeError(report.runtime_binary.reason));
+    }
+    if let Some(state_cap) = &report.runtime_state_dir {
+        if matches!(
+            state_cap.status,
+            HostCapabilityStatus::Unavailable | HostCapabilityStatus::Unsupported
+        ) {
+            return Err(NsepError::RuntimeError(state_cap.reason.clone()));
+        }
+    }
+    if args.strict && !all_ok {
+        return Err(NsepError::RuntimeError(format!(
+            "strict host prerequisite check failed: {}",
+            report.summary_status
+        )));
+    }
+
+    Ok(())
 }

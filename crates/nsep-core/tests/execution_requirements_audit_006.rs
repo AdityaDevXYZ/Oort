@@ -473,6 +473,7 @@ fn attestation_rejects_simulated_missing_stale_invalid_and_mismatched_and_accept
         requires_attestation: true,
         network_isolated: false,
         min_memory_mb: 0,
+        oci_profile: None,
     };
     let req_allow_sim_with_att = ExecutionRequirements {
         simulation_policy: SimulationPolicy::AllowSimulated,

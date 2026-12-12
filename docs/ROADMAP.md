@@ -2,7 +2,7 @@
 
 **Product:** OORT (by NECTRRA)  
 **Protocol:** Nectrra Sealed Execution Protocol (`NSEP v0.1`)  
-**Current Phase:** Phase 1 Unix Prototype Complete (`COND-005` Resolved) — Phase 2-A OCI Runtime Design Gate Established (`ADR 0003`, Pending Implementation)
+**Current Phase:** Phase 1 Unix Prototype Conditionally Approved (`COND-005` Resolved) — Phase 2-A In Progress (`P2A-M1` Host Probe & `nsep-exec-req/v3` Complete; OCI Execution Pending)
 
 ---
 
@@ -38,7 +38,7 @@ flowchart LR
 ## Phase 2: Real Container Runtime, AEAD Sealing & Compliance Engine (`v0.2`) *(In Architecture Design / Next Implementation)*
 - **Objective:** Replace the local demo runner with rootless OCI workload isolation (`Phase 2-A`), add AEAD payload layer encryption/DEK wrapping (`Phase 2-B`), integrate SBOM/provenance (`Phase 2-C`), and enforce Policy-as-Code (`Phase 2-D`).
 - **Key Workstreams:**
-  - **Phase 2-A (OCI Runtime Adapter — Design Gate Established):** Direct rootless OCI execution via `crun` (primary) / `runc` (compatible) per [ADR 0003](ADR/0003-oci-runtime-integration.md) and [`docs/PHASE_2/OCI_RUNTIME_ARCHITECTURE.md`](PHASE_2/OCI_RUNTIME_ARCHITECTURE.md) with read-only `rootfs`, private namespaces, cgroup v2 (`cpu`/`memory`/`pids`), `no_new_privileges`, explicit `seccomp` allowlist, host capability qualification, and `PendingExecutionTx` orphan reaping (`P2A-M1..M7`, pending implementation).
+  - **Phase 2-A (OCI Runtime Adapter — `P2A-M1` Complete, `P2A-M2`..`P2A-M7` Pending):** Direct rootless OCI execution via `crun` (primary) / `runc` (compatible) per [ADR 0003](ADR/0003-oci-runtime-integration.md) and [`docs/PHASE_2/OCI_RUNTIME_ARCHITECTURE.md`](PHASE_2/OCI_RUNTIME_ARCHITECTURE.md). `P2A-M1` (`HostCapabilityProbe`, pin-first `RuntimeBinaryVerifier`, `nsep-exec-req/v3` `OciExecutionProfile`, and `oort-cp runtime check`) is implemented; `OciBundleBuilder`, `OciEngineDriver`, `PreStartVerifier`, `PendingExecutionTx`, and Linux behavioral OCI qualification (`P2A-M2`..`P2A-M7`) remain pending.
   - **Phase 2-B (AEAD Sealing):** Streaming AEAD layer encryption (`AES-256-GCM` / `ChaCha20-Poly1305`) and policy-gated DEK wrapping (`RR-011`).
   - **Phase 2-C / 2-D (Supply Chain & Compliance Engine):** SPDX 2.3/3.0 / CycloneDX SBOM & in-toto SLSA provenance verification, Policy-as-Code Compliance Engine (OPA/Cedar), re-import approval merging (`RR-009`), multi-target `cargo vendor`, and direct `cbor4ii` evaluation (`RR-010`).
 - **Exit Gate:** Unmodified containerized AI inference demo runs in network-isolated OCI runtime under NSEP dual-authority and produces signed assurance bundles.

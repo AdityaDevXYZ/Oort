@@ -741,6 +741,13 @@ pub fn validate_runtime_capabilities_for_requirements(
     validate_non_empty_identifier("runtime_id", &caps.runtime_id)?;
     req.validate(None)?;
 
+    if req.oci_profile.is_some() && caps.simulation == RuntimeSimulationKind::Simulated {
+        return Err(NsepError::RuntimeError(format!(
+            "simulated runtime `{}` cannot satisfy v3 `oci_profile` isolation and resource constraints",
+            caps.runtime_id
+        )));
+    }
+
     match (req.simulation_policy, caps.simulation) {
         (SimulationPolicy::ProhibitSimulated, RuntimeSimulationKind::Simulated) => {
             return Err(NsepError::RuntimeError(format!(

@@ -18,12 +18,11 @@ flowchart LR
 
 ---
 
-### `P2A-M1` — Runtime Discovery, Binary Verification & Host Capability Probe
-- **Objective:** Implement `HostCapabilityProbe`, `HostCapabilityReport` (`Unsupported` / `Unavailable` / `ConfiguredUnverified` / `Verified`), and `RuntimeBinaryVerifier` (no `$PATH` resolution, `O_NOFOLLOW`, safe perms, version parsing, optional SHA-256 binary digest pin), plus `OciExecutionProfile` / `nsep-exec-req/v3` additive schema types (retaining `nsep-exec-req/v2` compatibility).
-- **Files / Modules Expected to Change:** `crates/nsep-core/src/manifest.rs`, `crates/nsep-core/src/providers.rs`, `crates/nsep-core/src/oci_runtime/probe.rs` (new), `crates/nsep-core/src/lib.rs`, `crates/oort-cp/src/main.rs` (`oort-cp runtime check` diagnostic subcommand).
-- **Prerequisites:** Phase 1 `COND-005` baseline + `ADR 0003` design sign-off.
-- **Acceptance Criteria:** Termux/non-Linux cleanly reports `Unsupported` with zero panics; missing controllers (`memory`, `cpu`, `pids`), cgroup v1, missing userns, or bad binary perms cleanly fail capability checks with explicit diagnostic reasons.
-- **Security Tests:** Unit tests for capability lattice (`Unsupported`/`Unavailable` never promoted to `Verified`), weak runtime binary perms (`0o777`), symlinked binary rejection, and `nsep-exec-req/v2` vs `v3` validation/overflow bounds.
+### `P2A-M1` — Runtime Discovery, Binary Verification & Host Capability Probe *(IMPLEMENTED)*
+- **Status:** **IMPLEMENTED** (`HostCapabilityProbe`, `HostCapabilityReport`, `RuntimeBinaryVerifier`, `OciExecutionProfile` / `nsep-exec-req/v3`, `oort-cp runtime check`). Execution qualification remains pending until `P2A-M2`..`P2A-M5`.
+- **Objective:** Implement `HostCapabilityProbe`, `HostCapabilityReport` (`Unsupported` / `Unavailable` / `ConfiguredUnverified` / `Verified`), and pin-first `RuntimeBinaryVerifier` (no `$PATH` resolution, `O_NOFOLLOW`, safe perms, version parsing, enterprise-pinned SHA-256 gate before execution), plus `OciExecutionProfile` / `nsep-exec-req/v3` additive schema types (retaining byte-for-byte `nsep-exec-req/v2` compatibility and blocking `SimulatedWorkloadRuntime` from accepting `v3` `oci_profile` manifests).
+- **Implemented Files:** [`crates/nsep-core/src/manifest.rs`](file:///data/data/com.termux/files/home/crates/nsep-core/src/manifest.rs), [`crates/nsep-core/src/providers.rs`](file:///data/data/com.termux/files/home/crates/nsep-core/src/providers.rs), [`crates/nsep-core/src/oci_runtime/mod.rs`](file:///data/data/com.termux/files/home/crates/nsep-core/src/oci_runtime/mod.rs), [`crates/nsep-core/src/oci_runtime/probe.rs`](file:///data/data/com.termux/files/home/crates/nsep-core/src/oci_runtime/probe.rs), [`crates/nsep-core/src/lib.rs`](file:///data/data/com.termux/files/home/crates/nsep-core/src/lib.rs), [`crates/oort-cp/src/main.rs`](file:///data/data/com.termux/files/home/crates/oort-cp/src/main.rs).
+- **Verified Tests:** `manifest::tests` (incl. byte-identical pre-edit v2 canonical CBOR fixture & strict v2/v3 wire deserialization), `oci_runtime::probe::tests`, [`crates/nsep-core/tests/oci_runtime_probe_p2a_m1.rs`](file:///data/data/com.termux/files/home/crates/nsep-core/tests/oci_runtime_probe_p2a_m1.rs), and `cli_runtime_check_reports_honestly_and_fails_closed_on_invalid_inputs` in [`crates/oort-cp/tests/cli_e2e.rs`](file:///data/data/com.termux/files/home/crates/oort-cp/tests/cli_e2e.rs).
 - **Failure Conditions:** Any silent downgrade (`Unavailable` treated as ready) or use of unsafe Rust (`#![forbid(unsafe_code)]` must hold).
 - **Rollback Strategy:** Module sits isolated behind a `runtime` capability provider; revert commits without altering Phase 1 capsule/metering storage formats.
 
@@ -64,7 +63,7 @@ flowchart LR
 - **Rollback Strategy:** Test-only milestone.
 
 ### `P2A-M6` — CLI Runtime Integration & Control-Plane Operational Commands
-- **Objective:** Wire `OciRuntimeAdapter` into `oort-cp deploy` and `oort-cp update` (selectable via `--runtime oci` / default enclave runtime config while retaining `--runtime simulated` explicitly gated by `SimulationPolicy`), add `oort-cp runtime check` (prints `HostCapabilityReport`) and `oort-cp runtime cleanup` (runs `recover` + orphan reaper), and evaluate/implement narrowed `L1` lock release during long `Running` monitor windows only if `PendingExecutionTx` contention tests pass cleanly.
+- **Objective:** Wire `OciRuntimeAdapter` into `oort-cp deploy` and `oort-cp update` (selectable via `--runtime oci` / default enclave runtime config while retaining `--runtime simulated` explicitly gated by `SimulationPolicy`), add `oort-cp runtime cleanup` (complementing `oort-cp runtime check` from `P2A-M1` by running `recover` + orphan reaper), and evaluate/implement narrowed `L1` lock release during long `Running` monitor windows only if `PendingExecutionTx` contention tests pass cleanly.
 - **Files / Modules Expected to Change:** `crates/oort-cp/src/main.rs`, `crates/oort-cp/tests/cli_e2e.rs`, `crates/nsep-core/src/control_plane.rs`.
 - **Prerequisites:** `P2A-M5`.
 - **Acceptance Criteria:** `oort-cp deploy` refuses `SimulationPolicy::ProhibitSimulated` unless runtime passes full verified OCI qualification; `cli_e2e.rs` passes both mocked & Linux OCI end-to-end runs.
