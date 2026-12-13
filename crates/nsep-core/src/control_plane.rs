@@ -4647,9 +4647,7 @@ mod oci_adapter_tests {
                   echo 'stopped' > \"$cdir/status\"\n\
                   exit 7\n\
                 elif [ \"$mode\" = \"sleep\" ]; then\n\
-                  sleep 15\n\
-                  echo 'stopped' > \"$cdir/status\"\n\
-                  exit 0\n\
+                  exec sleep 15\n\
                 else\n\
                   echo 'oci hello ok'\n\
                   echo 'stopped' > \"$cdir/status\"\n\
@@ -5145,7 +5143,7 @@ mod oci_adapter_tests {
         // Spawn a live orphaned sleeper representing a crashed container in `Running`.
         let mut sleeper = std::process::Command::new(detect_posix_shell())
             .arg("-c")
-            .arg("sleep 30")
+            .arg("exec sleep 30")
             .spawn()
             .unwrap();
         let orphan_pid = sleeper.id();

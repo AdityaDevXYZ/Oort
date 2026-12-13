@@ -1823,19 +1823,35 @@ impl WorkloadRuntime for SimulatedWorkloadRuntime {
                 .is_some_and(|e| e == "exe" || e == "bat" || e == "cmd");
 
             if is_executable {
-                let output = Command::new(&target)
-                    .current_dir(&spec.staging_dir)
-                    .env_clear()
-                    .env("OORT_SIMULATED_RUNTIME", "1")
-                    .env("OORT_APP_ID", &spec.application_id)
-                    .env("OORT_APP_VERSION", &spec.application_version)
-                    .env("OORT_CAPSULE_DIGEST", &spec.capsule_digest)
-                    .output()
-                    .map_err(|e| {
-                        NsepError::RuntimeError(format!(
-                            "failed to execute demonstration entrypoint `{entrypoint}`: {e}"
-                        ))
-                    })?;
+                // Retry briefly only on POSIX `ETXTBSY` (`ExecutableFileBusy`), which can occur
+                // when concurrent threads within a multi-threaded test runner `fork()` while a
+                // newly staged script FD is closing before `execve()`.
+                let mut attempts = 0u8;
+                let output = loop {
+                    match Command::new(&target)
+                        .current_dir(&spec.staging_dir)
+                        .env_clear()
+                        .env("OORT_SIMULATED_RUNTIME", "1")
+                        .env("OORT_APP_ID", &spec.application_id)
+                        .env("OORT_APP_VERSION", &spec.application_version)
+                        .env("OORT_CAPSULE_DIGEST", &spec.capsule_digest)
+                        .output()
+                    {
+                        Ok(out) => break out,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                                && attempts < 10 =>
+                        {
+                            attempts += 1;
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(e) => {
+                            return Err(NsepError::RuntimeError(format!(
+                                "failed to execute demonstration entrypoint `{entrypoint}`: {e}"
+                            )));
+                        }
+                    }
+                };
                 let code = output.status.code().unwrap_or(-1);
                 let out = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 if code != 0 {
