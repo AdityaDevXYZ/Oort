@@ -15,6 +15,7 @@
 4. [Threat & Attack-Surface Analysis](file:///data/data/com.termux/files/home/docs/PHASE_2/THREAT_AND_ATTACK_SURFACE.md)
 5. [Runtime Verification & Acceptance-Test Plan](file:///data/data/com.termux/files/home/docs/PHASE_2/VERIFICATION_AND_TEST_PLAN.md)
 6. [Phased Implementation Milestones (`P2A-M1`..`P2A-M7`)](file:///data/data/com.termux/files/home/docs/PHASE_2/IMPLEMENTATION_MILESTONES.md)
+7. [Rootless Linux Qualification Environment Specification](file:///data/data/com.termux/files/home/docs/PHASE_2/ROOTLESS_LINUX_QUALIFICATION_ENVIRONMENT.md)
 
 ---
 

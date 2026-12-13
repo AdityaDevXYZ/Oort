@@ -2,7 +2,7 @@
 
 **Organization:** NECTRRA  
 **Protocol:** Nectrra Sealed Execution Protocol (NSEP v0.1)  
-**Phase:** Phase 1 Unix Prototype Conditionally Approved (`v0.1.0`) | Phase 2-A Direct Rootless OCI Runtime Substantially Complete (`P2A-M1`..`M4`, `M6` Implemented; `P2A-M5` Real Linux Qualification Blocked)
+**Phase:** Phase 1 Unix Prototype Conditionally Approved (`v0.1.0`) | Phase 2-A Decision: `PHASE 2-A IMPLEMENTATION COMPLETE — LINUX QUALIFICATION BLOCKED` (`P2A-M1`..`M4`, `M6` Implemented + Tier 1/2 Verified; `P2A-M5` Real Linux Qualification Blocked)
 
 > [!IMPORTANT]
 > **Current Status — Not Yet Certified for Production (`SIMULATED HARDWARE ROOTS / LINUX OCI QUALIFICATION PENDING`):**  
@@ -36,6 +36,7 @@ OORT separates **Vendor**, **Enterprise**, and **NECTRRA** trust domains so that
 | [ADR 0003: OCI Runtime Integration](docs/ADR/0003-oci-runtime-integration.md) | Phase 2-A direct rootless OCI engine selection (`crun` primary / `runc` compat) |
 | [Security Assurance Closure (Phase 1)](docs/SECURITY_ASSURANCE/PHASE_1_3_B_CONSOLIDATED_CLOSURE.md) | Phase 1.3-B consolidated security remediation, exit criteria, and residual risk status |
 | [Phase 2-A Exit & Linux Qual Gate](docs/SECURITY_ASSURANCE/PHASE_2_A_EXIT_CRITERIA.md) | Phase 2-A milestone verification ledger and Tier 3 Linux qualification status |
+| [Rootless Linux Qual Host Spec](docs/PHASE_2/ROOTLESS_LINUX_QUALIFICATION_ENVIRONMENT.md) | Reproducible Linux VM setup & self-hosted runner spec for Tier 3 `T-OCI-01`..`16` |
 
 ---
 

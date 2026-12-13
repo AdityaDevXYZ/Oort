@@ -1,0 +1,103 @@
+name: OORT Dedicated Rootless Linux OCI Qualification (P2A-M5)
+
+# Manually dispatched ONLY against an ephemeral, dedicated self-hosted Linux qualification VM.
+# Never executes on pull requests, forks, or unrelated branches, and exposes zero secrets.
+on:
+  workflow_dispatch:
+    inputs:
+      crun_path:
+        description: "Explicit absolute path to root-owned pinned crun binary"
+        required: true
+        default: "/usr/bin/crun"
+        type: string
+      crun_sha256:
+        description: "Expected lowercase SHA-256 hex digest (64 chars) pinned for crun"
+        required: true
+        type: string
+      runc_path:
+        description: "Optional explicit absolute path to root-owned runc binary for T-OCI-15"
+        required: false
+        default: ""
+        type: string
+      runc_sha256:
+        description: "Optional lowercase SHA-256 hex digest pinned for runc"
+        required: false
+        default: ""
+        type: string
+      cgroup_manager:
+        description: "Rootless OCI cgroup manager mode"
+        required: true
+        default: "systemd"
+        type: choice
+        options:
+          - systemd
+          - auto
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rootless-oci-qualification:
+    name: Real Linux Rootless Kernel Qualification (T-OCI-01..16)
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, linux, x64, oort-oci-rootless]
+    steps:
+      - name: Verify non-root execution identity and strict input format
+        run: |
+          set -euo pipefail
+          if [ "$(id -u)" -eq 0 ]; then
+            echo "::error::Qualification job refuses execution as UID 0; rootless dedicated runner user required."
+            exit 1
+          fi
+          printf '%s' "${{ inputs.crun_sha256 }}" | grep -Eq '^[0-9a-f]{64}$'
+          if [ -n "${{ inputs.runc_path }}" ]; then
+            printf '%s' "${{ inputs.runc_sha256 }}" | grep -Eq '^[0-9a-f]{64}$'
+          fi
+
+      - name: Checkout repository (read-only, no persisted credentials)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Ensure fail-closed host capability prerequisites and pinned crun binary
+        run: |
+          set -euo pipefail
+          STATE_DIR="$(mktemp -d)"
+          chmod 700 "$STATE_DIR"
+          trap 'rm -rf "$STATE_DIR"' EXIT
+
+          cargo run --locked -p oort-cp -- runtime check \
+            --runtime-bin "${{ inputs.crun_path }}" \
+            --runtime-sha256 "${{ inputs.crun_sha256 }}" \
+            --runtime-kind crun \
+            --state-dir "$STATE_DIR" \
+            --active-cgroup-probe \
+            --strict \
+            --json | tee /tmp/oort_qual_host_probe.json
+
+      - name: Execute Tier 3 Behavioral Kernel Qualification (T-OCI-01..16)
+        env:
+          OORT_OCI_QUAL_CRUN_BIN: ${{ inputs.crun_path }}
+          OORT_OCI_QUAL_CRUN_SHA256: ${{ inputs.crun_sha256 }}
+          OORT_OCI_QUAL_CGROUP_MANAGER: ${{ inputs.cgroup_manager }}
+          OORT_OCI_QUAL_RUNC_BIN: ${{ inputs.runc_path }}
+          OORT_OCI_QUAL_RUNC_SHA256: ${{ inputs.runc_sha256 }}
+        run: |
+          set -euo pipefail
+          cargo test -p nsep-core \
+            --test oci_linux_qualification_p2a_m5 \
+            --locked -- --ignored --nocapture
+
+          echo "================================================================"
+          echo "QUALIFICATION SUCCESSFULLY COMPLETED (T-OCI-01..16 VERIFIED)"
+          echo "================================================================"
+          {
+            echo "## QUALIFICATION SUCCESSFULLY COMPLETED"
+            echo ""
+            echo "- Runner: \`${RUNNER_NAME}\` (\`$(uname -sr)\`, \`$(uname -m)\`)"
+            echo "- Runtime (\`crun\`): \`${{ inputs.crun_path }}\` (pinned SHA-256: \`${{ inputs.crun_sha256 }}\`)"
+            echo "- Behavioral Tier 3 suite: \`oci_linux_qualification_p2a_m5\` PASSED"
+          } >> "$GITHUB_STEP_SUMMARY"

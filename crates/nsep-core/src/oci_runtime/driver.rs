@@ -740,6 +740,11 @@ impl OciEngineDriver {
             }
         };
 
+        #[cfg(target_os = "linux")]
+        let pidfd = rustix::process::Pid::from_raw(container_pid as i32).and_then(|p| {
+            rustix::process::pidfd_open(p, rustix::process::PidfdFlags::empty()).ok()
+        });
+
         let start_ticks = read_proc_stat_start_ticks(&sys.proc_root, container_pid).unwrap_or(0);
         tx.container_pid = Some(container_pid);
         tx.container_start_time_ticks = if start_ticks > 0 {
@@ -748,11 +753,6 @@ impl OciEngineDriver {
             None
         };
         tx.transition_and_persist(lock, enclave_dir, ExecutionTxPhase::Created)?;
-
-        #[cfg(target_os = "linux")]
-        let pidfd = rustix::process::Pid::from_raw(container_pid as i32).and_then(|p| {
-            rustix::process::pidfd_open(p, rustix::process::PidfdFlags::empty()).ok()
-        });
 
         let prestart_evidence = if !skip_live_kernel_prestart_for_mock {
             match PreStartVerifier::verify_created_container(
@@ -858,9 +858,24 @@ impl OciEngineDriver {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut start_child = start_cmd
-            .spawn()
-            .map_err(|e| NsepError::RuntimeError(format!("failed spawning `oci start`: {e}")))?;
+        let mut start_child = match start_cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = cleanup_failed_create(
+                    lock,
+                    enclave_dir,
+                    config,
+                    runtime_kind,
+                    cgroup_mgr,
+                    tx,
+                    bundle.bundle_dir(),
+                    &pid_file,
+                );
+                return Err(NsepError::RuntimeError(format!(
+                    "failed spawning `oci start`: {e}"
+                )));
+            }
+        };
         let start_status = wait_child_bounded(&mut start_child, create_ctrl_timeout);
         if let Err(err) = start_status {
             let _ = oci_kill(
@@ -878,6 +893,8 @@ impl OciEngineDriver {
                 &tx.container_id,
                 cgroup_mgr,
             );
+            let _ = remove_regular_file_nofollow(&pid_file);
+            let _ = cleanup_bundle_dir_path(bundle.bundle_dir());
             let _ =
                 tx.transition_and_persist(lock, enclave_dir, ExecutionTxPhase::CompletionUnknown);
             return Err(err);
@@ -1425,9 +1442,12 @@ fn wait_or_timeout_container(
                     "KILL",
                     cgroup_mgr,
                 );
-                thread::sleep(Duration::from_millis(50));
-                if let Ok(Some(_)) = waitpid(Some(pid), WaitOptions::NOHANG) {
-                    return Ok(ContainerCompletionStatus::KilledByTimeout { signal: 9 });
+                let reap_deadline = Instant::now() + Duration::from_millis(500);
+                while Instant::now() < reap_deadline {
+                    match waitpid(Some(pid), WaitOptions::NOHANG) {
+                        Ok(Some(_)) | Err(rustix::io::Errno::CHILD) => break,
+                        Ok(None) | Err(_) => thread::sleep(Duration::from_millis(15)),
+                    }
                 }
                 return Ok(ContainerCompletionStatus::KilledByTimeout { signal: 9 });
             }
@@ -1930,5 +1950,65 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn build_oci_cmd_formats_crun_and_runc_cgroup_flags_cleanly() {
+        let cmd_crun_sys = build_oci_cmd(
+            Path::new("/usr/bin/crun"),
+            OciRuntimeKind::Crun,
+            Path::new("/tmp/state"),
+            OciCgroupManager::Systemd,
+        );
+        let args_crun_sys: Vec<String> = cmd_crun_sys
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args_crun_sys,
+            vec!["--root", "/tmp/state", "--cgroup-manager=systemd"]
+        );
+
+        let cmd_crun_cg = build_oci_cmd(
+            Path::new("/usr/bin/crun"),
+            OciRuntimeKind::Crun,
+            Path::new("/tmp/state"),
+            OciCgroupManager::Cgroupfs,
+        );
+        let args_crun_cg: Vec<String> = cmd_crun_cg
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args_crun_cg,
+            vec!["--root", "/tmp/state", "--cgroup-manager=cgroupfs"]
+        );
+
+        let cmd_runc_sys = build_oci_cmd(
+            Path::new("/usr/bin/runc"),
+            OciRuntimeKind::Runc,
+            Path::new("/tmp/state"),
+            OciCgroupManager::Systemd,
+        );
+        let args_runc_sys: Vec<String> = cmd_runc_sys
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args_runc_sys,
+            vec!["--root", "/tmp/state", "--systemd-cgroup"]
+        );
+
+        let cmd_runc_cg = build_oci_cmd(
+            Path::new("/usr/bin/runc"),
+            OciRuntimeKind::Runc,
+            Path::new("/tmp/state"),
+            OciCgroupManager::Cgroupfs,
+        );
+        let args_runc_cg: Vec<String> = cmd_runc_cg
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args_runc_cg, vec!["--root", "/tmp/state"]);
     }
 }

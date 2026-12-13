@@ -304,7 +304,11 @@ impl HostProbeEnvironment {
 
         let systemd_user_session_present = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
-            .is_some_and(|dir| dir.join("systemd").join("private").exists());
+            .is_some_and(|dir| {
+                dir.join("systemd").join("private").exists()
+                    && (std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
+                        || dir.join("bus").exists())
+            });
 
         Self {
             os: std::env::consts::OS.to_string(),

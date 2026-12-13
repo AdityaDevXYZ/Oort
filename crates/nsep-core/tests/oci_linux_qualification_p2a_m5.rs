@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
@@ -27,6 +28,7 @@ use nsep_core::manifest::{
     ExecutionRequirements, OciExecutionProfile, SeccompProfile, SimulationPolicy,
     EXECUTION_REQUIREMENTS_SCHEMA_VERSION_V3,
 };
+use nsep_core::metering::UsageLedger;
 use nsep_core::oci_runtime::bundle::{
     ApprovedReadOnlyMount, OciCapabilities, OciConfig, OciCpuResources, OciIdMapping,
     OciLinuxResources, OciLinuxSpec, OciMemoryResources, OciMount, OciNamespace, OciPidsResources,
@@ -304,7 +306,6 @@ fn t_oci_public_contract_v3_fail_closed_host_adapter_and_strict_spec_guards() {
     };
     valid_cfg.validate_strict(&ctx).unwrap();
 
-    // Mutate swap / netns / capability / annotation -> all fail closed!
     let mut bad_swap = valid_cfg.clone();
     bad_swap.linux.resources.memory.swap += 1;
     assert!(bad_swap.validate_strict(&ctx).is_err());
@@ -335,12 +336,13 @@ fn t_oci_public_contract_v3_fail_closed_host_adapter_and_strict_spec_guards() {
 // Tier 3 Real Linux Kernel Behavioral Qualification (`T-OCI-01`..`T-OCI-16`)
 // ---------------------------------------------------------------------------
 
-const STATIC_PROBE_C: &str = r#"
+const STATIC_PROBE_C: &str = r##"
 #define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
-#include <arpa/inet.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -350,6 +352,7 @@ const STATIC_PROBE_C: &str = r#"
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static int check_status_kv(const char *key, const char *expected) {
@@ -372,6 +375,12 @@ static int check_status_kv(const char *key, const char *expected) {
     return found;
 }
 
+static uint64_t clock_ms(clockid_t clk) {
+    struct timespec ts;
+    if (clock_gettime(clk, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : getenv("OORT_PROBE_MODE");
     if (!mode) mode = "rofs";
@@ -385,10 +394,35 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(mode, "tmpfs-bounds") == 0) {
+        const char *canary_path = argc > 2 ? argv[2] : "/tmp/oort-host-canary-absent";
+        if (access(canary_path, F_OK) == 0) {
+            fprintf(stderr, "host canary `%s` leaked into container\n", canary_path);
+            return 19;
+        }
+        if (access("/etc/passwd", F_OK) == 0) {
+            fprintf(stderr, "host /etc/passwd unexpectedly visible\n");
+            return 24;
+        }
+
         int fd = open("/tmp/ok.dat", O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (fd < 0) { perror("open /tmp/ok.dat"); return 20; }
         if (write(fd, "ok", 2) != 2) { close(fd); return 21; }
         close(fd);
+
+        // Verify /tmp enforces noexec (`noexec` mount flag).
+        int ex = open("/tmp/try_exec", O_WRONLY | O_CREAT | O_TRUNC, 0700);
+        if (ex >= 0) {
+            const char *sh = "#!/bin/sh\n";
+            (void)write(ex, sh, strlen(sh));
+            close(ex);
+            char *eargv[] = { "/tmp/try_exec", NULL };
+            execve("/tmp/try_exec", eargv, NULL);
+            if (errno != EACCES && errno != ENOENT) {
+                perror("unexpected exec error on noexec /tmp");
+                return 26;
+            }
+            unlink("/tmp/try_exec");
+        }
 
         int big = open("/tmp/big.dat", O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (big < 0) { perror("open /tmp/big.dat"); return 22; }
@@ -404,15 +438,11 @@ int main(int argc, char **argv) {
         unlink("/tmp/big.dat");
         if (!hit_enospc) { fprintf(stderr, "tmpfs exceeded bound without ENOSPC\n"); return 23; }
 
-        if (access("/etc/passwd", F_OK) == 0) {
-            fprintf(stderr, "host /etc/passwd unexpectedly visible\n");
-            return 24;
-        }
         if (symlink("/etc/passwd", "/tmp/host_link") == 0) {
             int lfd = open("/tmp/host_link", O_RDONLY);
             if (lfd >= 0) { close(lfd); return 25; }
         }
-        printf("TMPFS_OK\n");
+        printf("HOST_ISO_AND_TMPFS_OK\n");
         return 0;
     }
 
@@ -425,6 +455,7 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(mode, "net-iso") == 0) {
+        int loopback_port = argc > 2 ? atoi(argv[2]) : 80;
         FILE *nd = fopen("/proc/self/net/dev", "r");
         if (!nd) { perror("net/dev"); return 40; }
         char line[512];
@@ -440,19 +471,36 @@ int main(int argc, char **argv) {
         fclose(nd);
         if (bad_iface) return 41;
 
-        int s = socket(AF_INET, SOCK_STREAM, 0);
-        if (s >= 0) {
+        // Test outbound external connect.
+        int s1 = socket(AF_INET, SOCK_STREAM, 0);
+        if (s1 >= 0) {
             struct sockaddr_in addr;
             memset(&addr, 0, sizeof(addr));
             addr.sin_family = AF_INET;
             addr.sin_port = htons(80);
             inet_pton(AF_INET, "1.1.1.1", &addr.sin_addr);
-            if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
-                close(s);
-                fprintf(stderr, "outbound connect succeeded unexpectedly\n");
+            if (connect(s1, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+                close(s1);
+                fprintf(stderr, "outbound external connect unexpectedly succeeded\n");
                 return 42;
             }
-            close(s);
+            close(s1);
+        }
+
+        // Test host-loopback canary listener connect (must be isolated in private netns).
+        int s2 = socket(AF_INET, SOCK_STREAM, 0);
+        if (s2 >= 0) {
+            struct sockaddr_in laddr;
+            memset(&laddr, 0, sizeof(laddr));
+            laddr.sin_family = AF_INET;
+            laddr.sin_port = htons((uint16_t)loopback_port);
+            inet_pton(AF_INET, "127.0.0.1", &laddr.sin_addr);
+            if (connect(s2, (struct sockaddr *)&laddr, sizeof(laddr)) == 0) {
+                close(s2);
+                fprintf(stderr, "host loopback canary connect unexpectedly succeeded!\n");
+                return 43;
+            }
+            close(s2);
         }
         printf("NET_OK\n");
         return 0;
@@ -470,9 +518,16 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(mode, "cpu-burn") == 0) {
+        uint64_t wall0 = clock_ms(CLOCK_MONOTONIC);
+        uint64_t cpu0 = clock_ms(CLOCK_PROCESS_CPUTIME_ID);
         volatile uint64_t acc = 0;
-        for (uint64_t i = 0; i < 400000000ULL; i++) acc += (i ^ (acc >> 3));
-        printf("CPU_OK:%llu\n", (unsigned long long)acc);
+        while ((clock_ms(CLOCK_PROCESS_CPUTIME_ID) - cpu0) < 150ULL) {
+            for (uint64_t i = 0; i < 1000000ULL; i++) acc += (i ^ (acc >> 3));
+        }
+        uint64_t wall_ms = clock_ms(CLOCK_MONOTONIC) - wall0;
+        uint64_t cpu_ms = clock_ms(CLOCK_PROCESS_CPUTIME_ID) - cpu0;
+        printf("CPU_OK:wall_ms=%llu:cpu_ms=%llu:acc=%llu\n",
+               (unsigned long long)wall_ms, (unsigned long long)cpu_ms, (unsigned long long)acc);
         return 0;
     }
 
@@ -517,6 +572,26 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (strcmp(mode, "fd-hygiene") == 0) {
+        DIR *d = opendir("/proc/self/fd");
+        if (!d) { perror("opendir /proc/self/fd"); return 80; }
+        int dir_fd = dirfd(d);
+        int extra_fds = 0;
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            int fdnum = atoi(de->d_name);
+            if (fdnum > 2 && fdnum != dir_fd) {
+                fprintf(stderr, "leaked unexpected host FD %d into container!\n", fdnum);
+                extra_fds++;
+            }
+        }
+        closedir(d);
+        if (extra_fds > 0) return 81;
+        printf("FD_HYGIENE_OK\n");
+        return 0;
+    }
+
     if (strcmp(mode, "flood") == 0) {
         char buf[65536];
         memset(buf, 'A', sizeof(buf) - 1);
@@ -539,7 +614,7 @@ int main(int argc, char **argv) {
 
     return 99;
 }
-"#;
+"##;
 
 fn compile_static_probe_once() -> PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
@@ -567,7 +642,7 @@ fn compile_static_probe_once() -> PathBuf {
             .expect("invoke static C compiler");
         assert!(
             out.status.success(),
-            "failed to compile static Linux probe with `{compiler} -static`: {}",
+            "failed to compile static Linux probe with `{compiler} -static` (install libc6-dev/static libc): {}",
             String::from_utf8_lossy(&out.stderr)
         );
         bin_path
@@ -657,7 +732,7 @@ fn real_linux_oci_behavioral_qualification_t_oci_01_to_16() {
     }
 
     let mut next_seq = 1u64;
-    let mut run_probe = |mode: &str,
+    let mut run_probe = |args: &[&str],
                          mut profile: OciExecutionProfile,
                          max_out: usize|
      -> Result<
@@ -666,6 +741,7 @@ fn real_linux_oci_behavioral_qualification_t_oci_01_to_16() {
     > {
         let seq = next_seq;
         next_seq += 1;
+        let mode = args[0];
         let tag = format!("p{seq}-{mode}");
         let src = root.join(format!("src-{tag}"));
         fs::create_dir_all(&src).unwrap();
@@ -706,7 +782,7 @@ fn real_linux_oci_behavioral_qualification_t_oci_01_to_16() {
         let mut run_cfg = OciRuntimeAdapterConfig::new(enclave_dir.clone(), crun_cfg.clone());
         run_cfg.cgroup_manager = cgroup_manager;
         run_cfg.max_output_bytes = max_out;
-        run_cfg.workload_args = vec![mode.to_string()];
+        run_cfg.workload_args = args.iter().map(|s| (*s).to_string()).collect();
         let adapter = OciRuntimeAdapter::new(run_cfg).unwrap();
         deploy_for_local_enclave(
             &sum.capsule_digest,
@@ -717,69 +793,142 @@ fn real_linux_oci_behavioral_qualification_t_oci_01_to_16() {
         )
     };
 
-    // T-OCI-01 + T-OCI-12: RO rootfs (`EROFS`) & PreStartVerifier evidence populated.
+    // T-OCI-01 + T-OCI-03 + T-OCI-12: RO rootfs (`EROFS`), PreStartVerifier evidence, `"runs"` metering.
     let mut p_ro = OciExecutionProfile::baseline_default();
     p_ro.max_memory_mb = 32;
     p_ro.writable_tmpfs_mb = 4;
-    let dep_ro = run_probe("rofs", p_ro.clone(), 65_536).expect("T-OCI-01 rofs");
+    let dep_ro = run_probe(&["rofs"], p_ro.clone(), 65_536).expect("T-OCI-01/03 rofs");
     assert!(dep_ro.execution.stdout.contains("EROFS_OK"));
+    assert_eq!(dep_ro.usage_event.unit_kind, "runs");
     let pre = dep_ro.oci_outcome.unwrap().prestart_evidence;
     assert!(pre.rootfs_readonly_verified);
     assert!(pre.uid_map_verified && pre.gid_map_verified);
     assert!(pre.isolated_namespaces.contains(&"net".to_string()));
 
-    // T-OCI-02 + T-OCI-03: /tmp tmpfs ENOSPC ceiling + host isolation.
-    let dep_tmp = run_probe("tmpfs-bounds", p_ro.clone(), 65_536).expect("T-OCI-02/03 tmpfs");
-    assert!(dep_tmp.execution.stdout.contains("TMPFS_OK"));
+    // T-OCI-02: Host filesystem isolation with real host canary + `/tmp` bounded `noexec` tmpfs (`ENOSPC`).
+    let host_canary = std::env::temp_dir().join("oort-p2am5-host-canary.txt");
+    fs::write(&host_canary, b"TOP_SECRET_HOST_CANARY").unwrap();
+    let dep_tmp = run_probe(
+        &["tmpfs-bounds", host_canary.to_str().unwrap()],
+        p_ro.clone(),
+        65_536,
+    )
+    .expect("T-OCI-02/03 host isolation + tmpfs");
+    let _ = fs::remove_file(&host_canary);
+    assert!(dep_tmp.execution.stdout.contains("HOST_ISO_AND_TMPFS_OK"));
 
-    // T-OCI-05: NoNewPrivs: 1, CapEff: 0, Seccomp: 2 inside real container.
-    let dep_caps = run_probe("identity-caps", p_ro.clone(), 65_536).expect("T-OCI-05 caps");
-    assert!(dep_caps.execution.stdout.contains("CAPS_OK"));
+    // T-OCI-04: Traversal / symlink injection inside source dir rejected before bundle/container spawn.
+    #[cfg(unix)]
+    {
+        let sym_src = root.join("src-sym");
+        fs::create_dir_all(&sym_src).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", sym_src.join("leak")).unwrap();
+        assert!(pack_capsule(
+            &PackRequest {
+                source_dir: sym_src,
+                output_dir: root.join("cap-sym"),
+                application_id: "qual-sym".to_string(),
+                vendor_id: "vendor-qual".to_string(),
+                application_version: "1.0.0".to_string(),
+                release_sequence: 1,
+                execution_requirements: ExecutionRequirements {
+                    schema_version: EXECUTION_REQUIREMENTS_SCHEMA_VERSION_V3.to_string(),
+                    entrypoint: Some("leak".to_string()),
+                    simulation_policy: SimulationPolicy::ProhibitSimulated,
+                    requires_attestation: false,
+                    min_memory_mb: 8,
+                    network_isolated: true,
+                    oci_profile: Some(p_ro.clone()),
+                },
+            },
+            &vendor,
+        )
+        .is_err());
+    }
 
-    // T-OCI-06: Netns loopback only + ENETUNREACH outbound socket fail.
-    let dep_net = run_probe("net-iso", p_ro.clone(), 65_536).expect("T-OCI-06 net-iso");
+    // T-OCI-05: Netns denies external IP AND real host-loopback canary listener (`127.0.0.1:<port>`).
+    let host_listener = TcpListener::bind("127.0.0.1:0").expect("bind host loopback canary");
+    let canary_port = host_listener.local_addr().unwrap().port().to_string();
+    let dep_net =
+        run_probe(&["net-iso", &canary_port], p_ro.clone(), 65_536).expect("T-OCI-05 net-iso");
+    drop(host_listener);
     assert!(dep_net.execution.stdout.contains("NET_OK"));
 
-    // T-OCI-07: Cgroup v2 memory.max (16 MiB) + memory.swap.max = 0 -> kernel OOM kill!
+    // T-OCI-06: Cgroup v2 memory.max (16 MiB) + memory.swap.max = 0 -> kernel OOM kill!
     let mut p_oom = p_ro.clone();
     p_oom.max_memory_mb = 16;
     p_oom.writable_tmpfs_mb = 2;
-    let oom_res = run_probe("oom", p_oom, 65_536);
+    let oom_res = run_probe(&["oom"], p_oom, 65_536);
     assert!(
         oom_res.is_err(),
-        "T-OCI-07 container exceeding 16 MiB must OOM-fail"
+        "T-OCI-06 container exceeding 16 MiB must OOM-fail"
     );
 
-    // T-OCI-08: CPU quota enforcement (50 ms / 100 ms = 50% cap).
+    // T-OCI-07: Real CFS CPU throttling (`cpu_quota = 20_000 / 100_000` => wall_ms >= cpu_ms * 3).
     let mut p_cpu = p_ro.clone();
-    p_cpu.cpu_quota_us = 50_000;
+    p_cpu.cpu_quota_us = 20_000;
     p_cpu.cpu_period_us = 100_000;
-    let dep_cpu = run_probe("cpu-burn", p_cpu, 65_536).expect("T-OCI-08 cpu-burn");
-    assert!(dep_cpu.execution.stdout.contains("CPU_OK"));
+    let dep_cpu = run_probe(&["cpu-burn"], p_cpu, 65_536).expect("T-OCI-07 cpu-burn");
+    let cpu_line = dep_cpu.execution.stdout.trim();
+    assert!(
+        cpu_line.starts_with("CPU_OK:"),
+        "unexpected cpu output: {cpu_line}"
+    );
+    let wall_ms: u64 = cpu_line
+        .split(':')
+        .find_map(|p| p.strip_prefix("wall_ms="))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let cpu_ms: u64 = cpu_line
+        .split(':')
+        .find_map(|p| p.strip_prefix("cpu_ms="))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        wall_ms >= cpu_ms.saturating_mul(3),
+        "T-OCI-07 CPU throttling expected wall_ms ({wall_ms}) >= 3x cpu_ms ({cpu_ms})"
+    );
 
-    // T-OCI-09: Cgroup v2 pids.max = 8 blocks fork bomb via EAGAIN.
+    // T-OCI-08: Cgroup v2 pids.max = 8 blocks fork bomb via EAGAIN.
     let mut p_pids = p_ro.clone();
     p_pids.max_pids = 8;
-    let dep_pids = run_probe("fork-bomb", p_pids, 65_536).expect("T-OCI-09 pids.max");
+    let dep_pids = run_probe(&["fork-bomb"], p_pids, 65_536).expect("T-OCI-08 pids.max");
     assert!(dep_pids.execution.stdout.contains("PIDS_OK"));
 
-    // T-OCI-10: Seccomp SCMP_ACT_ERRNO blocks ptrace / bpf / keyctl.
-    let dep_sec = run_probe("seccomp", p_ro.clone(), 65_536).expect("T-OCI-10 seccomp");
+    // T-OCI-09: NoNewPrivs: 1, CapEff: 0, Seccomp: 2 + seccomp blocks ptrace / bpf / keyctl.
+    let dep_caps =
+        run_probe(&["identity-caps"], p_ro.clone(), 65_536).expect("T-OCI-09 identity-caps");
+    assert!(dep_caps.execution.stdout.contains("CAPS_OK"));
+    let dep_sec = run_probe(&["seccomp"], p_ro.clone(), 65_536).expect("T-OCI-09 seccomp");
     assert!(dep_sec.execution.stdout.contains("SECCOMP_OK"));
 
+    // T-OCI-10: File descriptor hygiene inside running container (`/proc/self/fd` holds only 0/1/2).
+    let dep_fd = run_probe(&["fd-hygiene"], p_ro.clone(), 65_536).expect("T-OCI-10 fd-hygiene");
+    assert!(dep_fd.execution.stdout.contains("FD_HYGIENE_OK"));
+
     // T-OCI-11: Bounded stdout/stderr drainer caps 20 MiB flood to <= 65536 without deadlock/OOM.
-    let dep_flood = run_probe("flood", p_ro.clone(), 65_536).expect("T-OCI-11 bounded I/O");
+    let dep_flood = run_probe(&["flood"], p_ro.clone(), 65_536).expect("T-OCI-11 bounded I/O");
     let out_flood = dep_flood.oci_outcome.unwrap();
     assert!(out_flood.stdout_truncated && out_flood.stderr_truncated);
     assert_eq!(out_flood.stdout.len(), 65_536);
 
+    // T-OCI-12 + T-OCI-15: Bad/tampered runtime binary SHA-256 fails BEFORE container spawn.
+    let mut bad_sha_cfg = crun_cfg.clone();
+    bad_sha_cfg.expected_sha256 = Some("0".repeat(64));
+    let mut bad_adapter_cfg = OciRuntimeAdapterConfig::new(enclave_dir.clone(), bad_sha_cfg);
+    bad_adapter_cfg.cgroup_manager = cgroup_manager;
+    let bad_adapter = OciRuntimeAdapter::new(bad_adapter_cfg).unwrap();
+    assert!(bad_adapter.ensure_admission_ready().is_err());
+
     // Timeout enforcement under real OCI execution.
     let mut p_slp = p_ro.clone();
     p_slp.max_execution_seconds = 1;
-    let slp_err = run_probe("sleep", p_slp, 65_536).unwrap_err();
+    let slp_err = run_probe(&["sleep"], p_slp, 65_536).unwrap_err();
     assert!(slp_err.to_string().contains("max_execution_seconds"));
 
-    // Real OCI update_for_local_enclave across two releases.
+    // Real OCI update_for_local_enclave across two releases (`T-OCI-16`).
     let src_u2 = root.join("src-upd-2");
     fs::create_dir_all(&src_u2).unwrap();
     fs::copy(&probe_bin, src_u2.join("probe")).unwrap();
@@ -823,13 +972,62 @@ fn real_linux_oci_behavioral_qualification_t_oci_01_to_16() {
         active_release_floor(&enclave_dir, &arb, "vendor-qual", "qual-rofs").unwrap(),
         2
     );
+    let ledger = UsageLedger::open_scoped(&enclave_dir, "vendor-qual", "qual-rofs").unwrap();
+    assert_eq!(ledger.read_and_verify().unwrap().len(), 2);
 
-    // Seed orphan state + rotate enclave identity g1 -> g2 (T-OCI-13 / T-OCI-16).
+    // T-OCI-13 + T-OCI-14 + T-OCI-16: Real orphan cleanup + interruption at Creating/Running + identity rotation.
     let scope = release_scope_id("vendor-qual", "qual-rofs").unwrap();
+    let orphan_bundle_creating = enclave_dir.join("staging/oci-real-creating");
+    fs::create_dir_all(&orphan_bundle_creating).unwrap();
+    let bin_sha = crun_cfg.expected_sha256.unwrap();
+    let creating_tx = PendingExecutionTx {
+        format_version: PENDING_EXECUTION_FORMAT_VERSION.to_string(),
+        execution_id: "real-creating-1".to_string(),
+        container_id: "oort-real-creating-1".to_string(),
+        scope_id: scope.clone(),
+        vendor_id: "vendor-qual".to_string(),
+        application_id: "qual-rofs".to_string(),
+        capsule_digest: upd_sum.deployment.capsule_digest.clone(),
+        release_sequence: 2,
+        enclave_id: pub_id.enclave_id.clone(),
+        enclave_identity_key_id: pub_id.identity_key_id.clone(),
+        enclave_identity_public_key_sha256: pub_id.identity_public_key_sha256.clone(),
+        enclave_identity_generation: pub_id.identity_generation,
+        runtime_kind: OciRuntimeKind::Crun,
+        runtime_binary_path: crun_cfg.path.clone(),
+        runtime_binary_sha256: bin_sha.clone(),
+        oci_state_root: enclave_dir.join("oci-state"),
+        bundle_dir: orphan_bundle_creating.clone(),
+        phase: ExecutionTxPhase::Creating,
+        container_pid: None,
+        container_start_time_ticks: None,
+        exit_code: None,
+        delivery_note: "qual creating interrupt".to_string(),
+    };
+    fs::write(
+        enclave_dir.join(format!("deployments/{scope}.exec_tx.json")),
+        serde_json::to_vec_pretty(&creating_tx).unwrap(),
+    )
+    .unwrap();
+    let rec_cr = recover_local_enclave_runtime_and_orphans(
+        &enclave_dir,
+        &store,
+        None,
+        None,
+        cgroup_manager,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        rec_cr.execution_recoveries[0].disposition,
+        OrphanRecoveryDisposition::AbortedCleanBeforeStart
+    );
+    assert!(!orphan_bundle_creating.exists());
+
+    // Now test Running orphan + identity rotation g1 -> g2 (T-OCI-13 / T-OCI-16).
     let mut child = Command::new("sleep").arg("30").spawn().unwrap();
     let orphan_bundle = enclave_dir.join("staging/oci-real-orphan");
     fs::create_dir_all(&orphan_bundle).unwrap();
-    let bin_sha = crun_cfg.expected_sha256.unwrap();
     let orphan_tx = PendingExecutionTx {
         format_version: PENDING_EXECUTION_FORMAT_VERSION.to_string(),
         execution_id: "real-orphan-1".to_string(),
@@ -837,7 +1035,7 @@ fn real_linux_oci_behavioral_qualification_t_oci_01_to_16() {
         scope_id: scope.clone(),
         vendor_id: "vendor-qual".to_string(),
         application_id: "qual-rofs".to_string(),
-        capsule_digest: upd_sum.deployment.capsule_digest.clone(),
+        capsule_digest: upd_sum.deployment.capsule_digest,
         release_sequence: 2,
         enclave_id: pub_id.enclave_id,
         enclave_identity_key_id: pub_id.identity_key_id,
@@ -892,7 +1090,7 @@ fn real_linux_oci_behavioral_qualification_t_oci_01_to_16() {
         .unwrap()
         .is_none());
 
-    // T-OCI-15: Also exercise pinned `runc` compatibility pass if configured.
+    // T-OCI-15 / Part 5: Also exercise pinned `runc` compatibility pass if configured.
     if let (Ok(runc_bin), Ok(runc_sha)) = (
         std::env::var("OORT_OCI_QUAL_RUNC_BIN"),
         std::env::var("OORT_OCI_QUAL_RUNC_SHA256"),

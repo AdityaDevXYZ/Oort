@@ -2,7 +2,7 @@
 
 **Product:** OORT (by NECTRRA)  
 **Protocol:** Nectrra Sealed Execution Protocol (`NSEP v0.1`)  
-**Status:** Phase 1 Unix Prototype Conditionally Approved | **Phase 2-A Rootless OCI Runtime:** Implementation Substantially Complete (`P2A-M1`..`P2A-M4` & `P2A-M6` Implemented + Tier 1/2 Verified; Tier 3 Real Linux Kernel Qualification `P2A-M5` / `P2A-M7` Blocked on Host/Runner Prerequisites; see [PHASE_2_A_EXIT_CRITERIA.md](SECURITY_ASSURANCE/PHASE_2_A_EXIT_CRITERIA.md)) | **Deferred:** AEAD/SBOM/in-toto in Phase 2-B/C/D, Hardware Roots/Full TUF in Phase 3; see [ADR 0002](ADR/0002-phase1-protocol-decisions.md) & [ADR 0003](ADR/0003-oci-runtime-integration.md)
+**Status:** Phase 1 Unix Prototype Conditionally Approved | **Phase 2-A Decision:** `PHASE 2-A IMPLEMENTATION COMPLETE — LINUX QUALIFICATION BLOCKED` (`P2A-M1`..`M4`, `M6` Implemented + Tier 1/2 Verified; Tier 3 Real Linux Qualification `P2A-M5` / `P2A-M7` Blocked — Spec: [`ROOTLESS_LINUX_QUALIFICATION_ENVIRONMENT.md`](PHASE_2/ROOTLESS_LINUX_QUALIFICATION_ENVIRONMENT.md), Gate: [`PHASE_2_A_EXIT_CRITERIA.md`](SECURITY_ASSURANCE/PHASE_2_A_EXIT_CRITERIA.md)) | **Deferred:** AEAD/SBOM/in-toto in Phase 2-B/C/D, Hardware Roots/Full TUF in Phase 3; see [ADR 0002](ADR/0002-phase1-protocol-decisions.md) & [ADR 0003](ADR/0003-oci-runtime-integration.md)
 
 ---
 
@@ -201,7 +201,7 @@ Execution of capsule $C$ at version $V$ requires:
 | Core NSEP Rust Crates (`nsep-core`, `oort-pkg`, `oort-cp`, `demo-workload`) | **Implemented (Phase 1 Unix Prototype)** | `#![forbid(unsafe_code)]`; integrity/signing capsules without AEAD; cooperative `flock` locking (`TsLock(0) -> L1(1) -> L2/Capsule(2) -> L3(3)`) |
 | Software-Simulated Providers (`Identity`, `Attestation`, `KeyCustody`, `AntiRollback`) | **Simulated (`NOT FOR PRODUCTION`)** | Isolated behind Rust traits (`providers.rs`); host-admin/snapshot clonable |
 | Local Demonstration Workload Execution (`SimulatedWorkloadRuntime`) | **Simulated (Host Subprocess)** | Runs staged `0o700` artifacts with cleared env; non-sandboxed |
-| Phase 2-A Direct Rootless OCI Runtime (`OciRuntimeAdapter`, `crun`/`runc`, `ADR 0003`) | **Implemented (`P2A-M1`..`M4`, `M6`); Qual Blocked (`P2A-M5`/`M7`)** | Bundle builder, engine driver + `PreStartVerifier`, `PendingExecutionTx` reaper, `oort-cp deploy/update/runtime` & Tier 1/2 mocked/CLI tests complete; real Linux behavioral run blocked on Termux & stock `ubuntu-latest` CI ([Run `49114428094`](https://github.com/AdityaDevXYZ/Oort/actions/runs/49114428094)) |
+| Phase 2-A Direct Rootless OCI Runtime (`OciRuntimeAdapter`, `crun`/`runc`, `ADR 0003`) | **Implementation Complete; Qual Blocked (`P2A-M5`/`M7`)** | Bundle builder, driver + `PreStartVerifier`, `PendingExecutionTx` reaper, `oort-cp` integration & Tier 1/2 tests complete; Tier 3 execution awaits a dedicated rootless Linux VM ([`ROOTLESS_LINUX_QUALIFICATION_ENVIRONMENT.md`](PHASE_2/ROOTLESS_LINUX_QUALIFICATION_ENVIRONMENT.md), [`oci-linux-qualification.yml`](../.github/workflows/oci-linux-qualification.yml)) |
 | AEAD Sealing, SBOM/in-toto & Policy-as-Code (`Phase 2-B/C/D`) | **Deferred to Phase 2-B/C/D** | AEAD/DEK + SPDX/CycloneDX + OPA/Cedar |
 | TPM 2.0 / TEE Attestation, HSM Custody, Hardware Counters & Full TUF | **Deferred to Phase 3** | Intel TDX / AMD SEV-SNP / TPM 2.0 / HSM / threshold & CRLs |
 | Vendor Distribution Portal & Full Diagnostics Layer | **Deferred to Phase 4** | Connected vendor UI/API + redacted support bundles |
