@@ -2,12 +2,12 @@
 
 **Organization:** NECTRRA  
 **Protocol:** Nectrra Sealed Execution Protocol (NSEP v0.1)  
-**Phase:** Phase 1 Unix Prototype Implemented (`v0.1.0` — Phase 1.3-B Security-Assurance Closed)
+**Phase:** Phase 1 Unix Prototype Conditionally Approved (`v0.1.0`) | Phase 2-A Direct Rootless OCI Runtime Substantially Complete (`P2A-M1`..`M4`, `M6` Implemented; `P2A-M5` Real Linux Qualification Blocked)
 
 > [!IMPORTANT]
-> **Current Status — Local Unix Prototype Only (`SIMULATED - NOT FOR PRODUCTION`):**  
-> This repository implements the **Phase 1 NSEP v0.1 Unix prototype** across `crates/nsep-core`, `crates/oort-pkg`, `crates/oort-cp`, and `examples/demo-workload` (`#![forbid(unsafe_code)]` across workspace crates).  
-> Phase 1 security boundaries use **software-simulated** enclave identity custody, attestation quotes, file-backed anti-rollback state, unencrypted `payload/sha256/<hex>` capsules, and a local subprocess demo runner on POSIX/Unix hosts supporting `openat(O_NOFOLLOW)`, `fchmod`, `fsync`, `flock`, and `RENAME_NOREPLACE`. **Do not** deploy Phase 1 on untrusted hosts, non-Unix systems, or with sensitive model IP / production secrets. AEAD payload sealing, SBOM/in-toto/OCI container isolation, TPM/TEE/HSM hardware roots, and full offline TUF are explicitly deferred to **Phase 2 / Phase 3** (`docs/ROADMAP.md`, `docs/ADR/0002-phase1-protocol-decisions.md`).
+> **Current Status — Not Yet Certified for Production (`SIMULATED HARDWARE ROOTS / LINUX OCI QUALIFICATION PENDING`):**  
+> This repository implements the **Phase 1 NSEP v0.1 Unix prototype** plus the **Phase 2-A Direct Rootless OCI Runtime Adapter (`crun`/`runc`, `ADR 0003`)** across `crates/nsep-core`, `crates/oort-pkg`, `crates/oort-cp`, and `examples/demo-workload` (`#![forbid(unsafe_code)]` across workspace crates).  
+> Enclave identity custody, attestation quotes, and anti-rollback counters remain software-simulated until Phase 3 TPM/TEE/HSM providers, and capsules remain plaintext until Phase 2-B AEAD encryption. Tier 3 real Linux kernel behavioral qualification of `OciRuntimeAdapter` (`P2A-M5`) remains blocked pending a rootless Linux host with delegated cgroup v2 controllers (`cpu`/`memory`/`pids`) and unrestricted user namespaces (`docs/SECURITY_ASSURANCE/PHASE_2_A_EXIT_CRITERIA.md`).
 
 ---
 
@@ -33,7 +33,9 @@ OORT separates **Vendor**, **Enterprise**, and **NECTRRA** trust domains so that
 | [Roadmap](docs/ROADMAP.md) | Phased delivery milestones from Phase 1 Unix prototype through hardware-backed production readiness |
 | [ADR 0001: Foundational Decisions](docs/ADR/0001-foundational-decisions.md) | Core technical choices, trade-offs, standards alignment, and abstraction boundaries |
 | [ADR 0002: Phase 1 Protocol Decisions](docs/ADR/0002-phase1-protocol-decisions.md) | Phase 1 crate selections, canonical CBOR/DSSE schemas, and security addenda |
-| [Security Assurance Closure](docs/SECURITY_ASSURANCE/PHASE_1_3_B_CONSOLIDATED_CLOSURE.md) | Phase 1.3-B consolidated security remediation, exit criteria, and residual risk status |
+| [ADR 0003: OCI Runtime Integration](docs/ADR/0003-oci-runtime-integration.md) | Phase 2-A direct rootless OCI engine selection (`crun` primary / `runc` compat) |
+| [Security Assurance Closure (Phase 1)](docs/SECURITY_ASSURANCE/PHASE_1_3_B_CONSOLIDATED_CLOSURE.md) | Phase 1.3-B consolidated security remediation, exit criteria, and residual risk status |
+| [Phase 2-A Exit & Linux Qual Gate](docs/SECURITY_ASSURANCE/PHASE_2_A_EXIT_CRITERIA.md) | Phase 2-A milestone verification ledger and Tier 3 Linux qualification status |
 
 ---
 
@@ -87,7 +89,7 @@ flowchart LR
 5. **Anti-Rollback Accounting State & Locks (`Simulated` in Phase 1)** — Monotonic `release_sequence` activation floors separated from `import_capsule`, WAL recovery (`PendingActivationTx`, `PendingUsageRecord`, `PendingExportTx`, `PendingEnclaveRotationTx`), and cooperative Unix `flock` + in-process per-inode acyclic locking (`TsLock(0) -> Enclave(1) -> Capsule(2)/Metering(2) -> AntiRollback(3)`). Hardware monotonic counters are deferred to Phase 3.
 6. **Schema-Constrained Signed Usage Receipts (`Implemented`)** — Strictly allowlisted CBOR/DSSE receipts exported via `oort-cp usage export` and verified via `oort-cp receipt verify` / `oort-pkg receipt verify`.
 7. **Verifiable Disconnected Software Updates (`Phase 1 Floor` / `Phase 3 Full TUF`)** — Phase 1 enforces strictly increasing authenticated `release_sequence` updates (`oort-cp update`) without downgrade; full multi-role offline TUF (`root/targets/snapshot/timestamp`) is deferred to Phase 3.
-8. **AI Model Provenance, SBOMs & OCI Containment (`Deferred to Phase 2`)** — SPDX/CycloneDX SBOM verification, in-toto provenance predicates, and rootless OCI/containerd isolation are Phase 2 workstreams; Phase 1 runs local demo payloads via `SimulatedWorkloadRuntime`.
+8. **AI Model Provenance, SBOMs & OCI Containment (`Phase 2-A Implemented / Qual Blocked`; `Phase 2-B/C Deferred`)** — Rootless OCI execution (`OciRuntimeAdapter`, read-only `rootfs`, zero caps, `noNewPrivileges`, default-deny `netns`, strict `seccomp`, cgroups v2, `PendingExecutionTx` orphan reaper, and `oort-cp deploy/update --runtime oci`) is implemented and verified under Tier 1/2 mocked/CLI tests; Tier 3 real Linux behavioral qualification (`P2A-M5`) awaits a qualified rootless Linux VM/runner, while SPDX/CycloneDX SBOMs and in-toto provenance predicates remain deferred to Phase 2-C.
 
 ---
 

@@ -1,7 +1,7 @@
 # OORT Phase 2-A: OCI Workload Runtime Architecture
 
 **Product:** OORT (by NECTRRA) | **Protocol:** NSEP (`nsep/v0.1` -> Phase 2 Runtime Bridge)  
-**Document Role:** Phase 2-A Architecture Specification *(`P2A-M1` Probe/Schema Foundation Implemented; Container Execution & Qualification Pending)*  
+**Document Role:** Phase 2-A Architecture Specification *(`P2A-M1`..`P2A-M4` & `P2A-M6` Implemented & Tier 1/2 Verified; `P2A-M5` Real Linux Kernel Behavioral Qualification Harness Implemented & Environment-Blocked)*  
 **Architectural Decision:** [ADR 0003: Direct Rootless OCI Runtime Engine Integration](file:///data/data/com.termux/files/home/docs/ADR/0003-oci-runtime-integration.md)  
 **Phase 1 Baseline:** Conditionally Approved Local Unix Prototype (`2461d50dc178081af3ce73b039a1e3726db6ed4b`, `COND-005` Resolved)
 
@@ -89,20 +89,17 @@ flowchart TB
    - Accepts an explicit absolute runtime path from enclave configuration/CLI, validates ancestor symlinks via `check_no_intermediate_user_symlinks` + `open_regular_file_path_nofollow`, checks owner (`UID 0` or current effective UID) and permissions (`(mode & 0o022) == 0`, executable bit present, parent directory non-group/world-writable), hashes the opened executable in 64 KiB chunks against an enterprise-pinned SHA-256 digest, and ONLY when the digest pin matches interrogates `<bin> --version` with `env_clear()`, null `stdin`, bounded pipes (`16 KiB`), and finite timeout (`crun >= 1.8.0` or `runc >= 1.1.0`). When no trusted pin is supplied (`expected_sha256: None`), reports `ConfiguredUnverified` without executing the binary, and always attaches a TOCTOU note requiring pre-launch revalidation in `P2A-M2`/`P2A-M3`.
 2. **Host Capability Detection (`HostCapabilityProbe`, implemented in `P2A-M1`):**
    - Assesses OS/arch/Android-Termux, kernel release (`>= 5.13`), user namespaces + `/etc/subuid`/`/etc/subgid` + explicit helper binaries (`newuidmap`/`newgidmap`), unified cgroup v2 (`cpu`/`memory`/`pids` + optional transient child cgroup cleanup), netns procfs indicator, seccomp filter availability, and `--state-dir` (`0o700`, non-symlink, local filesystem) security. Produces a typed `HostCapabilityReport` (`host_kernel_prerequisites_met()`, `host_prerequisites_satisfied()` — active runtime enforcement stays `ConfiguredUnverified` until `P2A-M3`/`P2A-M5`).
-3. **OCI Bundle & Rootfs Assembler (`RootfsAssembler` & `OciBundleBuilder`):**
+3. **OCI Bundle & Rootfs Assembler (`RootfsAssembler` & `OciBundleBuilder`, implemented in `P2A-M2`):**
    - Materializes an enclave-private bundle directory `<enclave_dir>/staging/oci-<exec_id>/` created via `create_private_temp_dir_nofollow` (`0o700` at creation time) containing:
-     - `rootfs/`: Assembled cleanly from verified staged payloads (`bin/`, `lib/`, `weights/`, etc.) with `0o755`/`0o555`/`0o444` mapped ownership compatible with the container UID, mounted **read-only** (`root.readonly = true`).
-     - `config.json`: Generated using pure-Rust OCI Runtime Spec v1 structs (`oci-spec` `runtime` feature or canonical typed `serde_json` schema) with zero host env inheritance, explicit UID/GID mappings, minimal devices, strict `mounts`, `linux.resources`, `noNewPrivileges: true`, dropped capabilities, and explicit `linux.seccomp` allowlist.
-     - Optional scratch `tmpfs` (e.g. `/tmp`, bounded size `size=64m,nodev,nosuid,noexec` or explicit `nosuid,nodev`) only when declared by policy.
-4. **OCI Engine Driver (`OciEngineDriver`):**
-   - Drives `<runtime_bin> --root <enclave_oci_state_dir> --cgroup-manager=systemd` (or validated `cgroupfs` fallback if rootful/explicitly allowed by policy, **never** `--cgroup-manager=disabled` when resource limits are required!):
-     1. `create --bundle <bundle_dir> --pid-file <bundle_dir>/container.pid <container_id>`
-     2. Read `<bundle_dir>/container.pid` + invoke `state <container_id>`
-     3. Execute `PreStartVerifier` (inspect `/proc/<pid>/ns/*`, `/proc/<pid>/mountinfo`, `/proc/<pid>/cgroup`, host cgroup limit files)
-     4. `start <container_id>`
-     5. Monitor completion / enforce execution timeout (`kill -TERM`, grace period, `kill -KILL`) while draining bounded stdout/stderr pipes (`max_output_bytes`, e.g., 1 MiB) and sampling `/proc/<pid>/status` (`NoNewPrivs`, `Seccomp`, `CapEff`)
-     6. `delete --force <container_id>` (or `kill` + `delete` on error/timeout) and sync.
-   - Emits `StructuredRuntimeEvent` trace records (containing timestamps/monotonic step, state transition, container ID, non-secret verification observations — **never** keys or workload stdin/weights).
+     - `rootfs/`: Assembled cleanly from verified staged payloads with `0o700` executables / `0o600` non-executables (zero broadening) and mounted **read-only** (`root.readonly = true`, single-UID `0 -> euid` mapping).
+     - `config.json`: Generated using typed strict schema [`OciConfig`](file:///data/data/com.termux/files/home/crates/nsep-core/src/oci_runtime/bundle.rs) (`ociVersion = "1.0.2"`, `memory.limit == memory.swap`, `devpts` omitting `gid=5`, empty capability sets, `noNewPrivileges: true`, private namespaces including `network`, architecture-specific `SCMP_ACT_ERRNO` allowlist, bounded `/tmp` `tmpfs`, zero host env inheritance, authenticated NSEP annotations).
+4. **OCI Engine Driver & Pre-Start Verifier (`OciEngineDriver` & `PreStartVerifier`, implemented in `P2A-M3`):**
+   - Drives explicit pinned `crun` (`--cgroup-manager=systemd|cgroupfs`) or `runc` (`--systemd-cgroup` when systemd) with `--root <oci_state_root>`:
+     1. Revalidate bundle SHA-256 & config integrity + pinned binary digest immediately before `create`.
+     2. `create --bundle <bundle_dir> --pid-file <bundle_dir>/container.pid <container_id>` under `ChildSubreaperGuard` (`PR_SET_CHILD_SUBREAPER`) and Linux `pidfd_open`.
+     3. Inspect `state <container_id>` + execute `PreStartVerifier` on live `/proc/<pid>/{stat,ns/*,uid_map,gid_map,mountinfo,cgroup,status}` & `/sys/fs/cgroup` limit files BEFORE unblocking `exec.fifo`.
+     4. Revalidate pinned binary + execute `start <container_id>`, opportunistically sampling `/proc/<pid>/status` and draining `stdout`/`stderr` pipes in `16 KiB` bounded chunks (`max_output_bytes`).
+     5. Enforce wall-clock `max_execution_seconds` (`SIGTERM -> grace -> SIGKILL`) and invoke `delete --force`.
 
 ### 3.2 API Evolution & Compatibility with Existing NSEP Traits
 
@@ -125,8 +122,7 @@ flowchart TB
 
 - **Zero Key Exposure:** Neither `OciBundleBuilder` nor `OciEngineDriver` receives `TrustStore`, `LocalSoftwareKeyProvider`, `LocalSoftwareEnclaveIdentityProvider`, or `AntiRollbackStore` handles. The container only sees verified read-only payloads under `rootfs/` and non-secret `OORT_APP_ID` / `OORT_CAPSULE_DIGEST` env metadata.
 - **Locking Hierarchy Preservation (`TsLock(0) -> L1(1) -> L2/Capsule(2) -> L3(3)`):**
-  - Initial Phase 2-A **single-shot execution (`deploy_capsule_locked`)** executes inside existing exclusive `L1 enclave.lock` ownership (preventing concurrent `import`, `deploy`, `rotate_identity`, or `recover` during container execution and cleanup).
-  - **Planned Lock-Hold Narrowing (Milestone `P2A-M6` / Pre-Execution WAL):** Holding `L1` continuously across long AI inference workloads stalls other app deployments in the same enclave. Once `PendingExecutionTx` + per-scope execution state (`deployments/<scope_id>.exec_tx.json`) and orphan reaping are verified under `L1`, OORT can transition to a **3-phase split transaction** (`L1 Exclusive`: pre-exec verify + persist `PendingExecutionTx` + `oci create` + prestart inspect + `oci start` -> **release `L1`/`TsLock`** while `ContainerMonitor` waits on the specific isolated `<container_id>` -> **re-acquire `L1 Exclusive`**: verify exit status, `oci delete`, record metering `L1 -> L2 -> L3`, commit activation `PendingActivationTx`, remove `PendingExecutionTx`) — **provided** any concurrent `rotate_identity` or conflicting scope operation checks active `PendingExecutionTx` journals first! Both designs preserve global lock order (`TsLock -> L1 -> L2 -> L3`) with zero lock inversion.
+  - Implemented Phase 2-A single-shot execution (`deploy_capsule_locked` + `OciRuntimeAdapter::execute_capsule_locked`) executes continuously inside existing exclusive `L1 enclave.lock` ownership (preventing concurrent `import`, `deploy`, `rotate_identity`, or `recover` during bundle preparation, container execution, `"runs"` metering, and cleanup), preserving exact Phase 1 lock ordering (`TsLock -> L1 -> L2 -> L3`). Narrowing `L1` across long-running containers remains an intentional deferred concurrency optimization.
 
 ---
 
@@ -202,6 +198,5 @@ With **real OCI workloads** (which may have side effects, consume real compute t
 
 ## 7. Next Steps Inside Phase 2
 
-1. Complete architecture review of all 7 design-gate deliverables (`docs/ADR/0003-oci-runtime-integration.md` + `docs/PHASE_2/*`).
-2. Establish a dedicated **Linux qualification runner/VM** (e.g., Ubuntu/Debian Linux CI runner or local QEMU/Linux VM with cgroups v2 + `crun` installed — **not** Termux/Android).
-3. Implement Milestones **`P2A-M1` through `P2A-M7`** strictly incrementally per [IMPLEMENTATION_MILESTONES.md](file:///data/data/com.termux/files/home/docs/PHASE_2/IMPLEMENTATION_MILESTONES.md), keeping AEAD payload encryption (`Phase 2-B`), SBOM/in-toto verification (`Phase 2-C`), and Policy Engine (`Phase 2-D`) isolated in subsequent phases.
+1. Provision a genuine **rootless Linux qualification runner/VM** (Linux kernel >= 5.13, delegated `cpu`/`memory`/`pids` cgroups v2, unprivileged `userns` enabled without blocking AppArmor restriction, pinned `crun`/`runc`) — note stock GitHub-hosted `ubuntu-latest` ([Run `49114428094`](https://github.com/AdityaDevXYZ/Oort/actions/runs/49114428094)) runs in `/system.slice/hosted-compute-agent.service` (`os error 13` on writable child cgroup) with `kernel.apparmor_restrict_unprivileged_userns = 1`.
+2. Execute `P2A-M5` Tier 3 suite (`cargo test -p nsep-core --test oci_linux_qualification_p2a_m5 -- --ignored --nocapture`) and update `docs/SECURITY_ASSURANCE/PHASE_2_A_EXIT_CRITERIA.md` to close `P2A-M7` before beginning **Phase 2-B (AEAD sealing)**, **Phase 2-C (SBOM/in-toto)**, and **Phase 2-D (Policy Engine)**.

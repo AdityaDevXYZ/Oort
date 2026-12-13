@@ -1,6 +1,7 @@
 # OORT Phase 2-A: OCI Runtime Threat & Attack-Surface Analysis
 
 **Scope:** Direct Rootless OCI Runtime Integration (`OciRuntimeAdapter` -> `crun`/`runc`) replacing host subprocess execution  
+**Status:** `P2A-M1`..`P2A-M4` & `P2A-M6` Implemented (Tier 1/2 Mocked & CLI Verified); Tier 3 Real Linux Kernel Qualification (`P2A-M5`) Harness Implemented & Blocked on Qualified Rootless Linux Host  
 **Explicit Boundary:** Phase 2-A isolates execution only; plaintext capsules remain unencrypted at rest until Phase 2-B (AEAD sealing), and host-privileged attackers (`TA-1`) remain out of cryptographic hardware boundary until Phase 3 (TPM/TEE/HSM).
 
 ---

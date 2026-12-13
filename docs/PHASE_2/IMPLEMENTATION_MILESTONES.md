@@ -26,58 +26,35 @@ flowchart LR
 - **Failure Conditions:** Any silent downgrade (`Unavailable` treated as ready) or use of unsafe Rust (`#![forbid(unsafe_code)]` must hold).
 - **Rollback Strategy:** Module sits isolated behind a `runtime` capability provider; revert commits without altering Phase 1 capsule/metering storage formats.
 
-### `P2A-M2` — OCI Bundle Builder, Read-Only Rootfs Assembler & Symlink Guard
-- **Objective:** Implement `RootfsAssembler` (building `rootfs/` inside `0o700` `PrivateTempDir` strictly from verified capsule store blobs via `O_NOFOLLOW`) and `OciBundleBuilder` emitting canonical OCI Runtime `config.json` (`root.readonly = true`, empty capability sets, `noNewPrivileges = true`, default-deny `net` namespace, explicit `seccomp` allowlist, cgroup v2 `linux.resources` with `memory.swap.max = 0` & `pids.max`). Dependency check: add pure-Rust `oci-spec` (`runtime` feature only) after verifying `cargo-audit`/`cargo-deny` cleanly, or use validated local typed structs if keeping dependency count minimal.
-- **Files / Modules Expected to Change:** `crates/nsep-core/src/oci_runtime/bundle.rs` (new), `crates/nsep-core/src/control_plane.rs` (helper staging rootfs from verified capsule), optionally `Cargo.toml`/`Cargo.lock` if `oci-spec` added (guarded by `COND-005`).
-- **Prerequisites:** `P2A-M1`.
-- **Acceptance Criteria:** Deterministic, zero-secret `config.json` with verified NSEP annotations (`capsule_digest`, `scope_id`, `execution_id`, `enclave_generation`), zero unsafe host bind mounts, and automatic bundle cleanup via `RemoveDirTreeNofollow`.
-- **Security Tests:** `T-OCI-04` (symlink/path-traversal injection rejected), invalid `min_memory_mb`/`max_memory_mb` overflow rejected, unit tests verifying generated `config.json` invariants (zero caps, `noNewPrivileges`, `readonly`, private `net`).
-- **Failure Conditions:** Capsule payload escaping staging dir, host path leaking into `mounts`, or dependency triggering `cargo-audit`/`cargo-deny` violation.
-- **Rollback Strategy:** Remove `bundle.rs` (keeping `stage_verified_payloads` untouched for `SimulatedWorkloadRuntime`).
+### `P2A-M2` — OCI Bundle Builder, Read-Only Rootfs Assembler & Symlink Guard *(IMPLEMENTED — TIER 1/2 VERIFIED)*
+- **Status:** **IMPLEMENTED** (`RootfsAssembler`, `OciBundleBuilder`, `OciConfig::validate_strict`, `ApprovedReadOnlyMount`, `AssembledBundle::verify_before_create`, `cleanup_bundle_dir_path`). Kept zero new dependencies by using strict validated structs (`OciConfig`) over `serde` + `serde_json`.
+- **Implemented Files:** [`crates/nsep-core/src/oci_runtime/bundle.rs`](file:///data/data/com.termux/files/home/crates/nsep-core/src/oci_runtime/bundle.rs), [`crates/nsep-core/src/oci_runtime/mod.rs`](file:///data/data/com.termux/files/home/crates/nsep-core/src/oci_runtime/mod.rs).
+- **Verified Tests:** `oci_runtime::bundle::tests` and `t_oci_public_contract_v3_fail_closed_host_adapter_and_strict_spec_guards` in [`oci_linux_qualification_p2a_m5.rs`](file:///data/data/com.termux/files/home/crates/nsep-core/tests/oci_linux_qualification_p2a_m5.rs).
 
-### `P2A-M3` — `OciEngineDriver` (`crun`/`runc`), Split `Create`/`PreStartVerifier`/`Start` & Bounded I/O
-- **Objective:** Implement `OciEngineDriver` wrapping OCI Runtime CLI (`create`, `state`, `start`, `kill`, `delete`) inside enclave-private `--root` state dirs, enforcing bounded `stdout`/`stderr` capture (`Take`), timeout termination (`SIGTERM` -> grace -> `SIGKILL` -> `delete --force`), and `PreStartVerifier` inspecting the paused `Created` container (`/proc/<pid>/ns/*`, `/proc/<pid>/mountinfo` `ro`, `/sys/fs/cgroup` limits, annotation match) before calling `start`.
-- **Files / Modules Expected to Change:** `crates/nsep-core/src/oci_runtime/driver.rs` (new), `crates/nsep-core/src/oci_runtime/mod.rs` (`OciRuntimeAdapter` implementing `WorkloadRuntime`).
-- **Prerequisites:** `P2A-M1`, `P2A-M2`.
-- **Acceptance Criteria:** `WorkloadRuntime::deploy_and_run` drives full `create -> prestart_verify -> start -> monitor -> delete` cleanly; tampered `Created` state aborts before `start`; bounded log pipes stop multi-MiB floods cleanly.
-- **Security Tests:** Tier 2 mocked OCI driver tests verifying pre-start abort, annotation mismatch abort, timeout kill+delete, and `T-OCI-11` bounded pipe streaming (`20 MiB` output -> `<= max` RAM).
-- **Failure Conditions:** Calling `start` if `PreStartVerifier` failed; leaving orphaned container when `start` or monitor errors.
-- **Rollback Strategy:** Revert driver module; `SimulatedWorkloadRuntime` remains untouched.
+### `P2A-M3` — `OciEngineDriver` (`crun`/`runc`), Split `Create`/`PreStartVerifier`/`Start` & Bounded I/O *(IMPLEMENTED — TIER 1/2 VERIFIED)*
+- **Status:** **IMPLEMENTED** (`OciEngineDriver`, `PreStartVerifier`, `OciCgroupManager`, `ChildSubreaperGuard`, `pidfd_open`/`pidfd_send_signal`, bounded `16 KiB` pipe drainer `spawn_pipe_drainer`, timeout `SIGTERM -> grace -> SIGKILL`, `oci_query_state`/`oci_kill`/`oci_delete_force`). Note: `rustix` `"process"` feature enabled cleanly without changing `Cargo.lock`.
+- **Implemented Files:** [`crates/nsep-core/src/oci_runtime/driver.rs`](file:///data/data/com.termux/files/home/crates/nsep-core/src/oci_runtime/driver.rs), [`crates/nsep-core/Cargo.toml`](file:///data/data/com.termux/files/home/crates/nsep-core/Cargo.toml).
+- **Verified Tests:** `oci_runtime::driver::tests` and `control_plane::oci_adapter_tests` (real subprocess `ChildSubreaperGuard` + `waitpid`, `PreStartVerifier` gate fail abort, exit 7, and timeout kill).
 
-### `P2A-M4` — Pre-Execution Transaction Journal (`PendingExecutionTx`) & Orphan Reaper
-- **Objective:** Add crash-consistent `<scope_id>.exec_tx.json` journal persisted under exclusive `L1` prior to `oci create`, integrate container state check + orphan termination (`oci kill KILL` + `oci delete --force` + bundle cleanup) into `recover_active_deployment` and pre-deploy barriers, and verify compatibility with `RR-008` identity-generation recovery (`PendingEnclaveRotationTx` -> `PendingExecutionTx` -> `PendingActivationTx`).
-- **Files / Modules Expected to Change:** `crates/nsep-core/src/control_plane.rs`, `crates/nsep-core/src/oci_runtime/mod.rs`, `crates/nsep-core/src/lock.rs` (if new execution journal recovery invariants tested).
-- **Prerequisites:** `P2A-M3`.
-- **Acceptance Criteria:** Duplicate deployment fails/reaps cleanly while an interrupted container exists; `SIGKILL` recovery kills live orphans, deletes runtime state, and leaves floor/ledger consistent (`At-Least-Once` documented contract).
-- **Security Tests:** `T-OCI-13` (real `SIGKILL` of parent during `Running` mock/real workload), `T-OCI-14` (`SIGKILL` of runtime during `Creating`), `T-OCI-16` (post-metering crash + identity rotation mismatch failing closed cleanly).
-- **Failure Conditions:** Ghost container left running after `recover_active_deployment` returns `Ok`; double-billing or floor advance on aborted container.
-- **Rollback Strategy:** Existing `.pending_activation.json` schema untouched; additive `.exec_tx.json` cleanly removed/reverted.
+### `P2A-M4` — Pre-Execution Transaction Journal (`PendingExecutionTx`) & Orphan Reaper *(IMPLEMENTED — TIER 1/2 VERIFIED)*
+- **Status:** **IMPLEMENTED** (`PendingExecutionTx` `nsep-pending-execution/v1`, `ExecutionTxPhase` [`Prepared`, `Creating`, `Created`, `PrestartVerified`, `Running`, `Exited`, `Metered`, `Activated`, `Cleaned`, `Aborted`, `CompletionUnknown`], `reconcile_execution_tx_locked` orphan reaper, `OrphanRecoveryDisposition`, `AmbiguousExecutionPolicy`, `At-Least-Once` accounting via `"runs"` unit kind).
+- **Implemented Files:** [`crates/nsep-core/src/oci_runtime/journal.rs`](file:///data/data/com.termux/files/home/crates/nsep-core/src/oci_runtime/journal.rs), [`crates/nsep-core/src/control_plane.rs`](file:///data/data/com.termux/files/home/crates/nsep-core/src/control_plane.rs).
+- **Verified Tests:** `oci_runtime::journal::tests` and `control_plane::oci_adapter_tests` (`SIGKILL` orphan reap + `CompletionUnknown` barrier + `g1 -> g2` identity rotation mismatch + `AfterOciExitBeforeMetering` & `BeforePendingTxWrite` fault recovery).
 
-### `P2A-M5` — Real Linux Qualification Suite (`T-OCI-01` through `T-OCI-16`)
-- **Objective:** Establish a real Linux qualification test suite (`tests/oci_runtime_linux_qual.rs`, Linux-gated + env-opted so non-Linux/Termux local dev builds don't spoof success) compiling small harmless static synthetic probe binaries and proving **real kernel enforcement** for `EROFS`, host Canary denial, `ENETUNREACH` netns, `memory.max` OOM (`137`), `cpu.max` throttle, `pids.max` fork block, `NoNewPrivs: 1` / `CapEff: 0` / `Seccomp: 2` (`ptrace` `EPERM`), zero leaked FDs, and real `SIGKILL` + `crun` cleanup.
-- **Files / Modules Expected to Change:** `crates/nsep-core/tests/oci_runtime_linux_qual.rs` (new) + test fixture probe crate/script builders inside test workspace.
-- **Prerequisites:** `P2A-M4` + accessible Linux VM/runner with `crun`, userns, cgroups v2, `Delegate=yes`.
-- **Acceptance Criteria:** All 16 behavioral tests pass genuinely on Linux with `crun` (and baseline verified on `runc` compatibility pass).
-- **Security Tests:** Direct execution of Tier 3 matrix (`T-OCI-01`..`T-OCI-16`).
-- **Failure Conditions:** Any test merely parsing JSON instead of triggering/observing kernel failure behavior.
-- **Rollback Strategy:** Test-only milestone.
+### `P2A-M5` — Real Linux Qualification Suite (`T-OCI-01` through `T-OCI-16`) *(HARNESS IMPLEMENTED — REAL LINUX EXECUTION BLOCKED)*
+- **Status:** **HARNESS IMPLEMENTED / LINUX EXECUTION BLOCKED.** Complete Tier 3 behavioral qualification suite (`real_linux_oci_behavioral_qualification_t_oci_01_to_16`) with compiled static Linux C probe covering `EROFS`, `/tmp` `tmpfs` `ENOSPC`, host isolation, `NoNewPrivs: 1`/`CapEff: 0`/`Seccomp: 2`, `netns` `ENETUNREACH`, `memory.max` OOM (`137`), `cpu.max` throttle, `pids.max` `EAGAIN`, `ptrace`/`bpf`/`keyctl` seccomp blocks, `20 MiB` bounded pipe drainer, timeout, orphan reap + rotation, and `runc` compatibility is implemented in [`crates/nsep-core/tests/oci_linux_qualification_p2a_m5.rs`](file:///data/data/com.termux/files/home/crates/nsep-core/tests/oci_linux_qualification_p2a_m5.rs).
+- **Observed Qualification Blockers:**
+  - Local dev host (Android/Termux `aarch64-linux-android`): `Unsupported` by Linux namespaces/cgroups v2/systemd (`HostCapabilityProbe`).
+  - Connected GitHub-hosted `ubuntu-latest` (`ubuntu-24.04`, kernel `7.0.0-1020-azure`, [Run `49114428094`](https://github.com/AdityaDevXYZ/Oort/actions/runs/49114428094)): pinned `crun 1.21.0` SHA-256 verified cleanly, **but** `cgroups_v2` reported `Unavailable` (`process_cgroup=/system.slice/hosted-compute-agent.service`, child cgroup creation failed `Permission denied (os error 13)`, `DBUS_SESSION_BUS_ADDRESS=unset`) and `kernel.apparmor_restrict_unprivileged_userns = 1` was enabled. Rootful/`sudo` spoofing is strictly prohibited.
+- **Unblocking Requirement:** Execute `cargo test -p nsep-core --test oci_linux_qualification_p2a_m5 -- --ignored --nocapture` with `OORT_OCI_QUAL_CRUN_BIN` and `OORT_OCI_QUAL_CRUN_SHA256` on a real unprivileged Linux VM / self-hosted runner with `Delegate=yes` user slice + permitted unprivileged user namespaces.
 
-### `P2A-M6` — CLI Runtime Integration & Control-Plane Operational Commands
-- **Objective:** Wire `OciRuntimeAdapter` into `oort-cp deploy` and `oort-cp update` (selectable via `--runtime oci` / default enclave runtime config while retaining `--runtime simulated` explicitly gated by `SimulationPolicy`), add `oort-cp runtime cleanup` (complementing `oort-cp runtime check` from `P2A-M1` by running `recover` + orphan reaper), and evaluate/implement narrowed `L1` lock release during long `Running` monitor windows only if `PendingExecutionTx` contention tests pass cleanly.
-- **Files / Modules Expected to Change:** `crates/oort-cp/src/main.rs`, `crates/oort-cp/tests/cli_e2e.rs`, `crates/nsep-core/src/control_plane.rs`.
-- **Prerequisites:** `P2A-M5`.
-- **Acceptance Criteria:** `oort-cp deploy` refuses `SimulationPolicy::ProhibitSimulated` unless runtime passes full verified OCI qualification; `cli_e2e.rs` passes both mocked & Linux OCI end-to-end runs.
-- **Security Tests:** CLI `--runtime simulated` rejected on `ProhibitSimulated` capsules (`exit != 0`); `--runtime oci` rejected fail-closed on unqualified Termux/host.
-- **Failure Conditions:** CLI silently falling back from failed OCI initialization to `SimulatedWorkloadRuntime` (forbidden!).
-- **Rollback Strategy:** Revert CLI flags to Phase 1 default (`SimulatedWorkloadRuntime`) cleanly while retaining core tests.
+### `P2A-M6` — CLI Runtime Integration & Control-Plane Operational Commands *(IMPLEMENTED — TIER 1/2 VERIFIED)*
+- **Status:** **IMPLEMENTED** (`OciRuntimeAdapter`, `WorkloadRuntime::as_oci_adapter`, `oort-cp deploy` / `update` `--runtime`, `--runtime-bin`, `--runtime-sha256`, `--runtime-kind`, `--oci-state-dir`, `--cgroup-manager`, `--arg` with zero simulation fallback, plus `oort-cp runtime cleanup [--reconcile]` and `recover_local_enclave_runtime_and_orphans[_at_trust_store_path]`). Preserved continuous exclusive `L1` enclave locking for strong Phase 2-A serialization (`L1` lock splitting deferred cleanly).
+- **Implemented Files:** [`crates/nsep-core/src/oci_runtime/adapter.rs`](file:///data/data/com.termux/files/home/crates/nsep-core/src/oci_runtime/adapter.rs), [`crates/nsep-core/src/providers.rs`](file:///data/data/com.termux/files/home/crates/nsep-core/src/providers.rs), [`crates/nsep-core/src/control_plane.rs`](file:///data/data/com.termux/files/home/crates/nsep-core/src/control_plane.rs), [`crates/oort-cp/src/main.rs`](file:///data/data/com.termux/files/home/crates/oort-cp/src/main.rs), [`crates/oort-cp/tests/cli_e2e.rs`](file:///data/data/com.termux/files/home/crates/oort-cp/tests/cli_e2e.rs).
+- **Verified Tests:** `cli_oci_fail_closed_and_runtime_cleanup` in `cli_e2e.rs` and `control_plane::oci_adapter_tests`.
 
-### `P2A-M7` — Phase 2-A Verification, Documentation Update & Gate Review
-- **Objective:** Update `ARCHITECTURE.md`, `THREAT_MODEL.md`, `ROADMAP.md`, `SECURITY_INVARIANTS.md`, and run complete local + connected Linux CI gates (`cargo fmt`, `clippy -D warnings`, `cargo test --locked`, `cargo-audit`, `cargo-deny`, Linux runtime qualification transcript).
-- **Files / Modules Expected to Change:** `docs/`, `.github/workflows/` (if adding qualified Linux runner job).
-- **Prerequisites:** `P2A-M1`..`P2A-M6`.
-- **Acceptance Criteria:** Zero regressions in Phase 1 `AUDIT-001`..`AUDIT-012` suite (`124+` tests) + all Phase 2-A behavioral OCI tests green; clear separation preserved before beginning **Phase 2-B (AEAD sealing)**.
-- **Failure Conditions:** Any unverified security guarantee claimed without kernel test evidence.
-- **Rollback Strategy:** Documentation/tag gate only.
+### `P2A-M7` — Phase 2-A Verification, Documentation Update & Gate Review *(BLOCKED PENDING `P2A-M5` LINUX EXECUTION)*
+- **Status:** **CODE & DOCS SYNCHRONIZED — EXIT GATE BLOCKED ON `P2A-M5`.** Local and CI `fmt`, `clippy -D warnings`, `cargo test` (`146` non-ignored tests on Ubuntu), `cargo-audit`, and `cargo-deny` all pass; Phase 2-A exit closure remains **`PHASE 2-A IMPLEMENTATION SUBSTANTIALLY COMPLETE — LINUX QUALIFICATION BLOCKED`** (`docs/SECURITY_ASSURANCE/PHASE_2_A_EXIT_CRITERIA.md`) until `P2A-M5` executes on a real rootless Linux host. Phase 2-B MUST NOT begin prematurely under `COND` gates unless explicitly approved.
 
 ---
 
