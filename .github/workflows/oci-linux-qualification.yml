@@ -46,23 +46,106 @@ jobs:
     runs-on: [self-hosted, linux, x64, oort-oci-rootless]
     steps:
       - name: Verify non-root execution identity and strict input format
+        env:
+          CRUN_PATH: ${{ inputs.crun_path }}
+          CRUN_SHA256: ${{ inputs.crun_sha256 }}
+          RUNC_PATH: ${{ inputs.runc_path }}
+          RUNC_SHA256: ${{ inputs.runc_sha256 }}
+          CGROUP_MANAGER: ${{ inputs.cgroup_manager }}
         run: |
           set -euo pipefail
           if [ "$(id -u)" -eq 0 ]; then
             echo "::error::Qualification job refuses execution as UID 0; rootless dedicated runner user required."
             exit 1
           fi
-          printf '%s' "${{ inputs.crun_sha256 }}" | grep -Eq '^[0-9a-f]{64}$'
-          if [ -n "${{ inputs.runc_path }}" ]; then
-            printf '%s' "${{ inputs.runc_sha256 }}" | grep -Eq '^[0-9a-f]{64}$'
+
+          validate_runtime_path() {
+            local label="$1"
+            local val="$2"
+            local cleaned
+            cleaned="$(printf '%s' "$val" | LC_ALL=C tr -d '\001-\037\177')"
+            if [ "$val" != "$cleaned" ]; then
+              echo "::error::${label} contains control characters or newlines."
+              exit 1
+            fi
+            case "$val" in
+              "")
+                echo "::error::${label} must not be empty."
+                exit 1
+                ;;
+              /*) ;;
+              *)
+                echo "::error::${label} must be an absolute path starting with '/'."
+                exit 1
+                ;;
+            esac
+            case "$val" in
+              *//*|*/../*|*/..|*/./*|*/.|*/)
+                echo "::error::${label} contains unsafe or non-canonical path components."
+                exit 1
+                ;;
+            esac
+            if ! printf '%s' "$val" | LC_ALL=C grep -Eq '^/[A-Za-z0-9._/+-]+$'; then
+              echo "::error::${label} contains unsupported characters."
+              exit 1
+            fi
+          }
+
+          validate_sha256() {
+            local label="$1"
+            local val="$2"
+            local cleaned
+            cleaned="$(printf '%s' "$val" | LC_ALL=C tr -d '\001-\037\177')"
+            if [ "$val" != "$cleaned" ]; then
+              echo "::error::${label} contains control characters or newlines."
+              exit 1
+            fi
+            if ! printf '%s' "$val" | LC_ALL=C grep -Eq '^[0-9a-f]{64}$'; then
+              echo "::error::${label} must be exactly 64 lowercase hexadecimal characters."
+              exit 1
+            fi
+          }
+
+          validate_runtime_path "CRUN_PATH" "$CRUN_PATH"
+          validate_sha256 "CRUN_SHA256" "$CRUN_SHA256"
+
+          if [ -n "$RUNC_PATH" ] && [ -z "$RUNC_SHA256" ]; then
+            echo "::error::RUNC_PATH requires RUNC_SHA256 to also be supplied."
+            exit 1
           fi
+          if [ -z "$RUNC_PATH" ] && [ -n "$RUNC_SHA256" ]; then
+            echo "::error::RUNC_SHA256 requires RUNC_PATH to also be supplied."
+            exit 1
+          fi
+          if [ -n "$RUNC_PATH" ]; then
+            validate_runtime_path "RUNC_PATH" "$RUNC_PATH"
+            validate_sha256 "RUNC_SHA256" "$RUNC_SHA256"
+          fi
+
+          cleaned_mgr="$(printf '%s' "$CGROUP_MANAGER" | LC_ALL=C tr -d '\001-\037\177')"
+          if [ "$CGROUP_MANAGER" != "$cleaned_mgr" ]; then
+            echo "::error::CGROUP_MANAGER contains control characters or newlines."
+            exit 1
+          fi
+          case "$CGROUP_MANAGER" in
+            systemd|auto) ;;
+            *)
+              echo "::error::CGROUP_MANAGER must be 'systemd' or 'auto'."
+              exit 1
+              ;;
+          esac
 
       - name: Checkout repository (read-only, no persisted credentials)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
-      - name: Ensure fail-closed host capability prerequisites and pinned crun binary
+      - name: Ensure fail-closed host capability prerequisites and pinned runtime binaries
+        env:
+          CRUN_PATH: ${{ inputs.crun_path }}
+          CRUN_SHA256: ${{ inputs.crun_sha256 }}
+          RUNC_PATH: ${{ inputs.runc_path }}
+          RUNC_SHA256: ${{ inputs.runc_sha256 }}
         run: |
           set -euo pipefail
           STATE_DIR="$(mktemp -d)"
@@ -70,34 +153,60 @@ jobs:
           trap 'rm -rf "$STATE_DIR"' EXIT
 
           cargo run --locked -p oort-cp -- runtime check \
-            --runtime-bin "${{ inputs.crun_path }}" \
-            --runtime-sha256 "${{ inputs.crun_sha256 }}" \
+            --runtime-bin "$CRUN_PATH" \
+            --runtime-sha256 "$CRUN_SHA256" \
             --runtime-kind crun \
             --state-dir "$STATE_DIR" \
             --active-cgroup-probe \
             --strict \
-            --json | tee /tmp/oort_qual_host_probe.json
+            --json | tee "$STATE_DIR/oort_qual_host_probe_crun.json"
+
+          if [ -n "$RUNC_PATH" ] && [ -n "$RUNC_SHA256" ]; then
+            cargo run --locked -p oort-cp -- runtime check \
+              --runtime-bin "$RUNC_PATH" \
+              --runtime-sha256 "$RUNC_SHA256" \
+              --runtime-kind runc \
+              --state-dir "$STATE_DIR" \
+              --active-cgroup-probe \
+              --strict \
+              --json | tee "$STATE_DIR/oort_qual_host_probe_runc.json"
+          fi
 
       - name: Execute Tier 3 Behavioral Kernel Qualification (T-OCI-01..16)
         env:
-          OORT_OCI_QUAL_CRUN_BIN: ${{ inputs.crun_path }}
-          OORT_OCI_QUAL_CRUN_SHA256: ${{ inputs.crun_sha256 }}
-          OORT_OCI_QUAL_CGROUP_MANAGER: ${{ inputs.cgroup_manager }}
-          OORT_OCI_QUAL_RUNC_BIN: ${{ inputs.runc_path }}
-          OORT_OCI_QUAL_RUNC_SHA256: ${{ inputs.runc_sha256 }}
+          CRUN_PATH: ${{ inputs.crun_path }}
+          CRUN_SHA256: ${{ inputs.crun_sha256 }}
+          RUNC_PATH: ${{ inputs.runc_path }}
+          RUNC_SHA256: ${{ inputs.runc_sha256 }}
+          CGROUP_MANAGER: ${{ inputs.cgroup_manager }}
         run: |
           set -euo pipefail
+          export OORT_OCI_QUAL_CRUN_BIN="$CRUN_PATH"
+          export OORT_OCI_QUAL_CRUN_SHA256="$CRUN_SHA256"
+          export OORT_OCI_QUAL_CGROUP_MANAGER="$CGROUP_MANAGER"
+
+          if [ -n "$RUNC_PATH" ] && [ -n "$RUNC_SHA256" ]; then
+            export OORT_OCI_QUAL_RUNC_BIN="$RUNC_PATH"
+            export OORT_OCI_QUAL_RUNC_SHA256="$RUNC_SHA256"
+            RUNC_STATUS="QUALIFIED (optional T-OCI-15 executed with ${RUNC_PATH}, SHA-256: ${RUNC_SHA256})"
+          else
+            unset OORT_OCI_QUAL_RUNC_BIN OORT_OCI_QUAL_RUNC_SHA256 || true
+            RUNC_STATUS="NOT CONFIGURED (OPTIONAL — runc compatibility remains UNQUALIFIED)"
+          fi
+
           cargo test -p nsep-core \
             --test oci_linux_qualification_p2a_m5 \
             --locked -- --ignored --nocapture
 
           echo "================================================================"
-          echo "QUALIFICATION SUCCESSFULLY COMPLETED (T-OCI-01..16 VERIFIED)"
+          echo "MANDATORY CRUN TIER 3 QUALIFICATION COMPLETED (T-OCI-01..16 VERIFIED)"
+          echo "OPTIONAL RUNC COMPATIBILITY: ${RUNC_STATUS}"
           echo "================================================================"
           {
-            echo "## QUALIFICATION SUCCESSFULLY COMPLETED"
+            echo "## MANDATORY CRUN TIER 3 QUALIFICATION COMPLETED"
             echo ""
             echo "- Runner: \`${RUNNER_NAME}\` (\`$(uname -sr)\`, \`$(uname -m)\`)"
-            echo "- Runtime (\`crun\`): \`${{ inputs.crun_path }}\` (pinned SHA-256: \`${{ inputs.crun_sha256 }}\`)"
+            echo "- Mandatory Primary Runtime (\`crun\`): **QUALIFIED** (\`${CRUN_PATH}\`, SHA-256: \`${CRUN_SHA256}\`)"
+            echo "- Optional Secondary Runtime (\`runc\`, \`T-OCI-15\`): **${RUNC_STATUS}**"
             echo "- Behavioral Tier 3 suite: \`oci_linux_qualification_p2a_m5\` PASSED"
           } >> "$GITHUB_STEP_SUMMARY"

@@ -39,7 +39,7 @@ Switching tests to `sudo crun` or globally disabling AppArmor is explicitly proh
 
 ---
 
-## 3. Isolated VM Provisioning Script
+## 3. Isolated VM Provisioning Script & Scope Boundaries
 
 Inside a freshly booted, dedicated Debian/Ubuntu Linux qualification VM, run:
 
@@ -47,7 +47,22 @@ Inside a freshly booted, dedicated Debian/Ubuntu Linux qualification VM, run:
 sudo ./scripts/prepare-rootless-linux-qual-vm.sh --confirm-dedicated-vm --user oort-qual --with-runc
 ```
 
-The script refuses to run on Android/Termux, refuses non-systemd environments or shared `hosted-compute-agent` runners, delegates `cpu memory pids io` only to user slices, enables linger only for `oort-qual`, installs `crun` (`+ runc` with `--with-runc`), `uidmap`, `gcc`, `libc6-dev`, configures narrow per-binary AppArmor `userns,` profiles when needed without disabling system AppArmor globally, and outputs the exact pinned binary path and SHA-256.
+### Operator Assertion vs. Proof of Disposability
+
+- `--confirm-dedicated-vm` is strictly a **manual operator assertion** confirming that the host is an isolated, disposable single-purpose VM. It provides **no** technical, hypervisor, or cryptographic proof of VM isolation or disposability; the operator must independently establish host isolation and disposability before running the script.
+- The script never executes OCI qualification itself, never runs `sudo crun`, never disables AppArmor globally (`kernel.apparmor_restrict_unprivileged_userns` stays intact), and aborts cleanly via an `EXIT` cleanup trap without overwriting conflicting existing configuration files.
+
+### Exact Split of VM-Wide vs. User-Scoped Actions
+
+| Scope | Concrete Changes Applied by `prepare-rootless-linux-qual-vm.sh` |
+| :--- | :--- |
+| **Entire Disposable VM (`[VM-WIDE]`)** | 1. Installs distro tooling via `apt-get` (`crun`, `uidmap`, `dbus-user-session`, `systemd-container`, `gcc`, `libc6-dev`, `jq`, `curl`, optional `apparmor-utils`, optional `runc`).<br>2. Installs `/etc/systemd/system/user@.service.d/oort-delegate.conf` setting `Delegate=cpu memory pids io` across systemd `user@.service` instances (preserving identical config; aborting on conflicting existing config).<br>3. When `kernel.apparmor_restrict_unprivileged_userns=1` and no existing AppArmor profile attaches to the resolved binary, installs narrow binary-scoped `/etc/apparmor.d/oort-{crun,runc}-rootless` (`userns,` only) while keeping global restriction enabled and refusing to overwrite unrelated profiles. |
+| **Dedicated User Only (`[USER:oort-qual]`)** | 1. Creates or validates non-root user `oort-qual` (`uid >= 1000`, refusing `root`/system accounts).<br>2. Validates `/etc/subuid` and `/etc/subgid` for overlaps, undersized blocks (`< 65536`), asymmetric state, numeric UID collisions, or malformed entries; preserves a valid allocation or assigns the lowest non-overlapping `65,536`-ID block `>= 100000` absent from both tables.<br>3. Enables systemd linger (`loginctl enable-linger oort-qual`) and verifies delegated `cpu`, `memory`, and `pids` controllers under `user@<UID>.service/cgroup.controllers`. |
+
+### Additional Runtime & Environment Preflight Checks Inside the Script
+
+- Verifies pure Linux `x86_64`/`aarch64`, PID 1 systemd, absence of Termux/Android and `hosted-compute-agent.service`, pure unified cgroup v2 (`cpu`/`memory`/`pids` in `/sys/fs/cgroup/cgroup.controllers` with zero hybrid cgroup v1 mounts), and kernel userns availability (`user.max_user_namespaces > 0`, `unprivileged_userns_clone != 0`).
+- Verifies resolved non-symlink regular `/usr/bin/crun` (`>= 1.8`) and optional `/usr/bin/runc` (`>= 1.1`) are root-owned (`uid=0`), have no setuid/setgid or group/world-write bits (`mode & 06022 == 0`), reside in root-owned non-writable directories, and prints their exact pinned SHA-256 digests.
 
 ---
 
@@ -105,17 +120,27 @@ cargo test -p nsep-core \
 
 ---
 
-## 5. Dedicated Self-Hosted GitHub Actions Runner Setup
+## 5. Dedicated Self-Hosted GitHub Actions Runner & Workflow Model
 
-To run [`.github/workflows/oci-linux-qualification.yml`](file:///data/data/com.termux/files/home/.github/workflows/oci-linux-qualification.yml) manually from GitHub:
+### Mandatory Pre-Registration Conditions
 
-1. **Dedicated Disposable VM:** Provision a single-purpose VM matching §2; never share it with build caches holding secrets or unrelated repositories.
-2. **Non-Root Service Account:** Install and run the GitHub Actions runner strictly as non-root `oort-qual` (`systemctl --user` service or lingered session under `user.slice`, NEVER `root`).
-3. **Ephemeral Registration:** Register with `--ephemeral --labels linux,x64,oort-oci-rootless` (`self-hosted` is added automatically) so the VM resets or re-images cleanly after each job.
-4. **Hard Workflow Controls (Already Configured):**
-   - `workflow_dispatch` only (`if: github.ref == 'refs/heads/main'`), forbidding PR or fork triggers.
-   - `permissions: contents: read`, `persist-credentials: false`, zero repository secrets exposed.
-   - Refuses `uid == 0` execution and enforces `oort-cp runtime check --strict` before running Tier 3.
+Do **not** register a self-hosted runner until all of the following conditions are independently satisfied:
+
+1. **Independently Verified Disposable VM:** Operator has verified that the host matches §2 inside an isolated single-purpose VM with zero shared secrets, unrelated repos, or multi-tenant workloads.
+2. **Provisioned Non-Root `oort-qual` Session:** `oort-qual` (`uid >= 1000`) runs inside a lingered `user.slice` systemd session with delegated `cpu`, `memory`, `pids` controllers, verified non-overlapping `/etc/subuid`/`/etc/subgid`, and narrow binary AppArmor profiles (never root / UID 0).
+3. **Ephemeral Single-Job Registration:** Install the GitHub Actions runner strictly as non-root `oort-qual` and register with `--ephemeral --labels linux,x64,oort-oci-rootless` (`self-hosted` is added automatically), tearing down / re-imaging the VM immediately after completion.
+
+### Workflow Security & Input-Handling Model ([`.github/workflows/oci-linux-qualification.yml`](file:///data/data/com.termux/files/home/.github/workflows/oci-linux-qualification.yml))
+
+1. **Zero Direct Shell Interpolation:** No `${{ inputs.* }}` expression appears inside any `run:` block. All `workflow_dispatch` inputs (`crun_path`, `crun_sha256`, `runc_path`, `runc_sha256`, `cgroup_manager`) are bound exclusively via step-level `env:` (`$CRUN_PATH`, `$CRUN_SHA256`, `$RUNC_PATH`, `$RUNC_SHA256`, `$CGROUP_MANAGER`) before entering shell validation.
+2. **Strict Pre-Checkout Validation:** Step 1 rejects `uid == 0`, strips/checks control characters and newlines before regex checks (preventing multiline `grep` bypasses), requires canonical clean absolute paths (`^/[A-Za-z0-9._/+-]+$` without `..` traversal), requires strict 64 lowercase hex SHA-256 digests, rejects asymmetric `(RUNC_PATH, RUNC_SHA256)` pairs, and enforces `CGROUP_MANAGER` ∈ `{systemd, auto}`. `oort-cp runtime check --strict` and `RuntimeBinaryVerifier` then re-verify binary paths, ownership, modes, and pinned digests in Rust.
+3. **Trigger & Privilege Restrictions:** `workflow_dispatch` only (`if: github.ref == 'refs/heads/main'`), forbidding PR/fork/schedule runs, `permissions: contents: read`, `persist-credentials: false`, and zero repository secrets exposed.
+
+### CI Success vs. `crun` Qualification vs. Optional `runc` Compatibility
+
+- **Normal Hosted CI (`security-ci.yml`)** emits **`STATIC CI PASSED — OCI TIER 3 QUALIFICATION NOT YET ESTABLISHED`** and proves static/Tier 1/2/supply-chain gates only — never Tier 3 Linux kernel enforcement.
+- **Mandatory `crun` Qualification (`T-OCI-01`..`T-OCI-16`):** Only passing every mandatory `crun` test in `oci_linux_qualification_p2a_m5` allows the workflow to emit `MANDATORY CRUN TIER 3 QUALIFICATION COMPLETED`.
+- **Optional `runc` Compatibility (`T-OCI-15`):** Supplying both `runc_path` and `runc_sha256` adds `oort-cp runtime check --strict --runtime-kind runc` and runs the optional `T-OCI-15` `runc` verification pass (`QUALIFIED`). When omitted, `OORT_OCI_QUAL_RUNC_*` stays unset and both the workflow summary and test log explicitly state that `runc` compatibility remains **`UNQUALIFIED`** (never silently implied).
 
 ---
 

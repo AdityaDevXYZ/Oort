@@ -332,6 +332,467 @@ fn t_oci_public_contract_v3_fail_closed_host_adapter_and_strict_spec_guards() {
     let _ = SeccompProfile::StrictAllowlist;
 }
 
+fn parse_optional_runc_env_pair(
+    bin: Option<String>,
+    sha: Option<String>,
+) -> Result<Option<(String, String)>, String> {
+    let bin = bin.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let sha = sha.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    match (bin, sha) {
+        (None, None) => Ok(None),
+        (Some(b), Some(s)) => Ok(Some((b, s))),
+        (Some(_), None) => Err(
+            "OORT_OCI_QUAL_RUNC_BIN set without non-empty OORT_OCI_QUAL_RUNC_SHA256".to_string(),
+        ),
+        (None, Some(_)) => Err(
+            "OORT_OCI_QUAL_RUNC_SHA256 set without non-empty OORT_OCI_QUAL_RUNC_BIN".to_string(),
+        ),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn t_oci_qualification_workflow_and_input_validation_hardening() {
+    let r = parse_optional_runc_env_pair(Some(String::new()), Some(String::new())).unwrap();
+    assert!(r.is_none());
+    assert!(parse_optional_runc_env_pair(Some("/usr/bin/runc".into()), None).is_err());
+    assert!(parse_optional_runc_env_pair(None, Some("a".repeat(64))).is_err());
+    assert!(
+        parse_optional_runc_env_pair(Some("/usr/bin/runc".into()), Some("a".repeat(64)))
+            .unwrap()
+            .is_some()
+    );
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let qual_wf_path = repo_root.join(".github/workflows/oci-linux-qualification.yml");
+    let sec_ci_path = repo_root.join(".github/workflows/security-ci.yml");
+
+    let qual_wf = fs::read_to_string(&qual_wf_path).unwrap();
+    let sec_ci = fs::read_to_string(&sec_ci_path).unwrap();
+
+    // Ensure security-ci.yml keeps static-only banner and zero inputs interpolation.
+    assert!(sec_ci.contains("STATIC CI PASSED — OCI TIER 3 QUALIFICATION NOT YET ESTABLISHED"));
+    assert!(!sec_ci.contains("${{ inputs."));
+
+    // Strict structural security properties for oci-linux-qualification.yml:
+    assert!(qual_wf.contains("workflow_dispatch:"));
+    assert!(!qual_wf.contains("\n  push:"));
+    assert!(!qual_wf.contains("\n  pull_request:"));
+    assert!(!qual_wf.contains("\n  pull_request_target:"));
+    assert!(!qual_wf.contains("\n  schedule:"));
+    assert!(qual_wf.contains("if: github.ref == 'refs/heads/main'"));
+    assert!(qual_wf.contains("runs-on: [self-hosted, linux, x64, oort-oci-rootless]"));
+    assert!(qual_wf.contains("contents: read"));
+    assert!(qual_wf.contains("persist-credentials: false"));
+    assert!(!qual_wf.contains("${{ secrets."));
+    assert!(!qual_wf.contains("secrets.GITHUB_TOKEN"));
+    assert!(
+        !qual_wf.contains('\t'),
+        "YAML workflow must not contain tab characters"
+    );
+    assert!(qual_wf.contains("NOT CONFIGURED (OPTIONAL — runc compatibility remains UNQUALIFIED)"));
+
+    // Verify EVERY `${{ inputs.* }}` expression appears ONLY as an `env:` key mapping value,
+    // and ZERO `${{ inputs.* }}` appear inside any `run:` block or non-env expression.
+    let mut in_run_block = false;
+    let mut run_indent = 0usize;
+    let mut first_run_script = String::new();
+    let mut capturing_first_run = false;
+    for (idx, line) in qual_wf.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        if in_run_block {
+            if !trimmed.is_empty() && indent <= run_indent {
+                in_run_block = false;
+                capturing_first_run = false;
+            } else {
+                assert!(
+                    !line.contains("${{ inputs."),
+                    "line {line_no}: unsafe direct `${{{{ inputs.* }}}}` interpolation inside `run:` block: {line}"
+                );
+                if capturing_first_run {
+                    let strip_len = (run_indent + 2).min(line.len());
+                    let sliced = if line.len() >= strip_len
+                        && line.as_bytes()[..strip_len].iter().all(|&b| b == b' ')
+                    {
+                        &line[strip_len..]
+                    } else {
+                        trimmed
+                    };
+                    first_run_script.push_str(sliced);
+                    first_run_script.push('\n');
+                }
+                continue;
+            }
+        } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            assert_eq!(
+                indent % 2,
+                0,
+                "line {line_no}: YAML indentation outside block scalar must be 2-space aligned: {line}"
+            );
+            if line.contains("${{ inputs.") {
+                assert!(
+                    trimmed.starts_with("CRUN_PATH: ${{ inputs.crun_path }}")
+                        || trimmed.starts_with("CRUN_SHA256: ${{ inputs.crun_sha256 }}")
+                        || trimmed.starts_with("RUNC_PATH: ${{ inputs.runc_path }}")
+                        || trimmed.starts_with("RUNC_SHA256: ${{ inputs.runc_sha256 }}")
+                        || trimmed.starts_with("CGROUP_MANAGER: ${{ inputs.cgroup_manager }}"),
+                    "line {line_no}: `${{{{ inputs.* }}}}` permitted ONLY in explicit step env bindings: {line}"
+                );
+            }
+        }
+        if trimmed == "run: |" {
+            in_run_block = true;
+            run_indent = indent;
+            if first_run_script.is_empty() {
+                capturing_first_run = true;
+            }
+        } else if trimmed.starts_with("run:") {
+            assert!(
+                !line.contains("${{ inputs."),
+                "line {line_no}: unsafe single-line `run:` interpolation: {line}"
+            );
+        }
+    }
+    assert!(
+        first_run_script.contains("validate_runtime_path")
+            && first_run_script.contains("CRUN_PATH")
+            && first_run_script.contains("RUNC_SHA256")
+            && first_run_script.contains("CGROUP_MANAGER"),
+        "failed to extract workflow input validation script"
+    );
+
+    let run_validator = |crun_p: &str, crun_s: &str, runc_p: &str, runc_s: &str, mgr: &str| {
+        Command::new("bash")
+            .arg("-e")
+            .arg("-c")
+            .arg(&first_run_script)
+            .env("CRUN_PATH", crun_p)
+            .env("CRUN_SHA256", crun_s)
+            .env("RUNC_PATH", runc_p)
+            .env("RUNC_SHA256", runc_s)
+            .env("CGROUP_MANAGER", mgr)
+            .output()
+            .expect("bash must run workflow input validator")
+    };
+
+    let good_sha = "a".repeat(64);
+    let good_runc_sha = "b".repeat(64);
+
+    // Valid mandatory crun only (optional runc empty) with both cgroup choices.
+    for mgr in ["systemd", "auto"] {
+        let ok = run_validator("/usr/bin/crun", &good_sha, "", "", mgr);
+        assert!(
+            ok.status.success(),
+            "expected valid crun-only inputs to pass for {mgr}: stderr={}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+    }
+
+    // Valid crun + runc pair.
+    let ok_both = run_validator(
+        "/usr/bin/crun",
+        &good_sha,
+        "/usr/bin/runc",
+        &good_runc_sha,
+        "systemd",
+    );
+    assert!(ok_both.status.success());
+
+    // Adversarial rejections:
+    let bad_cases: &[(&str, &str, &str, &str, &str, &str)] = &[
+        ("relative_path", "bin/crun", &good_sha, "", "", "systemd"),
+        ("empty_path", "", &good_sha, "", "", "systemd"),
+        ("root_slash", "/", &good_sha, "", "", "systemd"),
+        (
+            "traversal_dotdot",
+            "/usr/bin/../sbin/crun",
+            &good_sha,
+            "",
+            "",
+            "systemd",
+        ),
+        (
+            "newline_injection",
+            "/usr/bin/crun\necho pwned",
+            &good_sha,
+            "",
+            "",
+            "systemd",
+        ),
+        (
+            "cr_injection",
+            "/usr/bin/crun\r/usr/bin/evil",
+            &good_sha,
+            "",
+            "",
+            "systemd",
+        ),
+        (
+            "cmd_subst_metachar",
+            "/usr/bin/$(whoami)",
+            &good_sha,
+            "",
+            "",
+            "systemd",
+        ),
+        (
+            "space_in_path",
+            "/tmp/crun evil",
+            &good_sha,
+            "",
+            "",
+            "systemd",
+        ),
+        (
+            "upper_sha",
+            "/usr/bin/crun",
+            &"A".repeat(64),
+            "",
+            "",
+            "systemd",
+        ),
+        ("short_sha", "/usr/bin/crun", "deadbeef", "", "", "systemd"),
+        (
+            "newline_sha",
+            "/usr/bin/crun",
+            &format!("{good_sha}\nextra"),
+            "",
+            "",
+            "systemd",
+        ),
+        (
+            "runc_path_only",
+            "/usr/bin/crun",
+            &good_sha,
+            "/usr/bin/runc",
+            "",
+            "systemd",
+        ),
+        (
+            "runc_sha_only",
+            "/usr/bin/crun",
+            &good_sha,
+            "",
+            &good_runc_sha,
+            "systemd",
+        ),
+        (
+            "runc_bad_path",
+            "/usr/bin/crun",
+            &good_sha,
+            "runc",
+            &good_runc_sha,
+            "systemd",
+        ),
+        (
+            "bad_cgroup_choice",
+            "/usr/bin/crun",
+            &good_sha,
+            "",
+            "",
+            "cgroupfs",
+        ),
+        (
+            "bad_cgroup_inject",
+            "/usr/bin/crun",
+            &good_sha,
+            "",
+            "",
+            "systemd;id",
+        ),
+        (
+            "bad_cgroup_nl",
+            "/usr/bin/crun",
+            &good_sha,
+            "",
+            "",
+            "systemd\nauto",
+        ),
+    ];
+    for (name, cp, cs, rp, rs, mgr) in bad_cases {
+        let res = run_validator(cp, cs, rp, rs, mgr);
+        assert!(
+            !res.status.success(),
+            "adversarial input case `{name}` unexpectedly succeeded!"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn t_oci_vm_prep_script_subid_allocator_and_guards() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let script_path = repo_root.join("scripts/prepare-rootless-linux-qual-vm.sh");
+    let script = fs::read_to_string(&script_path).unwrap();
+
+    // Parse-only syntax check (never executes provisioning script on host).
+    let syntax = Command::new("bash")
+        .arg("-n")
+        .arg(&script_path)
+        .output()
+        .expect("bash -n should execute");
+    assert!(
+        syntax.status.success(),
+        "bash -n failed: {}",
+        String::from_utf8_lossy(&syntax.stderr)
+    );
+
+    // Static safety requirements inside VM provisioning script (checking non-comment lines too).
+    for non_comment in script.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        assert!(!non_comment.contains("apparmor_restrict_unprivileged_userns=0"));
+        assert!(!non_comment.contains("apparmor_restrict_unprivileged_userns = 0"));
+        assert!(!non_comment.contains("sudo crun"));
+    }
+    assert!(script.contains("manual operator assertion"));
+    assert!(script.contains("hosted-compute-agent.service"));
+    assert!(script.contains("oort-delegate.conf"));
+
+    // Extract ONLY the pure awk helper function for offline fixture testing against TempDir.
+    let begin_marker = "# BEGIN OORT_SUBID_VALIDATOR";
+    let end_marker = "# END OORT_SUBID_VALIDATOR";
+    let start_idx = script
+        .find(begin_marker)
+        .expect("missing BEGIN OORT_SUBID_VALIDATOR marker");
+    let end_idx = script
+        .find(end_marker)
+        .expect("missing END OORT_SUBID_VALIDATOR marker");
+    let subid_fn = &script[start_idx..end_idx];
+
+    let tmp = TempDir::new().unwrap();
+    let subuid_p = tmp.path().join("subuid");
+    let subgid_p = tmp.path().join("subgid");
+
+    let run_plan = |user: &str, uid: &str, subuid_txt: &str, subgid_txt: &str| {
+        fs::write(&subuid_p, subuid_txt).unwrap();
+        fs::write(&subgid_p, subgid_txt).unwrap();
+        let cmd = format!("{subid_fn}\nplan_subid_allocation \"$1\" \"$2\" \"$3\" \"$4\"");
+        Command::new("bash")
+            .arg("-euo")
+            .arg("pipefail")
+            .arg("-c")
+            .arg(cmd)
+            .arg("subid-test")
+            .arg(user)
+            .arg(uid)
+            .arg(&subuid_p)
+            .arg(&subgid_p)
+            .output()
+            .expect("bash should execute pure subid planner helper")
+    };
+
+    // 1. Empty tables allocate 100000..165535.
+    let r1 = run_plan("oort-qual", "1001", "", "");
+    assert!(r1.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&r1.stdout).trim(),
+        "ALLOCATE 100000 165535 100000 165535"
+    );
+
+    // 2. Existing ubuntu user gets skipped cleanly without overlap.
+    let r2 = run_plan(
+        "oort-qual",
+        "1001",
+        "ubuntu:100000:65536\n",
+        "ubuntu:100000:65536\n",
+    );
+    assert!(r2.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&r2.stdout).trim(),
+        "ALLOCATE 165536 231071 165536 231071"
+    );
+
+    // 3. Unsorted gap cleanly picks 165536..231071.
+    let r3 = run_plan(
+        "oort-qual",
+        "1001",
+        "bob:231072:65536\nalice:100000:65536\n",
+        "bob:231072:65536\nalice:100000:65536\n",
+    );
+    assert!(r3.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&r3.stdout).trim(),
+        "ALLOCATE 165536 231071 165536 231071"
+    );
+
+    // 4. Existing clean allocation for oort-qual is preserved.
+    let r4 = run_plan(
+        "oort-qual",
+        "1001",
+        "ubuntu:100000:65536\noort-qual:165536:65536\n",
+        "ubuntu:100000:65536\noort-qual:165536:65536\n",
+    );
+    assert!(r4.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&r4.stdout).trim(),
+        "PRESERVE 165536 231071 165536 231071"
+    );
+
+    // 5. Overlapping existing ranges, undersized ranges, asymmetric entries, duplicate entries, numeric UID collision, malformed entries -> ALL REFUSED.
+    let bad_subid_cases = [
+        (
+            "overlapping_target",
+            "ubuntu:100000:65536\noort-qual:150000:65536\n",
+            "ubuntu:100000:65536\noort-qual:200000:65536\n",
+        ),
+        (
+            "overlapping_existing_others",
+            "ubuntu:100000:65536\nbob:120000:65536\n",
+            "ubuntu:100000:65536\nbob:200000:65536\n",
+        ),
+        (
+            "undersized",
+            "oort-qual:200000:1024\n",
+            "oort-qual:200000:65536\n",
+        ),
+        (
+            "asymmetric_subuid_only",
+            "oort-qual:200000:65536\n",
+            "ubuntu:100000:65536\n",
+        ),
+        (
+            "duplicate_user_lines",
+            "oort-qual:200000:65536\noort-qual:300000:65536\n",
+            "oort-qual:200000:65536\n",
+        ),
+        (
+            "numeric_uid_collision",
+            "1001:100000:65536\n",
+            "oort-qual:200000:65536\n",
+        ),
+        (
+            "reserved_low_range",
+            "oort-qual:1000:65536\n",
+            "oort-qual:1000:65536\n",
+        ),
+        ("malformed_line", "badline_without_colons\n", ""),
+        ("zero_count", "ubuntu:100000:0\n", ""),
+        ("overflow_end", "ubuntu:4294967200:1000\n", ""),
+    ];
+    for (name, u_txt, g_txt) in bad_subid_cases {
+        let res = run_plan("oort-qual", "1001", u_txt, g_txt);
+        assert!(
+            !res.status.success(),
+            "unsafe subid case `{name}` unexpectedly succeeded: stdout={}",
+            String::from_utf8_lossy(&res.stdout)
+        );
+    }
+
+    // 6. Verify large u32 ranges above 2^31-1 print cleanly without signed 32-bit overflow.
+    let r_u32 = run_plan(
+        "oort-qual",
+        "1001",
+        "ubuntu:100000:2147400000\n",
+        "ubuntu:100000:2147400000\n",
+    );
+    assert!(r_u32.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&r_u32.stdout).trim(),
+        "ALLOCATE 2147500000 2147565535 2147500000 2147565535"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Tier 3 Real Linux Kernel Behavioral Qualification (`T-OCI-01`..`T-OCI-16`)
 // ---------------------------------------------------------------------------
@@ -1090,11 +1551,13 @@ fn real_linux_oci_behavioral_qualification_t_oci_01_to_16() {
         .unwrap()
         .is_none());
 
-    // T-OCI-15 / Part 5: Also exercise pinned `runc` compatibility pass if configured.
-    if let (Ok(runc_bin), Ok(runc_sha)) = (
-        std::env::var("OORT_OCI_QUAL_RUNC_BIN"),
-        std::env::var("OORT_OCI_QUAL_RUNC_SHA256"),
-    ) {
+    // T-OCI-15 / Part 5: Also exercise pinned `runc` compatibility pass if explicitly configured.
+    if let Some((runc_bin, runc_sha)) = parse_optional_runc_env_pair(
+        std::env::var("OORT_OCI_QUAL_RUNC_BIN").ok(),
+        std::env::var("OORT_OCI_QUAL_RUNC_SHA256").ok(),
+    )
+    .expect("half-configured OORT_OCI_QUAL_RUNC_BIN / OORT_OCI_QUAL_RUNC_SHA256")
+    {
         let mut runc_cfg = OciRuntimeAdapterConfig::new(
             enclave_dir.clone(),
             RuntimeBinaryConfig {
@@ -1150,5 +1613,8 @@ fn real_linux_oci_behavioral_qualification_t_oci_01_to_16() {
         )
         .expect("T-OCI-15 runc compatibility run");
         assert!(dep_runc.execution.stdout.contains("SECCOMP_OK"));
+        eprintln!("T-OCI-15 optional runc compatibility pass: QUALIFIED");
+    } else {
+        eprintln!("T-OCI-15 optional runc compatibility pass: SKIPPED (optional — runc compatibility remains UNQUALIFIED)");
     }
 }
