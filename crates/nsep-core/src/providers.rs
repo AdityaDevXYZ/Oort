@@ -725,6 +725,12 @@ pub trait WorkloadRuntime {
 
     /// Returns `true` if execution uses a simulated local runner rather than a hardware TEE/OCI runtime.
     fn is_simulated(&self) -> bool;
+
+    /// Internal control-plane hook identifying [`crate::oci_runtime::OciRuntimeAdapter`].
+    #[doc(hidden)]
+    fn as_oci_adapter(&self) -> Option<&crate::oci_runtime::OciRuntimeAdapter> {
+        None
+    }
 }
 
 /// Validates authenticated [`ExecutionRequirements`] against [`RuntimeCapabilities`] and an

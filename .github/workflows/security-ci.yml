@@ -74,3 +74,61 @@ jobs:
         with:
           command: check
           arguments: --all-features --locked
+
+  oci-linux-probe:
+    name: Linux Rootless OCI Probe & Qualification (P2A-M5)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+        with:
+          toolchain: stable
+
+      - name: Install OCI runtime binary (crun) and uidmap packages (unprivileged execution only)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends crun uidmap jq
+
+      - name: Inspect host rootless OCI environment and execute Tier 3 if genuinely eligible
+        run: |
+          set -euo pipefail
+          echo "=== Runner OS/Kernel/Userns/Cgroup Diagnostics ==="
+          uname -a
+          id
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+          cat /proc/self/cgroup || true
+          cat /sys/fs/cgroup/cgroup.controllers || true
+          ls -ld /sys/fs/cgroup || true
+          echo "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-unset}"
+          echo "DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unset}"
+
+          CRUN_BIN="$(readlink -f /usr/bin/crun)"
+          ls -la "$CRUN_BIN"
+          CRUN_SHA="$(sha256sum "$CRUN_BIN" | awk '{print $1}')"
+          STATE_DIR="$(mktemp -d)"
+          chmod 700 "$STATE_DIR"
+          trap 'rm -rf "$STATE_DIR"' EXIT
+
+          cargo run --locked -p oort-cp -- runtime check \
+            --runtime-bin "$CRUN_BIN" \
+            --runtime-sha256 "$CRUN_SHA" \
+            --runtime-kind crun \
+            --state-dir "$STATE_DIR" \
+            --active-cgroup-probe \
+            --json | tee /tmp/oort_host_probe.json
+
+          READY="$(jq -r '.host_prerequisites_satisfied' /tmp/oort_host_probe.json)"
+          if [ "$READY" = "true" ]; then
+            echo "Host prerequisites genuinely satisfied; running real Linux P2A-M5 qualification..."
+            OORT_OCI_QUAL_CRUN_BIN="$CRUN_BIN" \
+            OORT_OCI_QUAL_CRUN_SHA256="$CRUN_SHA" \
+            OORT_OCI_QUAL_CGROUP_MANAGER=auto \
+            cargo test -p nsep-core --test oci_linux_qualification_p2a_m5 --locked -- --ignored --nocapture
+          else
+            echo "::warning::LINUX_ROOTLESS_QUALIFICATION_BLOCKED on stock GitHub ubuntu-latest runner (refusing rootful or sysctl spoof)."
+            echo "LINUX_ROOTLESS_QUALIFICATION_BLOCKED=true"
+            jq '{summary: .report.summary_status, platform: .report.platform.status, userns: .report.user_namespaces, cgroups_v2: .report.cgroups_v2, netns: .report.network_namespaces, seccomp: .report.seccomp, binary: .report.runtime_binary}' /tmp/oort_host_probe.json
+          fi

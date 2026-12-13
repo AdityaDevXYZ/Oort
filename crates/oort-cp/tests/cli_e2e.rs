@@ -2097,3 +2097,344 @@ fn cli_runtime_check_reports_honestly_and_fails_closed_on_invalid_inputs() {
         );
     }
 }
+
+#[test]
+fn cli_oci_fail_closed_and_runtime_cleanup() {
+    let cp = oort_cp_bin();
+    let pkg = oort_pkg_bin();
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+
+    let trust_store = root.join("trust-store.json");
+    let vendor_key = root.join("keys/vendor.json");
+    let ent_key = root.join("keys/ent.json");
+    let enclave_dir = root.join("enclave");
+
+    run_ok(
+        &pkg,
+        &[
+            "keygen",
+            "--key-id",
+            "v-cli-oci",
+            "--vendor-id",
+            "acme-oci",
+            "--out",
+            vendor_key.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "keygen",
+            "--key-id",
+            "e-cli-oci",
+            "--enterprise-id",
+            "ent-oci",
+            "--role",
+            "approval",
+            "--out",
+            ent_key.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    let init_out = run_ok(
+        &cp,
+        &[
+            "identity",
+            "init",
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--enterprise-id",
+            "ent-oci",
+            "--enclave-id",
+            "enc-cli-oci",
+        ],
+    );
+    let init_json: serde_json::Value = serde_json::from_slice(&init_out.stdout).unwrap();
+    let pub_id: nsep_core::providers::EnclaveInstanceIdentity =
+        serde_json::from_value(init_json["identity"].clone()).unwrap();
+
+    // Create a valid fake pinned binary.
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let fake_crun = bin_dir.join("crun");
+    let sh = if Path::new("/bin/sh").exists() {
+        "/bin/sh"
+    } else if Path::new("/data/data/com.termux/files/usr/bin/sh").exists() {
+        "/data/data/com.termux/files/usr/bin/sh"
+    } else {
+        "/bin/sh"
+    };
+    let script = format!("#!{sh}\nif [ \"$1\" = \"--version\" ]; then echo 'crun version 1.14.4'; exit 0; fi\necho 'container does not exist' >&2\nexit 1\n");
+    fs::write(&fake_crun, script.as_bytes()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_crun, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let pin = nsep_core::cbor::sha256_prefixed(script.as_bytes())
+        .strip_prefix("sha256:")
+        .unwrap()
+        .to_string();
+
+    // Pack a v3 OCI capsule via nsep-core API and approve/import via CLI.
+    let vendor_prov =
+        nsep_core::providers::LocalSoftwareKeyProvider::load_from_path(&vendor_key).unwrap();
+    let src = root.join("src-v3");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("worker.bin"), b"elf-or-bin").unwrap();
+    let cap_v3 = root.join("cap-v3");
+    let pack = nsep_core::capsule::pack_capsule(
+        &nsep_core::capsule::PackRequest {
+            source_dir: src,
+            output_dir: cap_v3.clone(),
+            application_id: "oci-worker".to_string(),
+            vendor_id: "acme-oci".to_string(),
+            application_version: "1.0.0".to_string(),
+            release_sequence: 1,
+            execution_requirements: nsep_core::manifest::ExecutionRequirements {
+                schema_version: nsep_core::manifest::EXECUTION_REQUIREMENTS_SCHEMA_VERSION_V3
+                    .to_string(),
+                entrypoint: Some("worker.bin".to_string()),
+                simulation_policy: nsep_core::manifest::SimulationPolicy::ProhibitSimulated,
+                requires_attestation: false,
+                min_memory_mb: 128,
+                network_isolated: true,
+                oci_profile: Some(nsep_core::manifest::OciExecutionProfile::baseline_default()),
+            },
+        },
+        &vendor_prov,
+    )
+    .unwrap();
+    run_ok(
+        &cp,
+        &[
+            "approve",
+            cap_v3.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--key",
+            ent_key.to_str().unwrap(),
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--note",
+            "cli oci test",
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "import",
+            cap_v3.to_str().unwrap(),
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+
+    // 1. `deploy --runtime oci` without `--runtime-bin` fails closed (zero simulation fallback).
+    let no_bin = Command::new(&cp)
+        .args([
+            "deploy",
+            &pack.capsule_digest,
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--runtime",
+            "oci",
+        ])
+        .output()
+        .unwrap();
+    assert!(!no_bin.status.success());
+    assert!(String::from_utf8_lossy(&no_bin.stderr).contains("--runtime-bin"));
+
+    // 2. `deploy --runtime oci --runtime-bin ...` without `--runtime-sha256` fails closed.
+    let no_pin = Command::new(&cp)
+        .args([
+            "deploy",
+            &pack.capsule_digest,
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--runtime",
+            "oci",
+            "--runtime-bin",
+            fake_crun.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!no_pin.status.success());
+    assert!(String::from_utf8_lossy(&no_pin.stderr).contains("--runtime-sha256"));
+
+    // 3. `deploy --runtime simulated` MUST reject `nsep-exec-req/v3` capsule!
+    let sim_v3 = Command::new(&cp)
+        .args([
+            "deploy",
+            &pack.capsule_digest,
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--runtime",
+            "simulated",
+        ])
+        .output()
+        .unwrap();
+    assert!(!sim_v3.status.success());
+
+    // 4. `deploy --runtime oci --runtime-bin <fake_crun> --runtime-sha256 <pin>` fails closed on non-qualified host
+    //    WITHOUT falling back to `SimulatedWorkloadRuntime` (stdout empty, nonzero exit).
+    let oci_unqualified = Command::new(&cp)
+        .args([
+            "deploy",
+            &pack.capsule_digest,
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--runtime",
+            "oci",
+            "--runtime-bin",
+            fake_crun.to_str().unwrap(),
+            "--runtime-sha256",
+            &pin,
+            "--runtime-kind",
+            "crun",
+        ])
+        .output()
+        .unwrap();
+    assert!(!oci_unqualified.status.success());
+    assert!(
+        oci_unqualified.stdout.is_empty(),
+        "must fail closed before emitting simulated deployment summary"
+    );
+
+    // 5. `update --runtime oci ...` also fails closed cleanly without falling back to simulation.
+    let upd_unqualified = Command::new(&cp)
+        .args([
+            "update",
+            cap_v3.to_str().unwrap(),
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--runtime",
+            "oci",
+            "--runtime-bin",
+            fake_crun.to_str().unwrap(),
+            "--runtime-sha256",
+            &pin,
+        ])
+        .output()
+        .unwrap();
+    assert!(!upd_unqualified.status.success());
+    assert!(upd_unqualified.stdout.is_empty());
+
+    // 6. Seed an orphaned staging dir + `CompletionUnknown` journal and exercise `oort-cp runtime cleanup` with and without `--reconcile`.
+    let mk_private_dir = |p: &Path| {
+        fs::create_dir_all(p).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    };
+    let abandoned_oci = enclave_dir.join("staging/oci-orphaned-cli");
+    mk_private_dir(&enclave_dir.join("staging"));
+    mk_private_dir(&abandoned_oci);
+
+    let scope = nsep_core::control_plane::release_scope_id("acme-oci", "oci-worker").unwrap();
+    let deployments = enclave_dir.join("deployments");
+    mk_private_dir(&deployments);
+    let journal_bundle = enclave_dir.join("staging/oci-exec-cli-1");
+    mk_private_dir(&journal_bundle);
+    let oci_state = enclave_dir.join("oci-state");
+    mk_private_dir(&oci_state);
+
+    let tx = nsep_core::oci_runtime::PendingExecutionTx {
+        format_version: nsep_core::oci_runtime::PENDING_EXECUTION_FORMAT_VERSION.to_string(),
+        execution_id: "exec-cli-1".to_string(),
+        container_id: "oort-cli-orphan-1".to_string(),
+        scope_id: scope.clone(),
+        vendor_id: "acme-oci".to_string(),
+        application_id: "oci-worker".to_string(),
+        capsule_digest: pack.capsule_digest.clone(),
+        release_sequence: 1,
+        enclave_id: pub_id.enclave_id.clone(),
+        enclave_identity_key_id: pub_id.identity_key_id.clone(),
+        enclave_identity_public_key_sha256: pub_id.identity_public_key_sha256.clone(),
+        enclave_identity_generation: pub_id.identity_generation,
+        runtime_kind: nsep_core::oci_runtime::OciRuntimeKind::Crun,
+        runtime_binary_path: fake_crun.clone(),
+        runtime_binary_sha256: pin.clone(),
+        oci_state_root: oci_state,
+        bundle_dir: journal_bundle.clone(),
+        phase: nsep_core::oci_runtime::ExecutionTxPhase::CompletionUnknown,
+        container_pid: None,
+        container_start_time_ticks: None,
+        exit_code: None,
+        delivery_note: "cli orphan test".to_string(),
+    };
+    fs::write(
+        deployments.join(format!("{scope}.exec_tx.json")),
+        serde_json::to_vec_pretty(&tx).unwrap(),
+    )
+    .unwrap();
+
+    let cleanup_keep = run_ok(
+        &cp,
+        &[
+            "runtime",
+            "cleanup",
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    let keep_json: serde_json::Value = serde_json::from_slice(&cleanup_keep.stdout).unwrap();
+    assert_eq!(keep_json["reconcile_required"], true);
+    assert_eq!(keep_json["report"]["cleaned_staging_dirs"], 1);
+    assert!(!abandoned_oci.exists());
+    assert!(!journal_bundle.exists());
+    assert!(
+        nsep_core::oci_runtime::load_pending_execution_tx(&enclave_dir, &scope)
+            .unwrap()
+            .is_some(),
+        "CompletionUnknown barrier must persist until --reconcile"
+    );
+
+    let cleanup_reconcile = run_ok(
+        &cp,
+        &[
+            "runtime",
+            "cleanup",
+            "--enclave-dir",
+            enclave_dir.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--reconcile",
+            "--json",
+        ],
+    );
+    let clear_json: serde_json::Value = serde_json::from_slice(&cleanup_reconcile.stdout).unwrap();
+    assert_eq!(clear_json["reconcile_required"], false);
+    assert!(
+        nsep_core::oci_runtime::load_pending_execution_tx(&enclave_dir, &scope)
+            .unwrap()
+            .is_none(),
+        "--reconcile must clear acknowledged CompletionUnknown barrier"
+    );
+}

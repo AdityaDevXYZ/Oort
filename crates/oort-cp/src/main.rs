@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -15,6 +15,7 @@ use nsep_core::capsule::{
 use nsep_core::control_plane::{
     deploy_for_local_enclave_at_trust_store_path,
     import_capsule_to_local_enclave_at_trust_store_path,
+    recover_local_enclave_runtime_and_orphans_at_trust_store_path,
     update_for_local_enclave_at_trust_store_path,
 };
 use nsep_core::error::NsepError;
@@ -24,11 +25,13 @@ use nsep_core::metering::{
     verify_signed_receipt, ReceiptVerifyOptions,
 };
 use nsep_core::oci_runtime::{
-    HostCapabilityProbe, HostCapabilityStatus, OciRuntimeKind, ProbeConfig, RuntimeBinaryConfig,
+    HostCapabilityProbe, HostCapabilityStatus, OciCgroupManager, OciRuntimeAdapter,
+    OciRuntimeAdapterConfig, OciRuntimeKind, OrphanRecoveryDisposition, ProbeConfig,
+    RuntimeBinaryConfig,
 };
 use nsep_core::providers::{
     EnclaveIdentityProvider, EnclaveInstanceIdentity, LocalSoftwareEnclaveIdentityProvider,
-    LocalSoftwareKeyProvider, SimulatedWorkloadRuntime,
+    LocalSoftwareKeyProvider, SimulatedWorkloadRuntime, WorkloadRuntime,
 };
 use nsep_core::trust::{KeyRole, TrustDomain, TrustStore};
 use nsep_core::SIMULATED_MARKER;
@@ -80,6 +83,92 @@ struct RuntimeCommand {
 enum RuntimeSubcommand {
     /// Inspect host prerequisites and optionally verify an explicitly pinned OCI runtime binary.
     Check(RuntimeCheckArgs),
+    /// Reap orphaned OCI execution transactions/containers, clean stale staging/temps, and optionally reconcile `CompletionUnknown`.
+    Cleanup(RuntimeCleanupArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum RuntimeModeArg {
+    /// Simulated Phase 1 local demonstration runner (`SimulatedWorkloadRuntime`). Rejected on v3/ProhibitSimulated capsules.
+    Simulated,
+    /// Real rootless OCI engine (`crun` or `runc`) with fail-closed kernel enforcement (`OciRuntimeAdapter`).
+    Oci,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CgroupManagerArg {
+    Auto,
+    Systemd,
+    Cgroupfs,
+}
+
+impl From<CgroupManagerArg> for OciCgroupManager {
+    fn from(value: CgroupManagerArg) -> Self {
+        match value {
+            CgroupManagerArg::Auto => OciCgroupManager::Auto,
+            CgroupManagerArg::Systemd => OciCgroupManager::Systemd,
+            CgroupManagerArg::Cgroupfs => OciCgroupManager::Cgroupfs,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+struct OciExecutionCliArgs {
+    /// Workload execution backend (`simulated` or `oci`). Never falls back silently from `oci` to `simulated`.
+    #[arg(long, value_enum)]
+    runtime: Option<RuntimeModeArg>,
+    /// Explicit absolute path to pinned OCI runtime binary (`crun` or `runc`; never uses `$PATH`). Implies `--runtime oci`.
+    #[arg(long)]
+    runtime_bin: Option<PathBuf>,
+    /// Expected enterprise-pinned lowercase hex SHA-256 digest (`64` hex chars) of `--runtime-bin`.
+    #[arg(long)]
+    runtime_sha256: Option<String>,
+    /// Expected OCI runtime engine (`crun` or `runc`).
+    #[arg(long, value_enum)]
+    runtime_kind: Option<RuntimeKindArg>,
+    /// Optional private OCI state root directory (`0700`, non-symlink; defaults to `<enclave-dir>/oci-state`).
+    #[arg(long)]
+    oci_state_dir: Option<PathBuf>,
+    /// OCI cgroup manager selection (`auto`, `systemd`, `cgroupfs`).
+    #[arg(long, value_enum)]
+    cgroup_manager: Option<CgroupManagerArg>,
+    /// Optional argument forwarded explicitly to the containerized workload entrypoint (repeatable).
+    #[arg(long = "arg")]
+    workload_args: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct RuntimeCleanupArgs {
+    /// Enterprise enclave state root directory.
+    #[arg(long)]
+    enclave_dir: PathBuf,
+    /// Path to offline TrustStore JSON file.
+    #[arg(long)]
+    trust_store: PathBuf,
+    /// Optional vendor identifier limiting cleanup to one `(vendor, app)` scope.
+    #[arg(long, requires = "app_id")]
+    vendor_id: Option<String>,
+    /// Optional application identifier limiting cleanup to one `(vendor, app)` scope.
+    #[arg(long, requires = "vendor_id")]
+    app_id: Option<String>,
+    /// Optional explicit OCI runtime binary path override (must match journal digest pin).
+    #[arg(long)]
+    runtime_bin: Option<PathBuf>,
+    /// Required lowercase hex SHA-256 digest when `--runtime-bin` override is provided.
+    #[arg(long, requires = "runtime_bin")]
+    runtime_sha256: Option<String>,
+    /// Expected OCI runtime engine (`crun` or `runc`) when `--runtime-bin` is specified.
+    #[arg(long, value_enum, requires = "runtime_bin")]
+    runtime_kind: Option<RuntimeKindArg>,
+    /// OCI cgroup manager flag used if container state query/cleanup invokes runtime.
+    #[arg(long, value_enum, default_value_t = CgroupManagerArg::Auto)]
+    cgroup_manager: CgroupManagerArg,
+    /// Acknowledge any interrupted `CompletionUnknown` execution journal and clear the retry barrier.
+    #[arg(long, default_value_t = false)]
+    reconcile: bool,
+    /// Emit structured JSON output instead of human-readable diagnostics.
+    #[arg(long, default_value_t = false)]
+    json: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -300,6 +389,8 @@ struct DeployArgs {
     /// Optional assertion check; rejected if it differs from the initialized enclave identity.
     #[arg(long)]
     enclave_id: Option<String>,
+    #[command(flatten)]
+    oci: OciExecutionCliArgs,
 }
 
 #[derive(Debug, Args)]
@@ -397,6 +488,8 @@ struct UpdateArgs {
     /// Optional assertion check; rejected if it differs from the initialized enclave identity.
     #[arg(long)]
     enclave_id: Option<String>,
+    #[command(flatten)]
+    oci: OciExecutionCliArgs,
 }
 
 fn main() -> ExitCode {
@@ -629,16 +722,13 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
             Ok(())
         }
         Commands::Deploy(args) => {
-            eprintln!(
-                "[{SIMULATED_MARKER}] Using LocalSoftwareEnclaveIdentityProvider, SimulatedAttestationProvider, FileAntiRollbackStore, and SimulatedWorkloadRuntime."
-            );
-            let runtime = SimulatedWorkloadRuntime;
+            let runtime = build_selected_runtime(&args.enclave_dir, &args.oci)?;
             let summary = deploy_for_local_enclave_at_trust_store_path(
                 &args.capsule_digest,
                 &args.enclave_dir,
                 &args.trust_store,
                 args.enclave_id.as_deref(),
-                &runtime,
+                runtime.as_ref(),
             )?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
             Ok(())
@@ -709,22 +799,20 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
             }
         },
         Commands::Update(args) => {
-            eprintln!(
-                "[{SIMULATED_MARKER}] Processing disconnected update with LocalSoftwareEnclaveIdentityProvider, SimulatedAttestationProvider & FileAntiRollbackStore."
-            );
-            let runtime = SimulatedWorkloadRuntime;
+            let runtime = build_selected_runtime(&args.enclave_dir, &args.oci)?;
             let summary = update_for_local_enclave_at_trust_store_path(
                 &args.capsule,
                 &args.enclave_dir,
                 &args.trust_store,
                 args.enclave_id.as_deref(),
-                &runtime,
+                runtime.as_ref(),
             )?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
             Ok(())
         }
         Commands::Runtime(cmd) => match cmd.action {
             RuntimeSubcommand::Check(args) => run_runtime_check(args),
+            RuntimeSubcommand::Cleanup(args) => run_runtime_cleanup(args),
         },
     }
 }
@@ -831,6 +919,161 @@ fn run_runtime_check(args: RuntimeCheckArgs) -> nsep_core::error::Result<()> {
             "strict host prerequisite check failed: {}",
             report.summary_status
         )));
+    }
+
+    Ok(())
+}
+
+fn build_selected_runtime(
+    enclave_dir: &Path,
+    oci_args: &OciExecutionCliArgs,
+) -> nsep_core::error::Result<Box<dyn WorkloadRuntime>> {
+    let want_oci = match oci_args.runtime {
+        Some(RuntimeModeArg::Oci) => true,
+        Some(RuntimeModeArg::Simulated) => {
+            if oci_args.runtime_bin.is_some()
+                || oci_args.runtime_sha256.is_some()
+                || oci_args.runtime_kind.is_some()
+                || oci_args.oci_state_dir.is_some()
+                || oci_args.cgroup_manager.is_some()
+                || !oci_args.workload_args.is_empty()
+            {
+                return Err(NsepError::RuntimeError(
+                    "OCI-only flags (`--runtime-bin`, `--runtime-sha256`, `--runtime-kind`, `--oci-state-dir`, `--cgroup-manager`, `--arg`) cannot be combined with `--runtime simulated`"
+                        .to_string(),
+                ));
+            }
+            false
+        }
+        None => oci_args.runtime_bin.is_some(),
+    };
+
+    if !want_oci {
+        if oci_args.runtime_sha256.is_some()
+            || oci_args.runtime_kind.is_some()
+            || oci_args.oci_state_dir.is_some()
+            || oci_args.cgroup_manager.is_some()
+            || !oci_args.workload_args.is_empty()
+        {
+            return Err(NsepError::RuntimeError(
+                "OCI flags require `--runtime oci` together with explicit `--runtime-bin` and `--runtime-sha256`"
+                    .to_string(),
+            ));
+        }
+        eprintln!(
+            "[{SIMULATED_MARKER}] Using LocalSoftwareEnclaveIdentityProvider, SimulatedAttestationProvider, FileAntiRollbackStore, and SimulatedWorkloadRuntime."
+        );
+        return Ok(Box::new(SimulatedWorkloadRuntime));
+    }
+
+    // Fail closed with zero fallback to SimulatedWorkloadRuntime.
+    let bin_path = oci_args.runtime_bin.clone().ok_or_else(|| {
+        NsepError::RuntimeError(
+            "OCI runtime mode requires explicit `--runtime-bin <abs_path>` (ambient `$PATH` discovery is forbidden; zero fallback to simulation)"
+                .to_string(),
+        )
+    })?;
+    let expected_sha256 = oci_args.runtime_sha256.clone().ok_or_else(|| {
+        NsepError::RuntimeError(
+            "OCI runtime mode requires explicit enterprise-pinned `--runtime-sha256 <64-hex>` (refusing unpinned runtime execution)"
+                .to_string(),
+        )
+    })?;
+
+    let mut cfg = OciRuntimeAdapterConfig::new(
+        enclave_dir.to_path_buf(),
+        RuntimeBinaryConfig {
+            path: bin_path,
+            expected_sha256: Some(expected_sha256),
+            expected_kind: oci_args.runtime_kind.map(Into::into),
+            version_timeout_ms: 2_000,
+        },
+    );
+    cfg.oci_state_root = oci_args.oci_state_dir.clone();
+    if let Some(mgr) = oci_args.cgroup_manager {
+        cfg.cgroup_manager = mgr.into();
+    }
+    cfg.workload_args = oci_args.workload_args.clone();
+
+    let adapter = OciRuntimeAdapter::new(cfg)?;
+    adapter.ensure_admission_ready()?;
+    eprintln!(
+        "[OORT-OCI] Using non-simulated rootless OciRuntimeAdapter (local identity, attestation, and FileAntiRollbackStore remain Phase 1/2-A software primitives until Phase 3 hardware attestation)."
+    );
+    Ok(Box::new(adapter))
+}
+
+fn run_runtime_cleanup(args: RuntimeCleanupArgs) -> nsep_core::error::Result<()> {
+    let runtime_override = match (args.runtime_bin, args.runtime_sha256) {
+        (Some(path), Some(sha)) => Some(RuntimeBinaryConfig {
+            path,
+            expected_sha256: Some(sha),
+            expected_kind: args.runtime_kind.map(Into::into),
+            version_timeout_ms: 2_000,
+        }),
+        (Some(_), None) => {
+            return Err(NsepError::RuntimeError(
+                "`runtime cleanup --runtime-bin` requires explicit `--runtime-sha256`".to_string(),
+            ));
+        }
+        (None, _) => None,
+    };
+
+    let scope = match (&args.vendor_id, &args.app_id) {
+        (Some(v), Some(a)) => Some((v.as_str(), a.as_str())),
+        _ => None,
+    };
+
+    let report = recover_local_enclave_runtime_and_orphans_at_trust_store_path(
+        &args.enclave_dir,
+        &args.trust_store,
+        scope,
+        runtime_override.as_ref(),
+        args.cgroup_manager.into(),
+        args.reconcile,
+    )?;
+
+    let reconcile_required = report.execution_recoveries.iter().any(|r| {
+        matches!(
+            r.disposition,
+            OrphanRecoveryDisposition::KilledLiveOrphanRequiresReconciliation
+                | OrphanRecoveryDisposition::CleanedStoppedOrphanRequiresReconciliation
+        )
+    });
+
+    if args.json {
+        let payload = serde_json::json!({
+            "reconcile_required": reconcile_required,
+            "report": report,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!("OORT OCI Runtime Recovery & Orphan Cleanup (P2A-M4/M6)");
+        println!(
+            "Cleaned orphaned staging dirs: {}; anti-rollback temp files: {}",
+            report.cleaned_staging_dirs, report.cleaned_anti_rollback_temps
+        );
+        if report.execution_recoveries.is_empty() {
+            println!("Execution journals inspected: 0 (clean)");
+        } else {
+            for rec in &report.execution_recoveries {
+                println!(
+                    "Scope {} -> {:?} (container={:?}, killed_live={}, deleted_state={}, removed_bundle={}, id_gen_mismatch={})",
+                    rec.scope_id,
+                    rec.disposition,
+                    rec.container_id,
+                    rec.killed_live_container,
+                    rec.deleted_runtime_state,
+                    rec.removed_bundle_dir,
+                    rec.identity_generation_mismatch,
+                );
+            }
+        }
+        if reconcile_required {
+            println!(
+                "Reconciliation barrier active: rerun with `--reconcile` after operator verification to allow new deployments."
+            );
+        }
     }
 
     Ok(())

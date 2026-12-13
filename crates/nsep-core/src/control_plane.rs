@@ -37,6 +37,14 @@ use crate::manifest::{
     normalize_relative_path, validate_non_empty_identifier, validate_sha256_hex,
 };
 use crate::metering::{migrate_legacy_metering_if_present_locked, UsageEvent, UsageLedger};
+use crate::oci_runtime::bundle::cleanup_bundle_dir_path;
+use crate::oci_runtime::driver::{OciCgroupManager, OciExecutionOutcome};
+use crate::oci_runtime::journal::{
+    list_pending_execution_scope_ids_locked, load_pending_execution_tx,
+    reconcile_execution_tx_locked, AmbiguousExecutionPolicy, ExecutionRecoveryReport,
+    ExecutionTxPhase, OrphanRecoveryDisposition, PendingExecutionTx,
+};
+use crate::oci_runtime::probe::RuntimeBinaryConfig;
 use crate::providers::{
     build_deployment_challenge, validate_enclave_identity_and_challenge_with_trust_store_locked,
     validate_runtime_capabilities_for_requirements, AntiRollbackState, AntiRollbackStore,
@@ -140,6 +148,20 @@ pub struct ActivationRecoveryReport {
     pub active_deployment: Option<ActiveDeploymentRecord>,
     /// Active release floor (`0` when no release has ever been activated).
     pub active_release_floor: u64,
+    /// Optional OCI execution orphan recovery report when an execution journal existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_recovery: Option<ExecutionRecoveryReport>,
+}
+
+/// Summary returned by enclave-wide runtime orphan cleanup (`oort-cp runtime cleanup`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeCleanupReport {
+    /// Per-scope OCI execution journal reconciliation and orphan reaping outcomes.
+    pub execution_recoveries: Vec<ExecutionRecoveryReport>,
+    /// Number of abandoned `stage-*` and unreferenced `oci-*` staging directories removed.
+    pub cleaned_staging_dirs: usize,
+    /// Number of abandoned `.state-tmp-*` files removed under `anti_rollback/`.
+    pub cleaned_anti_rollback_temps: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,6 +197,7 @@ pub(crate) enum ImportFaultPoint {
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActivationFaultPoint {
+    AfterOciExitBeforeMetering,
     BeforePendingTxWrite,
     AfterPendingTxBeforeAdvanceStore,
     AfterAdvanceStoreBeforeSaveActive,
@@ -198,7 +221,7 @@ pub struct ImportedCapsuleSummary {
     pub release_sequence: u64,
 }
 
-/// Summary returned after simulating deployment and recording synthetic metering.
+/// Summary returned after workload deployment, metering, and activation.
 #[derive(Debug, Clone, Serialize)]
 pub struct DeploymentSummary {
     /// Active deployment metadata persisted in enclave state.
@@ -207,6 +230,9 @@ pub struct DeploymentSummary {
     pub execution: DeploymentExecutionResult,
     /// Synthetic usage event appended to [`UsageLedger`].
     pub usage_event: UsageEvent,
+    /// Optional Phase 2-A OCI live verification, output truncation, and event metadata.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oci_outcome: Option<OciExecutionOutcome>,
 }
 
 /// Handle owning a private enclave-managed staging directory created for a single deployment.
@@ -698,6 +724,41 @@ fn deploy_capsule_locked(
         )?;
     }
 
+    // Reconcile any interrupted PendingExecutionTx before proceeding with floor/runtime admission.
+    let scope_id = release_scope_id(
+        &verified.manifest.vendor_id,
+        &verified.manifest.application_id,
+    )?;
+    let exec_recovery = reconcile_execution_tx_locked(
+        &lock_proof,
+        enclave_dir,
+        Some(&local_identity),
+        &scope_id,
+        runtime
+            .as_oci_adapter()
+            .map(|oci| &oci.engine_config().runtime_binary),
+        AmbiguousExecutionPolicy::RequireExplicitReconciliation,
+        runtime
+            .as_oci_adapter()
+            .map_or(OciCgroupManager::Auto, |oci| {
+                oci.engine_config().cgroup_manager
+            }),
+    )?;
+    if matches!(
+        exec_recovery.disposition,
+        OrphanRecoveryDisposition::KilledLiveOrphanRequiresReconciliation
+            | OrphanRecoveryDisposition::CleanedStoppedOrphanRequiresReconciliation
+    ) || exec_recovery.identity_generation_mismatch
+    {
+        return Err(NsepError::RuntimeError(format!(
+            "previous execution for `{}/{}` was interrupted with ambiguous state ({:?}; gen_mismatch={}); orphan reaped — run `oort-cp runtime cleanup --reconcile` before redeploying",
+            verified.manifest.vendor_id,
+            verified.manifest.application_id,
+            exec_recovery.disposition,
+            exec_recovery.identity_generation_mismatch
+        )));
+    }
+
     enforce_active_release_floor_locked(
         &lock_proof,
         enclave_dir,
@@ -742,6 +803,9 @@ fn deploy_capsule_locked(
     };
 
     validate_runtime_capabilities_for_requirements(reqs, &runtime_caps, effective_assurance)?;
+    if let Some(oci) = runtime.as_oci_adapter() {
+        oci.ensure_admission_ready()?;
+    }
 
     let challenge = build_deployment_challenge(&verified.capsule_digest, &runtime_caps.runtime_id)?;
     let _ = validate_enclave_identity_and_challenge_with_trust_store_locked(
@@ -791,62 +855,121 @@ fn deploy_capsule_locked(
         None
     };
 
-    let staged =
-        stage_verified_payloads(&lock_proof, &enclave_capsule_dir, enclave_dir, &verified)?;
+    let (execution, oci_outcome, record, usage_event) = if let Some(oci) = runtime.as_oci_adapter()
+    {
+        let (execution, outcome, mut exec_tx) = oci.execute_capsule_locked(
+            &lock_proof,
+            enclave_dir,
+            &enclave_capsule_dir,
+            &verified,
+            &local_identity,
+            &scope_id,
+            effective_assurance,
+            limits,
+        )?;
 
-    let spec = DeploymentSpec {
-        application_id: verified.manifest.application_id.clone(),
-        vendor_id: verified.manifest.vendor_id.clone(),
-        application_version: verified.manifest.application_version.clone(),
-        capsule_digest: verified.capsule_digest.clone(),
-        staged_capsule_digest: staged.capsule_digest().to_string(),
-        staging_dir: staged.path().to_path_buf(),
-        expected_payloads: staged.expected_payloads().clone(),
-        execution_requirements: reqs.clone(),
-        authenticated_manifest_cbor: verified.manifest_bytes.clone(),
-        deployment_challenge: challenge,
-        attestation,
-    };
-    let execution = runtime.deploy_and_run(&spec)?;
-    if execution.exit_code != 0 {
-        return Err(NsepError::RuntimeError(format!(
-            "workload runtime exited with non-zero status {}; activation aborted",
-            execution.exit_code
-        )));
-    }
-
-    migrate_legacy_metering_if_present_locked(&lock_proof, enclave_dir, anti_rollback)?;
-    let ledger = UsageLedger::open_scoped_locked(
-        &lock_proof,
-        enclave_dir,
-        &verified.manifest.vendor_id,
-        &verified.manifest.application_id,
-    )?;
-    let usage_event = ledger.record_event_under_enclave_lock(
-        lock,
-        anti_rollback,
-        &verified.capsule_digest,
-        &verified.manifest.application_id,
-        &verified.manifest.vendor_id,
-        "synthetic_demo_runs",
-        execution.synthetic_usage_units.max(1),
-    )?;
-
-    let record = commit_activation_internal_locked(
-        &lock_proof,
-        enclave_dir,
-        anti_rollback,
-        &verified,
-        &enclave_capsule_dir,
-        &local_identity,
         #[cfg(test)]
-        activation_fault,
-    )?;
+        if matches!(
+            activation_fault,
+            Some(ActivationFaultPoint::AfterOciExitBeforeMetering)
+        ) {
+            return Err(NsepError::Io(std::io::Error::other(
+                "injected fault after OCI container exit before metering event",
+            )));
+        }
+
+        migrate_legacy_metering_if_present_locked(&lock_proof, enclave_dir, anti_rollback)?;
+        let ledger = UsageLedger::open_scoped_locked(
+            &lock_proof,
+            enclave_dir,
+            &verified.manifest.vendor_id,
+            &verified.manifest.application_id,
+        )?;
+        let usage_event = ledger.record_event_under_enclave_lock(
+            lock,
+            anti_rollback,
+            &verified.capsule_digest,
+            &verified.manifest.application_id,
+            &verified.manifest.vendor_id,
+            "runs",
+            execution.synthetic_usage_units.max(1),
+        )?;
+        exec_tx.transition_and_persist(&lock_proof, enclave_dir, ExecutionTxPhase::Metered)?;
+
+        let record = commit_activation_internal_locked(
+            &lock_proof,
+            enclave_dir,
+            anti_rollback,
+            &verified,
+            &enclave_capsule_dir,
+            &local_identity,
+            #[cfg(test)]
+            activation_fault,
+        )?;
+        exec_tx.transition_and_persist(&lock_proof, enclave_dir, ExecutionTxPhase::Activated)?;
+        let _ = cleanup_bundle_dir_path(&exec_tx.bundle_dir);
+        PendingExecutionTx::remove_locked(&lock_proof, enclave_dir, &scope_id)?;
+        (execution, Some(outcome), record, usage_event)
+    } else {
+        let staged =
+            stage_verified_payloads(&lock_proof, &enclave_capsule_dir, enclave_dir, &verified)?;
+
+        let spec = DeploymentSpec {
+            application_id: verified.manifest.application_id.clone(),
+            vendor_id: verified.manifest.vendor_id.clone(),
+            application_version: verified.manifest.application_version.clone(),
+            capsule_digest: verified.capsule_digest.clone(),
+            staged_capsule_digest: staged.capsule_digest().to_string(),
+            staging_dir: staged.path().to_path_buf(),
+            expected_payloads: staged.expected_payloads().clone(),
+            execution_requirements: reqs.clone(),
+            authenticated_manifest_cbor: verified.manifest_bytes.clone(),
+            deployment_challenge: challenge,
+            attestation,
+        };
+        let execution = runtime.deploy_and_run(&spec)?;
+        if execution.exit_code != 0 {
+            return Err(NsepError::RuntimeError(format!(
+                "workload runtime exited with non-zero status {}; activation aborted",
+                execution.exit_code
+            )));
+        }
+
+        migrate_legacy_metering_if_present_locked(&lock_proof, enclave_dir, anti_rollback)?;
+        let ledger = UsageLedger::open_scoped_locked(
+            &lock_proof,
+            enclave_dir,
+            &verified.manifest.vendor_id,
+            &verified.manifest.application_id,
+        )?;
+        let usage_event = ledger.record_event_under_enclave_lock(
+            lock,
+            anti_rollback,
+            &verified.capsule_digest,
+            &verified.manifest.application_id,
+            &verified.manifest.vendor_id,
+            "synthetic_demo_runs",
+            execution.synthetic_usage_units.max(1),
+        )?;
+
+        let record = commit_activation_internal_locked(
+            &lock_proof,
+            enclave_dir,
+            anti_rollback,
+            &verified,
+            &enclave_capsule_dir,
+            &local_identity,
+            #[cfg(test)]
+            activation_fault,
+        )?;
+        (execution, None, record, usage_event)
+    };
 
     Ok(DeploymentSummary {
         deployment: record,
         execution,
         usage_event,
+        oci_outcome,
     })
 }
 
@@ -1283,7 +1406,7 @@ pub fn recover_active_deployment(
     vendor_id: &str,
     application_id: &str,
 ) -> Result<ActivationRecoveryReport> {
-    let _scope_id = release_scope_id(vendor_id, application_id)?;
+    let scope_id = release_scope_id(vendor_id, application_id)?;
     match fs::symlink_metadata(enclave_dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(NsepError::TrustViolation(format!(
@@ -1304,6 +1427,15 @@ pub fn recover_active_deployment(
         Some(trust_store),
         None,
     )?;
+    let exec_recovery = reconcile_execution_tx_locked(
+        &lock_proof,
+        enclave_dir,
+        Some(&local_identity),
+        &scope_id,
+        None,
+        AmbiguousExecutionPolicy::RequireExplicitReconciliation,
+        OciCgroupManager::Auto,
+    )?;
     let mut report = reconcile_activation_state_locked(
         &lock_proof,
         enclave_dir,
@@ -1312,6 +1444,17 @@ pub fn recover_active_deployment(
         vendor_id,
         application_id,
     )?;
+    if matches!(
+        exec_recovery.disposition,
+        OrphanRecoveryDisposition::KilledLiveOrphanRequiresReconciliation
+            | OrphanRecoveryDisposition::CleanedStoppedOrphanRequiresReconciliation
+            | OrphanRecoveryDisposition::AbortedCleanBeforeStart
+    ) {
+        report.aborted_uncommitted = true;
+    }
+    if exec_recovery.disposition != OrphanRecoveryDisposition::NoJournalPresent {
+        report.execution_recovery = Some(exec_recovery);
+    }
     if let Some(ref active) = report.active_deployment {
         validate_active_record_for_enclave_locked(
             &lock_proof,
@@ -1335,7 +1478,7 @@ pub fn recover_local_enclave_deployment(
     vendor_id: &str,
     application_id: &str,
 ) -> Result<ActivationRecoveryReport> {
-    let _scope_id = release_scope_id(vendor_id, application_id)?;
+    let scope_id = release_scope_id(vendor_id, application_id)?;
     match fs::symlink_metadata(enclave_dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(NsepError::TrustViolation(format!(
@@ -1357,6 +1500,15 @@ pub fn recover_local_enclave_deployment(
         )?;
     let local_identity = identity_provider.instance_identity()?;
     let anti_rb = FileAntiRollbackStore::new(enclave_dir.join("anti_rollback"))?;
+    let exec_recovery = reconcile_execution_tx_locked(
+        &lock_proof,
+        enclave_dir,
+        Some(&local_identity),
+        &scope_id,
+        None,
+        AmbiguousExecutionPolicy::RequireExplicitReconciliation,
+        OciCgroupManager::Auto,
+    )?;
     let mut report = reconcile_activation_state_locked(
         &lock_proof,
         enclave_dir,
@@ -1365,6 +1517,17 @@ pub fn recover_local_enclave_deployment(
         vendor_id,
         application_id,
     )?;
+    if matches!(
+        exec_recovery.disposition,
+        OrphanRecoveryDisposition::KilledLiveOrphanRequiresReconciliation
+            | OrphanRecoveryDisposition::CleanedStoppedOrphanRequiresReconciliation
+            | OrphanRecoveryDisposition::AbortedCleanBeforeStart
+    ) {
+        report.aborted_uncommitted = true;
+    }
+    if exec_recovery.disposition != OrphanRecoveryDisposition::NoJournalPresent {
+        report.execution_recovery = Some(exec_recovery);
+    }
     if let Some(ref active) = report.active_deployment {
         validate_active_record_for_enclave_locked(
             &lock_proof,
@@ -1389,6 +1552,96 @@ pub fn recover_local_enclave_deployment_at_trust_store_path(
 ) -> Result<ActivationRecoveryReport> {
     let locked_ts = TrustStore::open_locked(trust_store_path)?;
     recover_local_enclave_deployment(enclave_dir, locked_ts.store(), vendor_id, application_id)
+}
+
+/// Reconciles pending OCI execution journals and reaps orphaned containers/bundles across all
+/// (or a specific) enclave deployment scopes under Level-0 TrustStore shared lock + Level-1
+/// exclusive enclave lock (`oort-cp runtime cleanup`).
+#[allow(clippy::too_many_arguments)]
+pub fn recover_local_enclave_runtime_and_orphans_at_trust_store_path(
+    enclave_dir: &Path,
+    trust_store_path: &Path,
+    scope: Option<(&str, &str)>,
+    runtime_override: Option<&RuntimeBinaryConfig>,
+    cgroup_manager: OciCgroupManager,
+    acknowledge_ambiguous: bool,
+) -> Result<RuntimeCleanupReport> {
+    let locked_ts = TrustStore::open_locked(trust_store_path)?;
+    recover_local_enclave_runtime_and_orphans(
+        enclave_dir,
+        locked_ts.store(),
+        scope,
+        runtime_override,
+        cgroup_manager,
+        acknowledge_ambiguous,
+    )
+}
+
+/// Exclusive-locked OCI orphan reaper entrypoint (`recover_local_enclave_runtime_and_orphans`).
+pub fn recover_local_enclave_runtime_and_orphans(
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+    scope: Option<(&str, &str)>,
+    runtime_override: Option<&RuntimeBinaryConfig>,
+    cgroup_manager: OciCgroupManager,
+    acknowledge_ambiguous: bool,
+) -> Result<RuntimeCleanupReport> {
+    match fs::symlink_metadata(enclave_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(NsepError::TrustViolation(format!(
+                "enclave directory `{}` does not exist; initialize enclave identity first",
+                enclave_dir.display()
+            )));
+        }
+        Err(e) => return Err(NsepError::Io(e)),
+        Ok(_) => {}
+    }
+    ensure_dir_nofollow(enclave_dir)?;
+    let lock = acquire_enclave_lock(enclave_dir, LockMode::Exclusive, default_lock_wait())?;
+    let lock_proof = lock.proof();
+    let identity_provider =
+        LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir_with_trust_store_locked(
+            &lock_proof,
+            enclave_dir,
+            trust_store,
+        )?;
+    let local_identity = identity_provider.instance_identity()?;
+
+    let scope_ids = if let Some((vendor_id, app_id)) = scope {
+        vec![release_scope_id(vendor_id, app_id)?]
+    } else {
+        list_pending_execution_scope_ids_locked(&lock_proof, enclave_dir)?
+    };
+
+    let policy = if acknowledge_ambiguous {
+        AmbiguousExecutionPolicy::AcknowledgeAndClear
+    } else {
+        AmbiguousExecutionPolicy::RequireExplicitReconciliation
+    };
+
+    let mut execution_recoveries = Vec::with_capacity(scope_ids.len());
+    for scope_id in scope_ids {
+        let rep = reconcile_execution_tx_locked(
+            &lock_proof,
+            enclave_dir,
+            Some(&local_identity),
+            &scope_id,
+            runtime_override,
+            policy,
+            cgroup_manager,
+        )?;
+        execution_recoveries.push(rep);
+    }
+
+    let cleaned_staging_dirs = cleanup_orphaned_staging_dirs_locked(&lock_proof, enclave_dir)?;
+    let cleaned_anti_rollback_temps =
+        cleanup_anti_rollback_temps_dir_locked(&lock_proof, enclave_dir)?;
+
+    Ok(RuntimeCleanupReport {
+        execution_recoveries,
+        cleaned_staging_dirs,
+        cleaned_anti_rollback_temps,
+    })
 }
 
 /// Returns the committed active release floor (`0` when no release has been activated) after
@@ -2016,6 +2269,15 @@ fn cleanup_orphaned_staging_dirs_locked(
     ensure_dir_nofollow(&staging_root)?;
     verify_private_staging_dir(&staging_root)?;
 
+    let mut referenced_oci_names = std::collections::BTreeSet::new();
+    for scope_id in list_pending_execution_scope_ids_locked(lock, enclave_dir)? {
+        if let Ok(Some(tx)) = load_pending_execution_tx(enclave_dir, &scope_id) {
+            if let Some(name) = tx.bundle_dir.file_name().and_then(|n| n.to_str()) {
+                referenced_oci_names.insert(name.to_string());
+            }
+        }
+    }
+
     let mut entries: Vec<_> =
         fs::read_dir(&staging_root)?.collect::<std::result::Result<Vec<_>, _>>()?;
     entries.sort_by_key(|e| e.file_name());
@@ -2023,7 +2285,10 @@ fn cleanup_orphaned_staging_dirs_locked(
     for entry in entries {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("stage-") {
+        let clean_stage = name.starts_with("stage-");
+        let clean_unreferenced_oci =
+            name.starts_with("oci-") && !referenced_oci_names.contains(&name);
+        if !clean_stage && !clean_unreferenced_oci {
             continue;
         }
         let meta = fs::symlink_metadata(&path)?;
@@ -2294,6 +2559,7 @@ fn reconcile_activation_state_inner(
         cleaned_anti_rollback_temps: 0,
         active_deployment: active_rec,
         active_release_floor: floor,
+        execution_recovery: None,
     })
 }
 
@@ -4180,5 +4446,1024 @@ mod audit_010_recovery_tests {
             1
         );
         assert_eq!(ledger.read_and_verify().unwrap().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod oci_adapter_tests {
+    use super::*;
+    use crate::capsule::{approve_capsule, pack_capsule, PackRequest};
+    use crate::manifest::{
+        ExecutionRequirements, OciExecutionProfile, SimulationPolicy,
+        EXECUTION_REQUIREMENTS_SCHEMA_VERSION_V3,
+    };
+    use crate::oci_runtime::adapter::OciAdapterTestOverrides;
+    use crate::oci_runtime::probe::HostProbeEnvironment;
+    use crate::oci_runtime::{
+        load_pending_execution_tx, OciCgroupManager, OciRuntimeAdapter, OciRuntimeAdapterConfig,
+        OciRuntimeKind, RuntimeBinaryConfig,
+    };
+    use crate::providers::{
+        EnclaveIdentityProvider, KeyCustodyProvider, LocalSoftwareEnclaveIdentityProvider,
+        LocalSoftwareKeyProvider, SimulatedAttestationProvider, SimulatedWorkloadRuntime,
+        WorkloadRuntime,
+    };
+    use crate::trust::{KeyRole, TrustDomain, TrustStore};
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeSet;
+    use tempfile::TempDir;
+
+    fn detect_posix_shell() -> &'static str {
+        for candidate in [
+            "/bin/sh",
+            "/usr/bin/sh",
+            "/data/data/com.termux/files/usr/bin/sh",
+            "/system/bin/sh",
+        ] {
+            if Path::new(candidate).exists() {
+                return candidate;
+            }
+        }
+        "/bin/sh"
+    }
+
+    fn setup_mock_linux_host(
+        root: &Path,
+        mock_crun_path: &Path,
+        script: &str,
+    ) -> (HostProbeEnvironment, String) {
+        let proc_root = root.join("proc");
+        let cgroup_root = root.join("sys/fs/cgroup");
+        let own_cgroup = cgroup_root.join("user.slice/user-1000.slice");
+        let helpers = root.join("helpers");
+        let bin_dir = mock_crun_path.parent().unwrap();
+
+        fs::create_dir_all(proc_root.join("sys/user")).unwrap();
+        fs::create_dir_all(proc_root.join("sys/kernel/seccomp")).unwrap();
+        fs::create_dir_all(proc_root.join("self/ns")).unwrap();
+        fs::create_dir_all(&own_cgroup).unwrap();
+        fs::create_dir_all(&helpers).unwrap();
+        fs::create_dir_all(bin_dir).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(bin_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&helpers, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        fs::write(proc_root.join("sys/kernel/osrelease"), "6.8.0-45-generic\n").unwrap();
+        fs::write(proc_root.join("sys/user/max_user_namespaces"), "65535\n").unwrap();
+        fs::write(
+            proc_root.join("sys/kernel/unprivileged_userns_clone"),
+            "1\n",
+        )
+        .unwrap();
+        fs::write(proc_root.join("sys/user/max_net_namespaces"), "65535\n").unwrap();
+        fs::write(proc_root.join("self/ns/net"), "net:[4026531992]").unwrap();
+        fs::write(
+            proc_root.join("self/status"),
+            "Name:\toort-test\nSeccomp:\t0\nSeccomp_filters:\t0\n",
+        )
+        .unwrap();
+        fs::write(
+            proc_root.join("sys/kernel/seccomp/actions_avail"),
+            "kill_process kill_thread trap errno user_notif trace log allow\n",
+        )
+        .unwrap();
+        fs::write(
+            proc_root.join("self/mounts"),
+            format!(
+                "/dev/sda1 / ext4 rw,relatime 0 0\ncgroup2 {} cgroup2 rw,nosuid,nodev,noexec 0 0\n",
+                cgroup_root.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            cgroup_root.join("cgroup.controllers"),
+            "cpuset cpu io memory pids\n",
+        )
+        .unwrap();
+        fs::write(
+            proc_root.join("self/cgroup"),
+            "0::/user.slice/user-1000.slice\n",
+        )
+        .unwrap();
+        fs::write(own_cgroup.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+
+        #[cfg(unix)]
+        let euid = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&helpers).map(|m| m.uid()).unwrap_or(1000)
+        };
+        #[cfg(not(unix))]
+        let euid = 1000;
+
+        let subuid_path = root.join("subuid");
+        let subgid_path = root.join("subgid");
+        fs::write(&subuid_path, format!("{euid}:100000:65536\n")).unwrap();
+        fs::write(&subgid_path, format!("{euid}:100000:65536\n")).unwrap();
+
+        let sh = detect_posix_shell();
+        for helper in ["newuidmap", "newgidmap"] {
+            let hp = helpers.join(helper);
+            fs::write(&hp, format!("#!{sh}\nexit 0\n")).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&hp, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        fs::write(mock_crun_path, script.as_bytes()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(mock_crun_path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let bin_sha = hex::encode(Sha256::digest(script.as_bytes()));
+
+        let env = HostProbeEnvironment {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            is_android_or_termux: false,
+            proc_root,
+            sysfs_cgroup_root: cgroup_root,
+            subuid_path,
+            subgid_path,
+            helper_search_dirs: vec![helpers],
+            helper_trusted_uids: [0, euid].into_iter().collect::<BTreeSet<u32>>(),
+            effective_uid: euid,
+            effective_username: None,
+            systemd_user_session_present: true,
+        };
+        (env, bin_sha)
+    }
+
+    fn write_realistic_mock_crun_script(
+        behavior_dir: &Path,
+        start_marker: &Path,
+        kill_marker: &Path,
+    ) -> String {
+        let sh = detect_posix_shell();
+        // Simulates real `crun` detach semantics:
+        // `create --bundle B --pid-file P cid` spawns a background child holding stdout/stderr pipes,
+        // writes its PID to `--pid-file`, and parks until `start cid` touches `<state>/<cid>/go`.
+        format!(
+            "#!{sh}\n\
+            if [ \"$1\" = \"--version\" ]; then echo 'crun version 1.14.4'; exit 0; fi\n\
+            sub=\"\"; state_root=\"\"; bundle=\"\"; pidfile=\"\"; cid=\"\"; next_arg=\"\"\n\
+            for arg in \"$@\"; do\n\
+              if [ -n \"$next_arg\" ]; then\n\
+                case \"$next_arg\" in\n\
+                  root) state_root=\"$arg\" ;;\n\
+                  bundle) bundle=\"$arg\" ;;\n\
+                  pidfile) pidfile=\"$arg\" ;;\n\
+                esac\n\
+                next_arg=\"\"; continue\n\
+              fi\n\
+              case \"$arg\" in\n\
+                --root) next_arg=\"root\" ;;\n\
+                --bundle|-b) next_arg=\"bundle\" ;;\n\
+                --pid-file) next_arg=\"pidfile\" ;;\n\
+                --*) ;;\n\
+                create|start|state|kill|delete) sub=\"$arg\" ;;\n\
+                *) if [ -z \"$cid\" ]; then cid=\"$arg\"; fi ;;\n\
+              esac\n\
+            done\n\
+            cdir=\"$state_root/$cid\"\n\
+            if [ \"$sub\" = \"create\" ]; then\n\
+              mkdir -p \"$cdir\"\n\
+              printf '%s' \"$bundle\" > \"$cdir/bundle\"\n\
+              echo 'created' > \"$cdir/status\"\n\
+              rm -f \"$cdir/go\"\n\
+              (\n\
+                trap 'rm -f \"$cdir/go\"; echo killed > \"$cdir/status\"; exit 143' TERM\n\
+                while [ ! -f \"$cdir/go\" ]; do sleep 0.02; done\n\
+                mode='ok'\n\
+                if [ -f '{bdir}/mode' ]; then mode=$(cat '{bdir}/mode'); fi\n\
+                if [ \"$mode\" = \"fail7\" ]; then\n\
+                  echo 'stderr fail7' >&2\n\
+                  echo 'stopped' > \"$cdir/status\"\n\
+                  exit 7\n\
+                elif [ \"$mode\" = \"sleep\" ]; then\n\
+                  sleep 15\n\
+                  echo 'stopped' > \"$cdir/status\"\n\
+                  exit 0\n\
+                else\n\
+                  echo 'oci hello ok'\n\
+                  echo 'stopped' > \"$cdir/status\"\n\
+                  exit 0\n\
+                fi\n\
+              ) &\n\
+              cpid=$!\n\
+              echo \"$cpid\" > \"$cdir/pid\"\n\
+              if [ -n \"$pidfile\" ]; then echo \"$cpid\" > \"$pidfile\"; fi\n\
+              exit 0\n\
+            fi\n\
+            if [ \"$sub\" = \"start\" ]; then\n\
+              if [ ! -d \"$cdir\" ]; then exit 1; fi\n\
+              printf '%s\\n' \"$cid\" > '{start_m}'\n\
+              echo 'running' > \"$cdir/status\"\n\
+              touch \"$cdir/go\"\n\
+              exit 0\n\
+            fi\n\
+            if [ \"$sub\" = \"state\" ]; then\n\
+              if [ ! -d \"$cdir\" ]; then echo 'container does not exist' >&2; exit 1; fi\n\
+              st=$(cat \"$cdir/status\" 2>/dev/null || echo 'stopped')\n\
+              bun=$(cat \"$cdir/bundle\" 2>/dev/null || echo '')\n\
+              pid=$(cat \"$cdir/pid\" 2>/dev/null || echo '0')\n\
+              if [ \"$pid\" != \"0\" ] && [ \"$st\" != \"stopped\" ] && ! kill -0 \"$pid\" 2>/dev/null; then st='stopped'; fi\n\
+              printf '{{\"ociVersion\":\"1.0.2\",\"id\":\"%s\",\"status\":\"%s\",\"pid\":%s,\"bundle\":\"%s\"}}\\n' \"$cid\" \"$st\" \"$pid\" \"$bun\"\n\
+              exit 0\n\
+            fi\n\
+            if [ \"$sub\" = \"kill\" ]; then\n\
+              printf '%s\\n' \"$cid\" >> '{kill_m}'\n\
+              if [ -f \"$cdir/pid\" ]; then\n\
+                pid=$(cat \"$cdir/pid\")\n\
+                kill -9 \"$pid\" 2>/dev/null || true\n\
+              fi\n\
+              if [ -d \"$cdir\" ]; then echo 'stopped' > \"$cdir/status\"; fi\n\
+              exit 0\n\
+            fi\n\
+            if [ \"$sub\" = \"delete\" ]; then\n\
+              rm -rf \"$cdir\"\n\
+              exit 0\n\
+            fi\n\
+            exit 0\n",
+            bdir = behavior_dir.display(),
+            start_m = start_marker.display(),
+            kill_m = kill_marker.display()
+        )
+    }
+
+    fn make_v3_capsule(
+        root: &Path,
+        keys: (
+            &LocalSoftwareKeyProvider,
+            &LocalSoftwareKeyProvider,
+            &TrustStore,
+        ),
+        enclave_id_pub: &crate::providers::EnclaveInstanceIdentity,
+        tag: &str,
+        seq: u64,
+        profile: OciExecutionProfile,
+    ) -> (PathBuf, String) {
+        let (vendor, ent, store) = keys;
+        let src = root.join(format!("src-{tag}"));
+        fs::create_dir_all(&src).unwrap();
+        let entry = src.join("run.bin");
+        fs::write(
+            &entry,
+            format!("#!{}\necho {}\n", detect_posix_shell(), tag),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&entry, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cap = root.join(format!("cap-{tag}"));
+        let reqs = ExecutionRequirements {
+            schema_version: EXECUTION_REQUIREMENTS_SCHEMA_VERSION_V3.to_string(),
+            entrypoint: Some("run.bin".to_string()),
+            simulation_policy: SimulationPolicy::ProhibitSimulated,
+            requires_attestation: false,
+            min_memory_mb: 128,
+            network_isolated: true,
+            oci_profile: Some(profile),
+        };
+        let sum = pack_capsule(
+            &PackRequest {
+                source_dir: src,
+                output_dir: cap.clone(),
+                application_id: "oci-app".to_string(),
+                vendor_id: vendor.entity_id().to_string(),
+                application_version: format!("1.0.{seq}"),
+                release_sequence: seq,
+                execution_requirements: reqs,
+            },
+            vendor,
+        )
+        .unwrap();
+        approve_capsule(&cap, store, ent, enclave_id_pub, tag).unwrap();
+        (cap, sum.capsule_digest)
+    }
+
+    #[test]
+    fn oci_adapter_deploy_v3_and_update_executes_subreaper_meters_runs_and_commits_floor() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        let vendor = LocalSoftwareKeyProvider::generate(
+            "v-oci",
+            TrustDomain::Vendor,
+            KeyRole::VendorRelease,
+            "vendor-oci",
+        )
+        .unwrap();
+        let ent = LocalSoftwareKeyProvider::generate(
+            "e-oci",
+            TrustDomain::Enterprise,
+            KeyRole::EnterpriseApproval,
+            "ent-oci",
+        )
+        .unwrap();
+        let mut store = TrustStore::new();
+        store.add_key(vendor.trusted_record()).unwrap();
+        store.add_key(ent.trusted_record()).unwrap();
+
+        let enclave_dir = root.join("enclave");
+        let id =
+            LocalSoftwareEnclaveIdentityProvider::initialize(&enclave_dir, "ent-oci", "enc-oci")
+                .unwrap();
+        let pub_id = id.instance_identity().unwrap();
+        let arb = FileAntiRollbackStore::new(enclave_dir.join("anti_rollback")).unwrap();
+        let att = SimulatedAttestationProvider::for_enclave(&pub_id).unwrap();
+
+        let behavior_dir = root.join("behavior");
+        fs::create_dir_all(&behavior_dir).unwrap();
+        let start_marker = root.join("start-marker");
+        let kill_marker = root.join("kill-marker");
+        let mock_crun = root.join("trusted-bin/crun");
+        let script = write_realistic_mock_crun_script(&behavior_dir, &start_marker, &kill_marker);
+        let (probe_env, bin_sha) = setup_mock_linux_host(root, &mock_crun, &script);
+
+        let mut adapter_cfg = OciRuntimeAdapterConfig::new(
+            enclave_dir.clone(),
+            RuntimeBinaryConfig {
+                path: mock_crun,
+                expected_sha256: Some(bin_sha),
+                expected_kind: Some(OciRuntimeKind::Crun),
+                version_timeout_ms: 2_000,
+            },
+        );
+        adapter_cfg.cgroup_manager = OciCgroupManager::Cgroupfs;
+        let oci = OciRuntimeAdapter::new_for_test_harness(
+            adapter_cfg,
+            &probe_env,
+            OciAdapterTestOverrides {
+                probe_env: Some(probe_env.clone()),
+                sys_roots: None,
+                skip_live_kernel_prestart: true,
+                target_arch: Some("x86_64".to_string()),
+            },
+        )
+        .unwrap();
+
+        // Direct unlocked `deploy_and_run` must fail closed.
+        let dummy_spec = crate::providers::DeploymentSpec {
+            application_id: "oci-app".to_string(),
+            vendor_id: "vendor-oci".to_string(),
+            application_version: "1.0.1".to_string(),
+            capsule_digest: "sha256:00".to_string(),
+            staged_capsule_digest: "sha256:00".to_string(),
+            staging_dir: enclave_dir.clone(),
+            expected_payloads: std::collections::BTreeMap::new(),
+            execution_requirements: ExecutionRequirements::simulated_demo(None),
+            authenticated_manifest_cbor: Vec::new(),
+            deployment_challenge: Vec::new(),
+            attestation: None,
+        };
+        assert!(oci.deploy_and_run(&dummy_spec).is_err());
+
+        // Pack & import v3 OCI release 1; simulated runtime must reject it.
+        let (cap1, dig1) = make_v3_capsule(
+            root,
+            (&vendor, &ent, &store),
+            &pub_id,
+            "rel1",
+            1,
+            OciExecutionProfile::baseline_default(),
+        );
+        import_capsule(&cap1, &enclave_dir, &store, &arb).unwrap();
+        assert!(deploy_for_local_enclave(
+            &dig1,
+            &enclave_dir,
+            &store,
+            Some("enc-oci"),
+            &SimulatedWorkloadRuntime,
+        )
+        .is_err());
+
+        // Deploy via OciRuntimeAdapter: runs mock container, meters `"runs"`, commits floor = 1.
+        let deploy1 =
+            deploy_for_local_enclave(&dig1, &enclave_dir, &store, Some("enc-oci"), &oci).unwrap();
+        assert!(!deploy1.execution.simulated);
+        assert_eq!(deploy1.usage_event.unit_kind, "runs");
+        assert_eq!(deploy1.usage_event.seq, 1);
+        assert!(deploy1.oci_outcome.is_some());
+        assert_eq!(
+            active_release_floor(&enclave_dir, &arb, "vendor-oci", "oci-app").unwrap(),
+            1
+        );
+        assert!(deploy1.execution.stdout.contains("oci hello ok"));
+
+        let scope = release_scope_id("vendor-oci", "oci-app").unwrap();
+        assert!(load_pending_execution_tx(&enclave_dir, &scope)
+            .unwrap()
+            .is_none());
+        let staging_left: Vec<_> = fs::read_dir(enclave_dir.join("staging"))
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .collect();
+        assert!(staging_left.is_empty());
+
+        // Update to release 2 via OciRuntimeAdapter.
+        let (cap2, _dig2) = make_v3_capsule(
+            root,
+            (&vendor, &ent, &store),
+            &pub_id,
+            "rel2",
+            2,
+            OciExecutionProfile::baseline_default(),
+        );
+        let update2 =
+            update_for_local_enclave(&cap2, &enclave_dir, &store, Some("enc-oci"), &oci).unwrap();
+        assert_eq!(update2.deployment.release_sequence, 2);
+        assert_eq!(update2.usage_event.unit_kind, "runs");
+        assert_eq!(update2.usage_event.seq, 2);
+        assert_eq!(
+            active_release_floor(&enclave_dir, &arb, "vendor-oci", "oci-app").unwrap(),
+            2
+        );
+
+        // Existing v2 `AllowSimulated` capsule also deploys cleanly under OciRuntimeAdapter using safe defaults.
+        let src_v2 = root.join("src-v2");
+        fs::create_dir_all(&src_v2).unwrap();
+        let entry_v2 = src_v2.join("v2.bin");
+        fs::write(&entry_v2, format!("#!{}\necho v2\n", detect_posix_shell())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&entry_v2, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cap_v2 = root.join("cap-v2");
+        let sum_v2 = pack_capsule(
+            &PackRequest {
+                source_dir: src_v2,
+                output_dir: cap_v2.clone(),
+                application_id: "oci-app-v2".to_string(),
+                vendor_id: "vendor-oci".to_string(),
+                application_version: "1.0.0".to_string(),
+                release_sequence: 1,
+                execution_requirements: ExecutionRequirements {
+                    schema_version: crate::manifest::EXECUTION_REQUIREMENTS_SCHEMA_VERSION_V2
+                        .to_string(),
+                    entrypoint: Some("v2.bin".to_string()),
+                    simulation_policy: SimulationPolicy::AllowSimulated,
+                    requires_attestation: false,
+                    min_memory_mb: 64,
+                    network_isolated: true,
+                    oci_profile: None,
+                },
+            },
+            &vendor,
+        )
+        .unwrap();
+        approve_capsule(&cap_v2, &store, &ent, &pub_id, "v2").unwrap();
+        import_capsule(&cap_v2, &enclave_dir, &store, &arb).unwrap();
+        let dep_v2 = deploy_for_local_enclave(
+            &sum_v2.capsule_digest,
+            &enclave_dir,
+            &store,
+            Some("enc-oci"),
+            &oci,
+        )
+        .unwrap();
+        assert!(!dep_v2.execution.simulated);
+        assert_eq!(dep_v2.usage_event.unit_kind, "runs");
+        let _ = att;
+    }
+
+    #[test]
+    fn oci_prestart_failure_nonzero_exit_and_timeout_abort_without_floor_or_metering() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        let vendor = LocalSoftwareKeyProvider::generate(
+            "v-ocif",
+            TrustDomain::Vendor,
+            KeyRole::VendorRelease,
+            "vendor-ocif",
+        )
+        .unwrap();
+        let ent = LocalSoftwareKeyProvider::generate(
+            "e-ocif",
+            TrustDomain::Enterprise,
+            KeyRole::EnterpriseApproval,
+            "ent-ocif",
+        )
+        .unwrap();
+        let mut store = TrustStore::new();
+        store.add_key(vendor.trusted_record()).unwrap();
+        store.add_key(ent.trusted_record()).unwrap();
+
+        let enclave_dir = root.join("enclave-f");
+        let id =
+            LocalSoftwareEnclaveIdentityProvider::initialize(&enclave_dir, "ent-ocif", "enc-ocif")
+                .unwrap();
+        let pub_id = id.instance_identity().unwrap();
+        let arb = FileAntiRollbackStore::new(enclave_dir.join("anti_rollback")).unwrap();
+
+        let behavior_dir = root.join("behavior-f");
+        fs::create_dir_all(&behavior_dir).unwrap();
+        let start_marker = root.join("start-marker-f");
+        let kill_marker = root.join("kill-marker-f");
+        let mock_crun = root.join("trusted-bin/crun");
+        let script = write_realistic_mock_crun_script(&behavior_dir, &start_marker, &kill_marker);
+        let (probe_env, bin_sha) = setup_mock_linux_host(root, &mock_crun, &script);
+
+        let mut short_profile = OciExecutionProfile::baseline_default();
+        short_profile.max_execution_seconds = 1;
+        let (cap, dig) = make_v3_capsule(
+            root,
+            (&vendor, &ent, &store),
+            &pub_id,
+            "f1",
+            1,
+            short_profile,
+        );
+        import_capsule(&cap, &enclave_dir, &store, &arb).unwrap();
+
+        // Case A: PreStartVerifier live kernel inspection fails (empty proc/cgroup SysInspectRoots) BEFORE `start`.
+        let mut bad_roots_cfg = OciRuntimeAdapterConfig::new(
+            enclave_dir.clone(),
+            RuntimeBinaryConfig {
+                path: mock_crun.clone(),
+                expected_sha256: Some(bin_sha.clone()),
+                expected_kind: Some(OciRuntimeKind::Crun),
+                version_timeout_ms: 2_000,
+            },
+        );
+        bad_roots_cfg.cgroup_manager = OciCgroupManager::Cgroupfs;
+        let strict_prestart_fail_oci = OciRuntimeAdapter::new_for_test_harness(
+            bad_roots_cfg,
+            &probe_env,
+            OciAdapterTestOverrides {
+                probe_env: Some(probe_env.clone()),
+                sys_roots: Some(crate::oci_runtime::SysInspectRoots {
+                    proc_root: root.join("empty-proc"),
+                    cgroup_root: root.join("empty-cg"),
+                    host_euid: probe_env.effective_uid,
+                    host_egid: probe_env.effective_uid,
+                    host_self_ns_dir: root.join("empty-ns"),
+                }),
+                skip_live_kernel_prestart: false,
+                target_arch: Some("x86_64".to_string()),
+            },
+        )
+        .unwrap();
+        assert!(deploy_for_local_enclave(
+            &dig,
+            &enclave_dir,
+            &store,
+            Some("enc-ocif"),
+            &strict_prestart_fail_oci,
+        )
+        .is_err());
+        assert!(
+            !start_marker.exists(),
+            "`oci start` must never execute if PreStartVerifier fails"
+        );
+        assert_eq!(
+            active_release_floor(&enclave_dir, &arb, "vendor-ocif", "oci-app").unwrap(),
+            0
+        );
+
+        // Construct mock-prestart adapter for exit=7 and timeout checks.
+        let mut cfg = OciRuntimeAdapterConfig::new(
+            enclave_dir.clone(),
+            RuntimeBinaryConfig {
+                path: mock_crun,
+                expected_sha256: Some(bin_sha),
+                expected_kind: Some(OciRuntimeKind::Crun),
+                version_timeout_ms: 2_000,
+            },
+        );
+        cfg.cgroup_manager = OciCgroupManager::Cgroupfs;
+        cfg.graceful_stop_timeout_ms = 200;
+        let oci = OciRuntimeAdapter::new_for_test_harness(
+            cfg,
+            &probe_env,
+            OciAdapterTestOverrides {
+                probe_env: Some(probe_env.clone()),
+                sys_roots: None,
+                skip_live_kernel_prestart: true,
+                target_arch: Some("x86_64".to_string()),
+            },
+        )
+        .unwrap();
+
+        // Case B: Non-zero exit 7 leaves floor=0, zero usage events, and clean bundle/journal.
+        fs::write(behavior_dir.join("mode"), "fail7").unwrap();
+        assert!(
+            deploy_for_local_enclave(&dig, &enclave_dir, &store, Some("enc-ocif"), &oci).is_err()
+        );
+        assert_eq!(
+            active_release_floor(&enclave_dir, &arb, "vendor-ocif", "oci-app").unwrap(),
+            0
+        );
+        let ledger =
+            crate::metering::UsageLedger::open_scoped(&enclave_dir, "vendor-ocif", "oci-app")
+                .unwrap();
+        assert!(ledger.read_and_verify().unwrap().is_empty());
+
+        // Case C: Execution exceeding `max_execution_seconds=1` is terminated cleanly via timeout.
+        fs::write(behavior_dir.join("mode"), "sleep").unwrap();
+        let timeout_err =
+            deploy_for_local_enclave(&dig, &enclave_dir, &store, Some("enc-ocif"), &oci)
+                .unwrap_err();
+        assert!(timeout_err.to_string().contains("max_execution_seconds"));
+        assert_eq!(
+            active_release_floor(&enclave_dir, &arb, "vendor-ocif", "oci-app").unwrap(),
+            0
+        );
+        assert!(ledger.read_and_verify().unwrap().is_empty());
+        let scope = release_scope_id("vendor-ocif", "oci-app").unwrap();
+        assert!(load_pending_execution_tx(&enclave_dir, &scope)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn oci_crash_orphan_reaper_completion_unknown_and_explicit_reconcile() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        let vendor = LocalSoftwareKeyProvider::generate(
+            "v-ocir",
+            TrustDomain::Vendor,
+            KeyRole::VendorRelease,
+            "vendor-ocir",
+        )
+        .unwrap();
+        let ent = LocalSoftwareKeyProvider::generate(
+            "e-ocir",
+            TrustDomain::Enterprise,
+            KeyRole::EnterpriseApproval,
+            "ent-ocir",
+        )
+        .unwrap();
+        let mut store = TrustStore::new();
+        store.add_key(vendor.trusted_record()).unwrap();
+        store.add_key(ent.trusted_record()).unwrap();
+
+        let enclave_dir = root.join("enclave-r");
+        let id =
+            LocalSoftwareEnclaveIdentityProvider::initialize(&enclave_dir, "ent-ocir", "enc-ocir")
+                .unwrap();
+        let pub_id = id.instance_identity().unwrap();
+        let arb = FileAntiRollbackStore::new(enclave_dir.join("anti_rollback")).unwrap();
+
+        let behavior_dir = root.join("behavior-r");
+        fs::create_dir_all(&behavior_dir).unwrap();
+        let start_marker = root.join("start-marker-r");
+        let kill_marker = root.join("kill-marker-r");
+        let mock_crun = root.join("trusted-bin/crun");
+        let script = write_realistic_mock_crun_script(&behavior_dir, &start_marker, &kill_marker);
+        let (probe_env, bin_sha) = setup_mock_linux_host(root, &mock_crun, &script);
+
+        let (cap, dig) = make_v3_capsule(
+            root,
+            (&vendor, &ent, &store),
+            &pub_id,
+            "r1",
+            1,
+            OciExecutionProfile::baseline_default(),
+        );
+        import_capsule(&cap, &enclave_dir, &store, &arb).unwrap();
+
+        let scope = release_scope_id("vendor-ocir", "oci-app").unwrap();
+        let staging = enclave_dir.join("staging");
+        let bundle_dir = staging.join("oci-orphan-1");
+        let oci_state = enclave_dir.join("oci-state");
+        ensure_private_dir_nofollow(&staging).unwrap();
+        ensure_private_dir_nofollow(&bundle_dir).unwrap();
+        ensure_private_dir_nofollow(&oci_state).unwrap();
+
+        // Spawn a live orphaned sleeper representing a crashed container in `Running`.
+        let mut sleeper = std::process::Command::new(detect_posix_shell())
+            .arg("-c")
+            .arg("sleep 30")
+            .spawn()
+            .unwrap();
+        let orphan_pid = sleeper.id();
+        let cid = "oort-orphan-run-1";
+        let cdir = oci_state.join(cid);
+        fs::create_dir_all(&cdir).unwrap();
+        fs::write(cdir.join("status"), "running").unwrap();
+        fs::write(cdir.join("bundle"), bundle_dir.display().to_string()).unwrap();
+        fs::write(cdir.join("pid"), orphan_pid.to_string()).unwrap();
+
+        let tx = crate::oci_runtime::PendingExecutionTx {
+            format_version: crate::oci_runtime::PENDING_EXECUTION_FORMAT_VERSION.to_string(),
+            execution_id: "orphan-run-1".to_string(),
+            container_id: cid.to_string(),
+            scope_id: scope.clone(),
+            vendor_id: "vendor-ocir".to_string(),
+            application_id: "oci-app".to_string(),
+            capsule_digest: dig.clone(),
+            release_sequence: 1,
+            enclave_id: pub_id.enclave_id.clone(),
+            enclave_identity_key_id: pub_id.identity_key_id.clone(),
+            enclave_identity_public_key_sha256: pub_id.identity_public_key_sha256.clone(),
+            enclave_identity_generation: pub_id.identity_generation,
+            runtime_kind: OciRuntimeKind::Crun,
+            runtime_binary_path: mock_crun.clone(),
+            runtime_binary_sha256: bin_sha.clone(),
+            oci_state_root: oci_state.clone(),
+            bundle_dir: bundle_dir.clone(),
+            phase: crate::oci_runtime::ExecutionTxPhase::Running,
+            container_pid: Some(orphan_pid),
+            container_start_time_ticks: None,
+            exit_code: None,
+            delivery_note: "orphan test".to_string(),
+        };
+        let mut cfg = OciRuntimeAdapterConfig::new(
+            enclave_dir.clone(),
+            RuntimeBinaryConfig {
+                path: mock_crun,
+                expected_sha256: Some(bin_sha),
+                expected_kind: Some(OciRuntimeKind::Crun),
+                version_timeout_ms: 2_000,
+            },
+        );
+        cfg.cgroup_manager = OciCgroupManager::Cgroupfs;
+        let oci = OciRuntimeAdapter::new_for_test_harness(
+            cfg,
+            &probe_env,
+            OciAdapterTestOverrides {
+                probe_env: Some(probe_env.clone()),
+                sys_roots: None,
+                skip_live_kernel_prestart: true,
+                target_arch: Some("x86_64".to_string()),
+            },
+        )
+        .unwrap();
+
+        {
+            let lock = acquire_enclave_lock(&enclave_dir, LockMode::Exclusive, default_lock_wait())
+                .unwrap();
+            let lp = lock.proof();
+            tx.persist_locked(&lp, &enclave_dir).unwrap();
+        }
+
+        // Retry `deploy_for_local_enclave`: reaps live orphan & cleans bundle, but REFUSES automatic retry (`CompletionUnknown`).
+        let barrier_err =
+            deploy_for_local_enclave(&dig, &enclave_dir, &store, Some("enc-ocir"), &oci)
+                .unwrap_err();
+        assert!(barrier_err.to_string().contains("cleanup --reconcile"));
+        let _ = sleeper.wait();
+        assert!(fs::read_to_string(&kill_marker).unwrap().contains(cid));
+        assert!(!bundle_dir.exists());
+        assert!(!cdir.exists());
+        assert_eq!(
+            load_pending_execution_tx(&enclave_dir, &scope)
+                .unwrap()
+                .unwrap()
+                .phase,
+            crate::oci_runtime::ExecutionTxPhase::CompletionUnknown
+        );
+
+        // Recovery without `acknowledge_ambiguous` preserves the barrier.
+        let rec_keep = recover_local_enclave_runtime_and_orphans(
+            &enclave_dir,
+            &store,
+            None,
+            None,
+            OciCgroupManager::Cgroupfs,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rec_keep.execution_recoveries.len(), 1);
+        assert!(load_pending_execution_tx(&enclave_dir, &scope)
+            .unwrap()
+            .is_some());
+
+        // Explicit `--reconcile` (`acknowledge_ambiguous = true`) clears barrier; deploy then succeeds!
+        let rec_clear = recover_local_enclave_runtime_and_orphans(
+            &enclave_dir,
+            &store,
+            None,
+            None,
+            OciCgroupManager::Cgroupfs,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            rec_clear.execution_recoveries[0].disposition,
+            crate::oci_runtime::OrphanRecoveryDisposition::AmbiguousExecutionAcknowledgedAndCleared
+        );
+        assert!(load_pending_execution_tx(&enclave_dir, &scope)
+            .unwrap()
+            .is_none());
+
+        let dep =
+            deploy_for_local_enclave(&dig, &enclave_dir, &store, Some("enc-ocir"), &oci).unwrap();
+        assert_eq!(dep.deployment.release_sequence, 1);
+    }
+
+    #[test]
+    fn oci_identity_rotation_during_pending_execution_and_crash_around_metering() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        let vendor = LocalSoftwareKeyProvider::generate(
+            "v-ocim",
+            TrustDomain::Vendor,
+            KeyRole::VendorRelease,
+            "vendor-ocim",
+        )
+        .unwrap();
+        let ent = LocalSoftwareKeyProvider::generate(
+            "e-ocim",
+            TrustDomain::Enterprise,
+            KeyRole::EnterpriseApproval,
+            "ent-ocim",
+        )
+        .unwrap();
+        let mut store = TrustStore::new();
+        store.add_key(vendor.trusted_record()).unwrap();
+        store.add_key(ent.trusted_record()).unwrap();
+
+        let enclave_dir = root.join("enclave-m");
+        let id1 =
+            LocalSoftwareEnclaveIdentityProvider::initialize(&enclave_dir, "ent-ocim", "enc-ocim")
+                .unwrap();
+        let pub1 = id1.instance_identity().unwrap();
+        let arb = FileAntiRollbackStore::new(enclave_dir.join("anti_rollback")).unwrap();
+        let att1 = SimulatedAttestationProvider::for_enclave(&pub1).unwrap();
+
+        let behavior_dir = root.join("behavior-m");
+        fs::create_dir_all(&behavior_dir).unwrap();
+        let start_marker = root.join("start-marker-m");
+        let kill_marker = root.join("kill-marker-m");
+        let mock_crun = root.join("trusted-bin/crun");
+        let script = write_realistic_mock_crun_script(&behavior_dir, &start_marker, &kill_marker);
+        let (probe_env, bin_sha) = setup_mock_linux_host(root, &mock_crun, &script);
+
+        let (cap1, dig1) = make_v3_capsule(
+            root,
+            (&vendor, &ent, &store),
+            &pub1,
+            "m1",
+            1,
+            OciExecutionProfile::baseline_default(),
+        );
+        import_capsule(&cap1, &enclave_dir, &store, &arb).unwrap();
+
+        let mut cfg = OciRuntimeAdapterConfig::new(
+            enclave_dir.clone(),
+            RuntimeBinaryConfig {
+                path: mock_crun.clone(),
+                expected_sha256: Some(bin_sha.clone()),
+                expected_kind: Some(OciRuntimeKind::Crun),
+                version_timeout_ms: 2_000,
+            },
+        );
+        cfg.cgroup_manager = OciCgroupManager::Cgroupfs;
+        let oci = OciRuntimeAdapter::new_for_test_harness(
+            cfg,
+            &probe_env,
+            OciAdapterTestOverrides {
+                probe_env: Some(probe_env.clone()),
+                sys_roots: None,
+                skip_live_kernel_prestart: true,
+                target_arch: Some("x86_64".to_string()),
+            },
+        )
+        .unwrap();
+
+        // Part A: Crash right AFTER OCI container exit BEFORE metering (`AfterOciExitBeforeMetering`).
+        let scope = release_scope_id("vendor-ocim", "oci-app").unwrap();
+        {
+            let lock = acquire_enclave_lock(&enclave_dir, LockMode::Exclusive, default_lock_wait())
+                .unwrap();
+            let err = deploy_capsule_locked(
+                &lock,
+                &dig1,
+                &enclave_dir,
+                &store,
+                &id1,
+                &att1,
+                &arb,
+                &oci,
+                &ResourceLimits::default(),
+                Some(ActivationFaultPoint::AfterOciExitBeforeMetering),
+            )
+            .unwrap_err();
+            assert!(matches!(err, NsepError::Io(_)));
+        }
+        assert_eq!(
+            active_release_floor(&enclave_dir, &arb, "vendor-ocim", "oci-app").unwrap(),
+            0
+        );
+        let pending_a = load_pending_execution_tx(&enclave_dir, &scope)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pending_a.phase,
+            crate::oci_runtime::ExecutionTxPhase::Exited
+        );
+        assert!(pending_a.bundle_dir.exists());
+
+        // Create both an unreferenced abandoned `staging/oci-abandoned` and verify cleanup keeps referenced bundle until reconciled.
+        let abandoned_bundle = enclave_dir.join("staging/oci-abandoned");
+        ensure_private_dir_nofollow(&abandoned_bundle).unwrap();
+        {
+            let lock = acquire_enclave_lock(&enclave_dir, LockMode::Exclusive, default_lock_wait())
+                .unwrap();
+            let lp = lock.proof();
+            let cleaned = cleanup_orphaned_staging_dirs_locked(&lp, &enclave_dir).unwrap();
+            assert_eq!(cleaned, 1);
+            assert!(!abandoned_bundle.exists());
+            assert!(pending_a.bundle_dir.exists());
+        }
+
+        // Reconciling clears the `Exited` journal under `--reconcile`.
+        let rec_a = recover_local_enclave_runtime_and_orphans(
+            &enclave_dir,
+            &store,
+            None,
+            None,
+            OciCgroupManager::Cgroupfs,
+            true,
+        )
+        .unwrap();
+        assert_eq!(rec_a.execution_recoveries.len(), 1);
+        assert!(!pending_a.bundle_dir.exists());
+
+        // Part B: Crash AFTER metering BEFORE activation (`BeforePendingTxWrite`) -> preserves `runs` seq=1 and `Metered` phase.
+        {
+            let lock = acquire_enclave_lock(&enclave_dir, LockMode::Exclusive, default_lock_wait())
+                .unwrap();
+            let err = deploy_capsule_locked(
+                &lock,
+                &dig1,
+                &enclave_dir,
+                &store,
+                &id1,
+                &att1,
+                &arb,
+                &oci,
+                &ResourceLimits::default(),
+                Some(ActivationFaultPoint::BeforePendingTxWrite),
+            )
+            .unwrap_err();
+            assert!(matches!(err, NsepError::Io(_)));
+        }
+        let ledger =
+            crate::metering::UsageLedger::open_scoped(&enclave_dir, "vendor-ocim", "oci-app")
+                .unwrap();
+        let events = ledger.read_and_verify().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].unit_kind, "runs");
+        assert_eq!(
+            load_pending_execution_tx(&enclave_dir, &scope)
+                .unwrap()
+                .unwrap()
+                .phase,
+            crate::oci_runtime::ExecutionTxPhase::Metered
+        );
+
+        // Part C: Rotate enclave identity g1 -> g2 while pending `Metered` execution journal still exists!
+        let id2 = LocalSoftwareEnclaveIdentityProvider::rotate_identity(
+            &enclave_dir,
+            &store,
+            &ent,
+            "rot-during-exec",
+        )
+        .unwrap();
+        let _pub2 = id2.instance_identity().unwrap();
+        let rec_rot = recover_local_enclave_runtime_and_orphans(
+            &enclave_dir,
+            &store,
+            None,
+            None,
+            OciCgroupManager::Cgroupfs,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rec_rot.execution_recoveries.len(), 1);
+        assert!(rec_rot.execution_recoveries[0].identity_generation_mismatch);
+        assert_eq!(
+            rec_rot.execution_recoveries[0].disposition,
+            crate::oci_runtime::OrphanRecoveryDisposition::CleanedStoppedOrphanRequiresReconciliation
+        );
+        // Clear barrier cleanly.
+        let rec_rot_clear = recover_local_enclave_runtime_and_orphans(
+            &enclave_dir,
+            &store,
+            None,
+            None,
+            OciCgroupManager::Cgroupfs,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            rec_rot_clear.execution_recoveries[0].disposition,
+            crate::oci_runtime::OrphanRecoveryDisposition::AmbiguousExecutionAcknowledgedAndCleared
+        );
     }
 }
