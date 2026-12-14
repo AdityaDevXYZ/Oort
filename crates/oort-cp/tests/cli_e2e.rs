@@ -3481,3 +3481,866 @@ deny_reasons contains "vuln_detected" if {
         ],
     );
 }
+
+#[test]
+fn cli_e2e_phase3a_tuf_repository_ceremony_rotation_and_nsep_import() {
+    let pkg = oort_pkg_bin();
+    let cp = oort_cp_bin();
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    let trust_store = root.join("trust-store.json");
+    let enclave = root.join("enclave");
+    fs::create_dir_all(&enclave).unwrap();
+
+    // Initialize NSEP trust keys & enclave identity + sealed v0.2 capsule.
+    let v_rel_key = root.join("nsep-keys/v-rel.json");
+    let v_prov_key = root.join("nsep-keys/v-prov.json");
+    let e_app_key = root.join("nsep-keys/e-app.json");
+    let e_rcpt_key = root.join("nsep-keys/e-rcpt.json");
+    let e_ass_key = root.join("nsep-keys/e-ass.json");
+    let e_pol_key = root.join("nsep-keys/e-pol.json");
+    let e_meter_key = root.join("nsep-keys/e-meter.json");
+
+    run_ok(
+        &pkg,
+        &[
+            "keygen",
+            "--key-id",
+            "v-rel-tuf",
+            "--vendor-id",
+            "acme-ai",
+            "--role",
+            "release",
+            "--out",
+            v_rel_key.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &pkg,
+        &[
+            "keygen",
+            "--key-id",
+            "v-prov-tuf",
+            "--vendor-id",
+            "acme-ai",
+            "--role",
+            "provenance",
+            "--out",
+            v_prov_key.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "keygen",
+            "--key-id",
+            "e-app-tuf",
+            "--enterprise-id",
+            "ent-tuf",
+            "--role",
+            "approval",
+            "--out",
+            e_app_key.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "keygen",
+            "--key-id",
+            "e-rcpt-tuf",
+            "--enterprise-id",
+            "ent-tuf",
+            "--role",
+            "recipient",
+            "--out",
+            e_rcpt_key.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "keygen",
+            "--key-id",
+            "e-ass-tuf",
+            "--enterprise-id",
+            "ent-tuf",
+            "--role",
+            "assurance",
+            "--out",
+            e_ass_key.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "keygen",
+            "--key-id",
+            "e-pol-tuf",
+            "--enterprise-id",
+            "ent-tuf",
+            "--role",
+            "policy",
+            "--out",
+            e_pol_key.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "keygen",
+            "--key-id",
+            "e-meter-tuf",
+            "--enterprise-id",
+            "ent-tuf",
+            "--role",
+            "metering",
+            "--out",
+            e_meter_key.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "identity",
+            "init",
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--enterprise-id",
+            "ent-tuf",
+            "--enclave-id",
+            "enclave-tuf-cli",
+        ],
+    );
+
+    let src_cap = root.join("src_payload");
+    fs::create_dir_all(src_cap.join("bin")).unwrap();
+    let marker = root.join("deployed.marker");
+    fs::write(
+        src_cap.join("bin/run.sh"),
+        format!(
+            "#!/bin/sh\necho ok > \"{}\"\necho launched\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            src_cap.join("bin/run.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    let sbom_file = root.join("sbom.json");
+    fs::write(
+        &sbom_file,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.6",
+            "version": 1,
+            "serialNumber": "urn:uuid:22222222-3333-4444-5555-666666666666",
+            "metadata": {
+                "timestamp": "2026-12-14T00:00:00Z",
+                "component": { "type": "application", "name": "cli-tuf", "version": "1.0.0" },
+                "tools": { "components": [{ "type": "application", "name": "cargo-cyclonedx", "version": "0.5.7" }] },
+                "properties": [{ "name": "oort:sbom_completeness", "value": "vendor_attested" }]
+            },
+            "components": [{ "type": "library", "bom-ref": "pkg:cargo/cli-tuf@1.0.0", "name": "cli-tuf", "version": "1.0.0", "purl": "pkg:cargo/cli-tuf@1.0.0" }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let packed_cap = root.join("cap_v1");
+    run_ok(
+        &pkg,
+        &[
+            "pack",
+            "--source",
+            src_cap.to_str().unwrap(),
+            "--out",
+            packed_cap.to_str().unwrap(),
+            "--app-id",
+            "tuf-cli-app",
+            "--vendor-id",
+            "acme-ai",
+            "--version",
+            "1.0.0",
+            "--sequence",
+            "1",
+            "--entrypoint",
+            "bin/run.sh",
+            "--key",
+            v_rel_key.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--v2",
+            "--seal",
+            "--recipient-key-id",
+            "e-rcpt-tuf",
+            "--sbom",
+            sbom_file.to_str().unwrap(),
+            "--sbom-completeness",
+            "vendor-attested",
+            "--provenance-key",
+            v_prov_key.to_str().unwrap(),
+        ],
+    );
+
+    // Generate TUF role keys (two Root keys for rotation, two Targets keys for 2-of-2 threshold).
+    let tuf_keys_dir = root.join("tuf-keys");
+    let make_tuf_key = |name: &str, role: &str| -> (PathBuf, PathBuf) {
+        let priv_p = tuf_keys_dir.join(format!("{name}.priv.json"));
+        let pub_p = tuf_keys_dir.join(format!("{name}.pub.json"));
+        let out = run_ok(
+            &pkg,
+            &[
+                "repository",
+                "keygen",
+                "--entity-id",
+                "acme-ai",
+                "--role",
+                role,
+                "--out",
+                priv_p.to_str().unwrap(),
+                "--public-out",
+                pub_p.to_str().unwrap(),
+            ],
+        );
+        let stdout_str = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout_str.contains("private_key_pkcs8_b64"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&priv_p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        (priv_p, pub_p)
+    };
+    let (r1_priv, r1_pub) = make_tuf_key("root1", "root");
+    let (r2_priv, r2_pub) = make_tuf_key("root2", "root");
+    let (t1_priv, t1_pub) = make_tuf_key("tgt1", "targets");
+    let (t2_priv, t2_pub) = make_tuf_key("tgt2", "targets");
+    let (s_priv, s_pub) = make_tuf_key("snap", "snapshot");
+    let (ts_priv, ts_pub) = make_tuf_key("ts", "timestamp");
+
+    // Initialize & populate vendor TUF repository.
+    let vendor_repo = root.join("vendor-repo");
+    run_ok(
+        &pkg,
+        &[
+            "repository",
+            "init",
+            vendor_repo.to_str().unwrap(),
+            "--repo-id",
+            "acme-cli-repo",
+            "--vendor-id",
+            "acme-ai",
+            "--expires",
+            "2035-01-01T00:00:00Z",
+            "--root-key",
+            r1_pub.to_str().unwrap(),
+            "--targets-key",
+            t1_pub.to_str().unwrap(),
+            "--targets-key",
+            t2_pub.to_str().unwrap(),
+            "--targets-threshold",
+            "2",
+            "--snapshot-key",
+            s_pub.to_str().unwrap(),
+            "--timestamp-key",
+            ts_pub.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &pkg,
+        &[
+            "repository",
+            "targets",
+            "add",
+            vendor_repo.to_str().unwrap(),
+            "--capsule-dir",
+            packed_cap.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--target-path",
+            "releases/app-v1.oortcap",
+        ],
+    );
+    let doc_file = root.join("README-release.txt");
+    fs::write(&doc_file, b"release-notes-tuf-cli").unwrap();
+    run_ok(
+        &pkg,
+        &[
+            "repository",
+            "targets",
+            "add",
+            vendor_repo.to_str().unwrap(),
+            "--file",
+            doc_file.to_str().unwrap(),
+            "--target-path",
+            "docs/notes.txt",
+        ],
+    );
+
+    // Detached 2-of-2 Targets ceremony via CLI.
+    let ceremony = root.join("ceremony");
+    fs::create_dir_all(&ceremony).unwrap();
+    let tgt_prep = ceremony.join("targets.prep.json");
+    let tgt_req = ceremony.join("targets.req.json");
+    let tgt_f1 = ceremony.join("targets.f1.json");
+    let tgt_f2 = ceremony.join("targets.f2.json");
+    let tgt_signed = ceremony.join("targets.signed.json");
+
+    run_ok(
+        &pkg,
+        &[
+            "repository",
+            "metadata",
+            "prepare",
+            vendor_repo.to_str().unwrap(),
+            "--role",
+            "targets",
+            "--out",
+            tgt_prep.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &pkg,
+        &[
+            "repository",
+            "metadata",
+            "sign-request",
+            "--role-file",
+            tgt_prep.to_str().unwrap(),
+            "--repo-dir",
+            vendor_repo.to_str().unwrap(),
+            "--out",
+            tgt_req.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &pkg,
+        &[
+            "repository",
+            "metadata",
+            "sign",
+            "--request",
+            tgt_req.to_str().unwrap(),
+            "--key",
+            t1_priv.to_str().unwrap(),
+            "--require-role-match",
+            "--out",
+            tgt_f1.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &pkg,
+        &[
+            "repository",
+            "metadata",
+            "sign",
+            "--request",
+            tgt_req.to_str().unwrap(),
+            "--key",
+            t2_priv.to_str().unwrap(),
+            "--require-role-match",
+            "--out",
+            tgt_f2.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &pkg,
+        &[
+            "repository",
+            "metadata",
+            "collect-signatures",
+            "--role-file",
+            tgt_prep.to_str().unwrap(),
+            "--repo-dir",
+            vendor_repo.to_str().unwrap(),
+            "--sig-fragment",
+            tgt_f1.to_str().unwrap(),
+            "--sig-fragment",
+            tgt_f2.to_str().unwrap(),
+            "--out",
+            tgt_signed.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &pkg,
+        &[
+            "repository",
+            "metadata",
+            "verify",
+            "--file",
+            tgt_signed.to_str().unwrap(),
+            "--repo-dir",
+            vendor_repo.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &pkg,
+        &[
+            "repository",
+            "publish",
+            vendor_repo.to_str().unwrap(),
+            "--root-key",
+            r1_priv.to_str().unwrap(),
+            "--targets-signed",
+            tgt_signed.to_str().unwrap(),
+            "--snapshot-key",
+            s_priv.to_str().unwrap(),
+            "--timestamp-key",
+            ts_priv.to_str().unwrap(),
+        ],
+    );
+
+    // Negative outcomes on `oort-pkg repository verify`: indeterminate vs expired vs valid!
+    let indet_out = Command::new(&pkg)
+        .args(["repository", "verify", vendor_repo.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(indet_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&indet_out.stderr).contains("\"outcome\":\"indeterminate\""));
+
+    let exp_out = Command::new(&pkg)
+        .args([
+            "repository",
+            "verify",
+            vendor_repo.to_str().unwrap(),
+            "--trusted-epoch-s",
+            "2200000000",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exp_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&exp_out.stderr).contains("\"outcome\":\"expired\""));
+
+    let ver_ok = run_ok(
+        &pkg,
+        &[
+            "repository",
+            "verify",
+            vendor_repo.to_str().unwrap(),
+            "--trusted-epoch-s",
+            "1800000000",
+        ],
+    );
+    let ver_json: serde_json::Value = serde_json::from_slice(&ver_ok.stdout).unwrap();
+    assert_eq!(ver_json["outcome"], "verified");
+
+    // Save out-of-band bootstrap 1.root.json & perform Root rotation v1 -> v2 via ceremony!
+    let bootstrap_root_copy = root.join("oob-1.root.json");
+    let root1_path = vendor_repo.join("metadata/1.root.json");
+    fs::copy(&root1_path, &bootstrap_root_copy).unwrap();
+
+    let r2_prep = ceremony.join("root2.prep.json");
+    let r2_req = ceremony.join("root2.req.json");
+    let r2_f_old = ceremony.join("root2.f_old.json");
+    let r2_f_new = ceremony.join("root2.f_new.json");
+    let r2_signed = ceremony.join("root2.signed.json");
+
+    run_ok(
+        &pkg,
+        &[
+            "repository",
+            "metadata",
+            "prepare",
+            vendor_repo.to_str().unwrap(),
+            "--role",
+            "root",
+            "--bump-version",
+            "--root-key",
+            r2_pub.to_str().unwrap(),
+            "--out",
+            r2_prep.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &pkg,
+        &[
+            "repository",
+            "metadata",
+            "sign-request",
+            "--role-file",
+            r2_prep.to_str().unwrap(),
+            "--prior-root",
+            bootstrap_root_copy.to_str().unwrap(),
+            "--out",
+            r2_req.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &pkg,
+        &[
+            "repository",
+            "metadata",
+            "sign",
+            "--request",
+            r2_req.to_str().unwrap(),
+            "--key",
+            r1_priv.to_str().unwrap(),
+            "--out",
+            r2_f_old.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &pkg,
+        &[
+            "repository",
+            "metadata",
+            "sign",
+            "--request",
+            r2_req.to_str().unwrap(),
+            "--key",
+            r2_priv.to_str().unwrap(),
+            "--out",
+            r2_f_new.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &pkg,
+        &[
+            "repository",
+            "metadata",
+            "collect-signatures",
+            "--role-file",
+            r2_prep.to_str().unwrap(),
+            "--prior-root",
+            bootstrap_root_copy.to_str().unwrap(),
+            "--sig-fragment",
+            r2_f_old.to_str().unwrap(),
+            "--sig-fragment",
+            r2_f_new.to_str().unwrap(),
+            "--out",
+            r2_signed.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &pkg,
+        &[
+            "repository",
+            "publish",
+            vendor_repo.to_str().unwrap(),
+            "--bump-versions",
+            "--root-signed",
+            r2_signed.to_str().unwrap(),
+            "--targets-key",
+            t1_priv.to_str().unwrap(),
+            "--targets-key",
+            t2_priv.to_str().unwrap(),
+            "--snapshot-key",
+            s_priv.to_str().unwrap(),
+            "--timestamp-key",
+            ts_priv.to_str().unwrap(),
+        ],
+    );
+
+    // Enterprise `oort-cp repository` workflow: inspect, trust, verify, update, list-targets, export-target, import, approve, deploy!
+    let unv_insp = run_ok(
+        &cp,
+        &["repository", "inspect", vendor_repo.to_str().unwrap()],
+    );
+    let unv_json: serde_json::Value = serde_json::from_slice(&unv_insp.stdout).unwrap();
+    assert_eq!(unv_json["outcome"], "indeterminate");
+
+    let trust_out = run_ok(
+        &cp,
+        &[
+            "repository",
+            "trust",
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--repo-id",
+            "acme-cli-repo",
+            "--root",
+            bootstrap_root_copy.to_str().unwrap(),
+        ],
+    );
+    let trust_json: serde_json::Value = serde_json::from_slice(&trust_out.stdout).unwrap();
+    assert_eq!(trust_json["root_version"], 1);
+
+    let dry_ver = run_ok(
+        &cp,
+        &[
+            "repository",
+            "verify",
+            "--source-repo",
+            vendor_repo.to_str().unwrap(),
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--repo-id",
+            "acme-cli-repo",
+            "--trusted-epoch-s",
+            "1800000000",
+        ],
+    );
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry_ver.stdout).unwrap();
+    assert_eq!(dry_json["root_version"], 2);
+
+    let upd_out = run_ok(
+        &cp,
+        &[
+            "repository",
+            "update",
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--repo-id",
+            "acme-cli-repo",
+            "--source-repo",
+            vendor_repo.to_str().unwrap(),
+            "--trusted-epoch-s",
+            "1800000000",
+        ],
+    );
+    let upd_json: serde_json::Value = serde_json::from_slice(&upd_out.stdout).unwrap();
+    assert_eq!(upd_json["outcome"], "verified");
+    assert_eq!(upd_json["state"]["root_version"], 2);
+    assert_eq!(upd_json["state"]["targets_version"], 2);
+
+    let list_missing_time = Command::new(&cp)
+        .args([
+            "repository",
+            "list-targets",
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--repo-id",
+            "acme-cli-repo",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(list_missing_time.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&list_missing_time.stderr)
+        .contains("\"outcome\":\"indeterminate\""));
+
+    let list_ok = run_ok(
+        &cp,
+        &[
+            "repository",
+            "list-targets",
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--repo-id",
+            "acme-cli-repo",
+            "--trusted-epoch-s",
+            "1800000000",
+        ],
+    );
+    let list_json: serde_json::Value = serde_json::from_slice(&list_ok.stdout).unwrap();
+    assert_eq!(list_json["target_count"], 2);
+
+    let exported_notes = root.join("notes-out.txt");
+    run_ok(
+        &cp,
+        &[
+            "repository",
+            "export-target",
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--repo-id",
+            "acme-cli-repo",
+            "--source-repo",
+            vendor_repo.to_str().unwrap(),
+            "--target",
+            "docs/notes.txt",
+            "--out",
+            exported_notes.to_str().unwrap(),
+            "--trusted-epoch-s",
+            "1800000000",
+        ],
+    );
+    assert_eq!(fs::read(&exported_notes).unwrap(), b"release-notes-tuf-cli");
+    assert!(!Command::new(&cp)
+        .args([
+            "repository",
+            "export-target",
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--repo-id",
+            "acme-cli-repo",
+            "--source-repo",
+            vendor_repo.to_str().unwrap(),
+            "--target",
+            "docs/notes.txt",
+            "--out",
+            exported_notes.to_str().unwrap(),
+            "--trusted-epoch-s",
+            "1800000000",
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    // Install a strict Phase 2-D Rego policy requiring verified vendor signature & SLSA provenance.
+    let rego_file = root.join("tuf-strict.rego");
+    fs::write(
+        &rego_file,
+        "package oort.policy.v1\nimport rego.v1\ndefault decision := \"deny\"\ndecision := \"permit\" if {\n    input.verification.vendor_authenticity_verified\n    input.provenance.verified\n}\n",
+    )
+    .unwrap();
+    let pol_bundle = root.join("tuf-strict.dsse.json");
+    run_ok(
+        &cp,
+        &[
+            "policy",
+            "pack",
+            "--policy",
+            rego_file.to_str().unwrap(),
+            "--bundle-id",
+            "tuf-gate",
+            "--policy-version",
+            "1.0.0",
+            "--sequence",
+            "1",
+            "--enterprise-id",
+            "ent-tuf",
+            "--package",
+            "oort.policy.v1",
+            "--required-input",
+            "verification",
+            "--required-input",
+            "provenance",
+            "--key",
+            e_pol_key.to_str().unwrap(),
+            "--out",
+            pol_bundle.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "policy",
+            "install",
+            pol_bundle.to_str().unwrap(),
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--enclave-id",
+            "enclave-tuf-cli",
+            "--mode",
+            "strict-required",
+        ],
+    );
+
+    // Import sealed capsule via TUF -> NSEP + assurance evidence generation!
+    let imp_out = run_ok(
+        &cp,
+        &[
+            "repository",
+            "import",
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--repo-id",
+            "acme-cli-repo",
+            "--source-repo",
+            vendor_repo.to_str().unwrap(),
+            "--target",
+            "releases/app-v1.oortcap",
+            "--require-sealed",
+            "--require-sbom",
+            "--require-vendor-attested-sbom",
+            "--require-provenance",
+            "--trusted-epoch-s",
+            "1800000000",
+            "--assurance-key",
+            e_ass_key.to_str().unwrap(),
+        ],
+    );
+    let imp_json: serde_json::Value = serde_json::from_slice(&imp_out.stdout).unwrap();
+    let cap_digest = imp_json["nsep_import"]["capsule_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!marker.exists(), "import must not run workload");
+
+    // Deploy must still require EnterpriseApproval before launching!
+    assert!(!Command::new(&cp)
+        .args([
+            "deploy",
+            &cap_digest,
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--recipient-key",
+            e_rcpt_key.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    let imported_cap_dir = PathBuf::from(
+        imp_json["nsep_import"]["enclave_capsule_dir"]
+            .as_str()
+            .unwrap(),
+    );
+    run_ok(
+        &cp,
+        &[
+            "approve",
+            imported_cap_dir.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--key",
+            e_app_key.to_str().unwrap(),
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "deploy",
+            &cap_digest,
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--recipient-key",
+            e_rcpt_key.to_str().unwrap(),
+            "--trusted-epoch-s",
+            "1800000000",
+        ],
+    );
+    assert!(marker.exists());
+
+    let show_st = run_ok(
+        &cp,
+        &[
+            "repository",
+            "show-state",
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--repo-id",
+            "acme-cli-repo",
+        ],
+    );
+    let st_json: serde_json::Value = serde_json::from_slice(&show_st.stdout).unwrap();
+    assert_eq!(st_json["state"]["root_version"], 2);
+}

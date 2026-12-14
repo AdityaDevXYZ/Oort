@@ -104,6 +104,26 @@ pub enum NsepError {
     /// Signed Enterprise Assurance Evidence Bundle error.
     #[error("assurance evidence error: {0}")]
     AssuranceError(String),
+
+    /// TUF metadata, signature, threshold, rollback, digest, or layout validation failure.
+    #[error("TUF repository integrity or verification failed: {0}")]
+    TufInvalid(String),
+
+    /// TUF metadata has expired relative to the fixed trusted update-start epoch (freeze attack).
+    #[error("TUF repository metadata expired: {0}")]
+    TufExpired(String),
+
+    /// Required TUF trusted root, bootstrap state, metadata file, or target is unavailable.
+    #[error("TUF repository artifact or trust state unavailable: {0}")]
+    TufUnavailable(String),
+
+    /// TUF key algorithm, transport, or optional feature is unsupported by this profile.
+    #[error("unsupported TUF repository algorithm or feature: {0}")]
+    TufUnsupported(String),
+
+    /// Trusted update-start epoch is absent or invalid (Indeterminate; OS clock never substituted).
+    #[error("trusted time unavailable for TUF repository evaluation (indeterminate): {0}")]
+    TufTimeIndeterminate(String),
 }
 
 impl NsepError {
@@ -128,7 +148,12 @@ impl NsepError {
             | Self::SupplyChainError(_)
             | Self::PolicyError(_)
             | Self::VulnerabilityError(_)
-            | Self::AssuranceError(_) => 2,
+            | Self::AssuranceError(_)
+            | Self::TufInvalid(_)
+            | Self::TufExpired(_)
+            | Self::TufUnavailable(_)
+            | Self::TufUnsupported(_)
+            | Self::TufTimeIndeterminate(_) => 2,
             Self::CborEncode(_)
             | Self::Json(_)
             | Self::Io(_)

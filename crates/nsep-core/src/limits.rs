@@ -91,6 +91,27 @@ pub const MAX_VULN_FEED_RECORDS: usize = 16_384;
 /// Maximum serialized Enterprise Assurance Evidence Bundle DSSE JSON file size (`4 MiB`).
 pub const MAX_ASSURANCE_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum single serialized TUF Root metadata JSON file size (`512 KiB`).
+pub const MAX_TUF_ROOT_BYTES: usize = 512 * 1024;
+
+/// Maximum single serialized TUF Timestamp/Snapshot/Targets/delegated metadata or ceremony JSON file size (`2 MiB`).
+pub const MAX_TUF_METADATA_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum serialized TUF software key or detached ceremony file size (`64 KiB`).
+pub const MAX_TUF_KEY_FILE_BYTES: usize = 64 * 1024;
+
+/// Maximum sequential TUF Root rotations verified in a single repository update (`1024`, per TUF §5.3.3).
+pub const MAX_TUF_ROOT_UPDATES: u32 = 1_024;
+
+/// Maximum delegated TUF target roles traversed during a single DFS search (`64`, per TUF §5.6.7.2).
+pub const MAX_TUF_DELEGATION_VISITS: usize = 64;
+
+/// Maximum target entries permitted across a single TUF Targets role file (`4096`).
+pub const MAX_TUF_TARGET_COUNT: usize = 4_096;
+
+/// Maximum permitted byte size of a single streamed TUF target file (`256 GiB`).
+pub const MAX_TUF_TARGET_BYTES: u64 = 256 * 1024 * 1024 * 1024;
+
 /// Configurable protocol resource limits initialized with OORT Phase 1 defaults.
 ///
 /// Production and default APIs use [`ResourceLimits::default`]; explicit callers and tests can
@@ -151,6 +172,20 @@ pub struct ResourceLimits {
     pub max_vuln_feed_records: usize,
     /// Maximum Enterprise Assurance Evidence Bundle DSSE JSON byte length.
     pub max_assurance_bundle_bytes: usize,
+    /// Maximum single serialized TUF Root metadata JSON byte length.
+    pub max_tuf_root_bytes: usize,
+    /// Maximum serialized TUF Timestamp/Snapshot/Targets/delegated metadata or ceremony byte length.
+    pub max_tuf_metadata_bytes: usize,
+    /// Maximum serialized TUF software key JSON byte length.
+    pub max_tuf_key_file_bytes: usize,
+    /// Maximum sequential TUF Root versions stepped during one update transaction.
+    pub max_tuf_root_updates: u32,
+    /// Maximum delegated target roles visited during DFS target resolution.
+    pub max_tuf_delegation_visits: usize,
+    /// Maximum target entries permitted in a single TUF Targets metadata file.
+    pub max_tuf_target_count: usize,
+    /// Maximum single TUF target file byte length streamed and hash-verified.
+    pub max_tuf_target_bytes: u64,
 }
 
 impl Default for ResourceLimits {
@@ -183,6 +218,13 @@ impl Default for ResourceLimits {
             max_vuln_feed_bytes: MAX_VULN_FEED_BYTES,
             max_vuln_feed_records: MAX_VULN_FEED_RECORDS,
             max_assurance_bundle_bytes: MAX_ASSURANCE_BUNDLE_BYTES,
+            max_tuf_root_bytes: MAX_TUF_ROOT_BYTES,
+            max_tuf_metadata_bytes: MAX_TUF_METADATA_BYTES,
+            max_tuf_key_file_bytes: MAX_TUF_KEY_FILE_BYTES,
+            max_tuf_root_updates: MAX_TUF_ROOT_UPDATES,
+            max_tuf_delegation_visits: MAX_TUF_DELEGATION_VISITS,
+            max_tuf_target_count: MAX_TUF_TARGET_COUNT,
+            max_tuf_target_bytes: MAX_TUF_TARGET_BYTES,
         }
     }
 }
@@ -219,10 +261,16 @@ impl ResourceLimits {
             || self.max_vuln_feed_bytes == 0
             || self.max_vuln_feed_records == 0
             || self.max_assurance_bundle_bytes == 0
+            || self.max_tuf_root_bytes == 0
+            || self.max_tuf_metadata_bytes == 0
+            || self.max_tuf_key_file_bytes == 0
+            || self.max_tuf_root_updates == 0
+            || self.max_tuf_delegation_visits == 0
+            || self.max_tuf_target_count == 0
+            || self.max_tuf_target_bytes == 0
         {
             return Err(NsepError::InvalidManifest(
-                "Phase 2-D policy/vulnerability/assurance resource limits must all be >= 1"
-                    .to_string(),
+                "Phase 2-D / Phase 3-A resource limits must all be >= 1".to_string(),
             ));
         }
         Ok(())

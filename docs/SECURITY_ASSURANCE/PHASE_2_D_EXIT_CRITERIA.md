@@ -7,7 +7,7 @@
   - Phase 1 Unix Prototype: `PHASE 1 EXIT CONDITIONALLY APPROVED` (`COND-005` resolved)
   - Phase 2-A Rootless OCI Runtime: `PHASE 2-A IMPLEMENTATION COMPLETE — LINUX QUALIFICATION BLOCKED` (`P2A-M5`/`M7` remain awaiting dedicated rootless Linux VM; not altered here)
   - Phase 2-B & 2-C Sealed Distribution & Supply-Chain: `PHASE 2-B & 2-C IMPLEMENTED AND VERIFIED ON UNIT / INTEGRATION / ADVERSARIAL / CLI SUITES`
-  - **Phase 2-D Engineering Gate:** **`PHASE 2-D IMPLEMENTED & LOCAL TIER 1/2 VERIFIED — CONNECTED CI PENDING PUSH`**
+  - **Phase 2-D Engineering Gate:** **`PHASE 2-D IMPLEMENTED & VERIFIED (LOCAL TIER 1/2 + CONNECTED CI RUN 49252556244)`**
 
 ---
 
@@ -22,7 +22,7 @@
 | **P2D-05** | Signed Enterprise Assurance Evidence Bundles (`oort-assurance-evidence/v1`), `KeyRole::EnterpriseAssurance`, strict internal non-contradiction validation, WAL recovery (`evidence_seq.json`), non-clobbering no-symlink export | [`assurance.rs`](../../crates/nsep-core/src/assurance.rs), [`control_plane.rs`](../../crates/nsep-core/src/control_plane.rs), [`ASSURANCE_EVIDENCE_SPEC.md`](../PHASE_2/ASSURANCE_EVIDENCE_SPEC.md) | `assurance::tests`, `vuln_feed_role_isolation_rollback_spdx_scan_and_policy_blocking` | **PASS** |
 | **P2D-06** | `RR-009` crash-consistent, enclave-identity-bound, conflict-rejecting enterprise approval merge on idempotent capsule re-import | [`control_plane.rs`](../../crates/nsep-core/src/control_plane.rs) (`merge_reimport_approvals_locked`) | `rr009_reimport_merges_valid_new_approvals_atomically_and_rejects_foreign_or_conflicting`, `cli_e2e` | **PASS** |
 | **P2D-07** | `RR-010` empirical `cbor4ii` vs `serde_ipld_dagcbor` retention decision & multi-target offline `cargo vendor` workflow | [ADR 0007](../ADR/0007-phase2d-rr009-merge-and-rr010-cbor-vendor.md), [`scripts/prepare-offline-vendor.sh`](../../scripts/prepare-offline-vendor.sh) | Empirical `cbor4ii` comparison, `cargo vendor --locked` (`115` crates), offline metadata across 4 `deny.toml` targets, offline `cargo check` pass | **PASS** |
-| **SEC-02** | `#![forbid(unsafe_code)]`, MSRV `1.88`, `deny.toml` (`yanked`/`wildcards`/`advisories`/`licenses`/`sources`), `fmt`/`clippy -D warnings`/full tests/connected CI | Workspace manifests, `.github/workflows/security-ci.yml` | Local `cargo fmt --check`, `cargo clippy --all-targets -D warnings`, `176/176` non-ignored workspace tests (`1` Tier 3 `#[ignore]`), unfiltered offline `cargo metadata` (`119` pkgs); connected CI verifies upon `main` push | **LOCAL PASS / CI PENDING** |
+| **SEC-02** | `#![forbid(unsafe_code)]`, MSRV `1.88`, `deny.toml` (`yanked`/`wildcards`/`advisories`/`licenses`/`sources`), `fmt`/`clippy -D warnings`/full tests/connected CI | Workspace manifests, `.github/workflows/security-ci.yml` | Local `cargo fmt --check`, `cargo clippy --all-targets -D warnings`, `176/176` non-ignored workspace tests (`1` Tier 3 `#[ignore]`), unfiltered offline `cargo metadata`; connected CI [Run `49252556244`](https://github.com/AdityaDevXYZ/Oort/actions/runs/49252556244) on `8acc3eae9a648e6cc26e196dbd11f435594566b3` passed all 4 jobs (`Format, Clippy, and Test Suite`, `cargo-deny`, `cargo-audit`, `Host Readiness Diagnostic`) | **PASS (Run 49252556244)** |
 
 ---
 

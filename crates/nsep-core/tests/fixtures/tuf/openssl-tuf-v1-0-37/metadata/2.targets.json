@@ -1,0 +1,76 @@
+{
+  "signatures": [
+    {
+      "keyid": "2154be2f25ce0e379a2a2ebeb7bcccf96da1f330bf7575f153b92b8bb6f08fb8",
+      "sig": "b9cc6b26e08fa60f50f3e9d539257b27543bfcf6fe5524d013d30b5dc3c1f1e35585f8fbbccd7db5f25f54866814f54aca8ce875d6eafb101b15d422db53ba06"
+    }
+  ],
+  "signed": {
+    "_type": "targets",
+    "spec_version": "1.0.37",
+    "version": 2,
+    "expires": "2035-01-01T00:00:00Z",
+    "targets": {
+      "top.txt": {
+        "hashes": {
+          "sha256": "721d8f1e2050fb4902a78ee757e54396a464d2139117820a35ad9448783029ea",
+          "sha512": "dd76d76643863fbdac91dae3e7be3c88e44d53dc31c775881fd0da8472bef3d4eeebc4aa12b6b4b53ba13391c2491294f004e01fab67311c978ac38687cf2e01"
+        },
+        "length": 25
+      }
+    },
+    "delegations": {
+      "keys": {
+        "2c5e7dbd113367d036295a8d9018c5a8fe0c834c5fb3aa8f0bcc462ab96a6f27": {
+          "keyid_hash_algorithms": [
+            "sha256",
+            "sha512"
+          ],
+          "keytype": "ecdsa",
+          "keyval": {
+            "public": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEkIcMzUGI9hD1pilTmGznSDn3CFuY\n2ZTJK1ixDFwuzSYAlIkwWXdYb9oRug61mLF+o1IiG8I+N5F6pAd6PDAOIQ==\n-----END PUBLIC KEY-----\n"
+          },
+          "scheme": "ecdsa-sha2-nistp256"
+        },
+        "4f6929a4491de3d652629a86803ede3fe50ef654da2e467fde303c48a1ee42f4": {
+          "keyid_hash_algorithms": [
+            "sha256",
+            "sha512"
+          ],
+          "keytype": "ecdsa",
+          "keyval": {
+            "public": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE5kq6ZSmD4d5l6CsiL2zg03WOIII3\nmX5WbIknVpUCMBqDuuqezvig3Xfkiyzpyz7t4LvO5FNH1fvoILTh4U5sHg==\n-----END PUBLIC KEY-----\n"
+          },
+          "scheme": "ecdsa-sha2-nistp256"
+        }
+      },
+      "roles": [
+        {
+          "name": "delegation-a",
+          "keyids": [
+            "2c5e7dbd113367d036295a8d9018c5a8fe0c834c5fb3aa8f0bcc462ab96a6f27"
+          ],
+          "threshold": 1,
+          "paths": [
+            "models/*",
+            "models/leaf/*",
+            "blocked/*"
+          ],
+          "terminating": true
+        },
+        {
+          "name": "delegation-b",
+          "keyids": [
+            "4f6929a4491de3d652629a86803ede3fe50ef654da2e467fde303c48a1ee42f4"
+          ],
+          "threshold": 1,
+          "paths": [
+            "plugins/*",
+            "blocked/*"
+          ],
+          "terminating": false
+        }
+      ]
+    }
+  }
+}

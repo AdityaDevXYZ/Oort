@@ -53,6 +53,14 @@ use nsep_core::providers::{
     WorkloadRuntime,
 };
 use nsep_core::trust::{KeyRole, TrustDomain, TrustStore};
+use nsep_core::tuf_repo::{
+    bootstrap_trusted_root_at_trust_store_path, export_verified_tuf_target_at_trust_store_path,
+    import_tuf_target_into_nsep_enclave_at_trust_store_path, inspect_offline_tuf_repository,
+    inspect_trusted_enclave_tuf_state_at_trust_store_path, list_verified_tuf_targets,
+    read_tuf_json_file_bounded, update_enclave_tuf_repository_at_trust_store_path,
+    verify_enclave_tuf_source_at_trust_store_path, verify_offline_tuf_repository_with_trusted_root,
+    ManualTrustedTime, RepositoryOutcomeKind,
+};
 use nsep_core::vulnerability::{
     inspect_vulnerability_feed_path, pack_vulnerability_feed_from_records_file,
     verify_vulnerability_feed_path, PackVulnFeedRequest,
@@ -102,6 +110,184 @@ enum Commands {
     Vulnerability(VulnerabilityCommand),
     /// Signed Enterprise Assurance Evidence Bundle generation, verification, inspection, and export (Phase 2-D).
     Assurance(AssuranceCommand),
+    /// Standards-based offline TUF v1.0.37 repository trust bootstrap, verification, update, target export, and NSEP import (Phase 3-A).
+    Repository(RepositoryCommand),
+}
+
+#[derive(Debug, Args)]
+struct RepositoryCommand {
+    #[command(subcommand)]
+    action: RepositorySubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum RepositorySubcommand {
+    /// Bootstrap initial out-of-band trusted TUF Root metadata into enclave storage.
+    Trust(RepoTrustArgs),
+    /// Inspect an unverified offline source TUF repository directory (`outcome: indeterminate`).
+    Inspect(RepoSourceInspectArgs),
+    /// Verify an offline source TUF repository against a trusted Root or bootstrapped enclave without mutating enclave state.
+    Verify(RepoSourceVerifyArgs),
+    /// Verify and WAL-commit offline TUF repository metadata updates into enclave storage.
+    Update(RepoUpdateArgs),
+    /// List targets currently verified and non-expired inside enclave TUF state.
+    ListTargets(RepoListTargetsArgs),
+    /// Verify and safely export a single TUF target artifact to disk without symlinks or partial writes.
+    ExportTarget(RepoExportTargetArgs),
+    /// Verify an offline TUF target capsule bundle and hand it off to NSEP import + Phase 2-B/C/D policy pipeline.
+    Import(RepoImportTargetArgs),
+    /// Inspect persisted enclave TUF metadata versions, trusted clock floor, and recover pending WAL if present.
+    ShowState(RepoShowStateArgs),
+}
+
+#[derive(Debug, Args)]
+struct RepoTrustArgs {
+    /// Enterprise enclave state root directory.
+    #[arg(long)]
+    enclave_dir: PathBuf,
+    /// Optional offline TrustStore JSON path for global lock consistency.
+    #[arg(long)]
+    trust_store: Option<PathBuf>,
+    /// Logical repository identifier (safe filename segment).
+    #[arg(long)]
+    repo_id: String,
+    /// Path to out-of-band trusted initial TUF Root JSON file (`1.root.json` or current root).
+    #[arg(long)]
+    root: PathBuf,
+    /// Optional explicit SHA-256 hex digest pinning the exact trusted root bytes.
+    #[arg(long)]
+    expected_root_sha256: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct RepoSourceInspectArgs {
+    /// Offline vendor TUF transfer repository directory.
+    source_repo: PathBuf,
+    /// Optional out-of-band trusted Root JSON file to inspect with verification (`outcome: verified` / `expired` / `invalid`).
+    #[arg(long)]
+    trusted_root: Option<PathBuf>,
+    /// Optional explicit offline trusted epoch seconds when verifying alongside `--trusted-root`.
+    #[arg(long, requires = "trusted_root")]
+    trusted_epoch_s: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+struct RepoSourceVerifyArgs {
+    /// Offline vendor TUF transfer repository directory.
+    #[arg(long)]
+    source_repo: PathBuf,
+    /// Out-of-band trusted Root JSON file (mutually exclusive with `--enclave-dir`).
+    #[arg(
+        long,
+        conflicts_with = "enclave_dir",
+        required_unless_present = "enclave_dir"
+    )]
+    trusted_root: Option<PathBuf>,
+    /// Bootstrapped enterprise enclave state root (uses persisted trusted Root & rollback floors).
+    #[arg(long, conflicts_with = "trusted_root", requires = "repo_id")]
+    enclave_dir: Option<PathBuf>,
+    /// Logical repository identifier inside `--enclave-dir`.
+    #[arg(long)]
+    repo_id: Option<String>,
+    /// Optional offline TrustStore JSON path when locking enclave state.
+    #[arg(long)]
+    trust_store: Option<PathBuf>,
+    /// Explicit offline trusted epoch seconds (omitting fails closed as `indeterminate`; zero OS wall-clock fallback).
+    #[arg(long)]
+    trusted_epoch_s: Option<u64>,
+    /// Verify metadata chain only without streaming target blobs on disk.
+    #[arg(long, default_value_t = false)]
+    skip_target_blobs: bool,
+}
+
+#[derive(Debug, Args)]
+struct RepoUpdateArgs {
+    /// Enterprise enclave state root directory.
+    #[arg(long)]
+    enclave_dir: PathBuf,
+    /// Optional offline TrustStore JSON path.
+    #[arg(long)]
+    trust_store: Option<PathBuf>,
+    /// Logical repository identifier.
+    #[arg(long)]
+    repo_id: String,
+    /// Offline vendor TUF transfer repository directory.
+    #[arg(long)]
+    source_repo: PathBuf,
+    /// Explicit offline trusted epoch seconds (omitting fails closed as `indeterminate`).
+    #[arg(long)]
+    trusted_epoch_s: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+struct RepoListTargetsArgs {
+    /// Enterprise enclave state root directory.
+    #[arg(long)]
+    enclave_dir: PathBuf,
+    /// Logical repository identifier.
+    #[arg(long)]
+    repo_id: String,
+    /// Explicit offline trusted epoch seconds (omitting fails closed as `indeterminate`).
+    #[arg(long)]
+    trusted_epoch_s: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+struct RepoExportTargetArgs {
+    /// Enterprise enclave state root directory.
+    #[arg(long)]
+    enclave_dir: PathBuf,
+    /// Logical repository identifier.
+    #[arg(long)]
+    repo_id: String,
+    /// Offline vendor TUF transfer repository directory containing target payloads.
+    #[arg(long)]
+    source_repo: PathBuf,
+    /// Normalized POSIX target path declared in TUF `targets` / delegated role metadata.
+    #[arg(long)]
+    target: String,
+    /// Local destination regular file path for verified target output.
+    #[arg(long)]
+    out: PathBuf,
+    /// Explicitly allow atomic replacement if `--out` already exists as a regular file.
+    #[arg(long, default_value_t = false)]
+    overwrite: bool,
+    /// Explicit offline trusted epoch seconds (omitting fails closed as `indeterminate`).
+    #[arg(long)]
+    trusted_epoch_s: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+struct RepoImportTargetArgs {
+    /// Enterprise enclave state root directory.
+    #[arg(long)]
+    enclave_dir: PathBuf,
+    /// Path to offline TrustStore JSON file.
+    #[arg(long)]
+    trust_store: PathBuf,
+    /// Logical repository identifier.
+    #[arg(long)]
+    repo_id: String,
+    /// Offline vendor TUF transfer repository directory.
+    #[arg(long)]
+    source_repo: PathBuf,
+    /// Normalized POSIX target path wrapping an `oort-capsule-bundle/v1` archive.
+    #[arg(long)]
+    target: String,
+    #[command(flatten)]
+    policy: PolicyCliArgs,
+    #[command(flatten)]
+    phase2d: Phase2dExecCliArgs,
+}
+
+#[derive(Debug, Args)]
+struct RepoShowStateArgs {
+    /// Enterprise enclave state root directory.
+    #[arg(long)]
+    enclave_dir: PathBuf,
+    /// Logical repository identifier.
+    #[arg(long)]
+    repo_id: String,
 }
 
 #[derive(Debug, Clone, Args, Default)]
@@ -1072,8 +1258,28 @@ fn main() -> ExitCode {
         Err(err) => {
             let code = exit_code_for(&err);
             eprintln!("oort-cp error: {err}");
+            if let Some(outcome) = tuf_error_outcome(&err) {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "outcome": outcome.as_str(),
+                        "error": err.to_string(),
+                    })
+                );
+            }
             ExitCode::from(code)
         }
+    }
+}
+
+fn tuf_error_outcome(err: &NsepError) -> Option<RepositoryOutcomeKind> {
+    match err {
+        NsepError::TufInvalid(_)
+        | NsepError::TufExpired(_)
+        | NsepError::TufUnavailable(_)
+        | NsepError::TufUnsupported(_)
+        | NsepError::TufTimeIndeterminate(_) => Some(RepositoryOutcomeKind::from_error(err)),
+        _ => None,
     }
 }
 
@@ -1565,6 +1771,181 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
         Commands::Policy(cmd) => run_policy_command(cmd),
         Commands::Vulnerability(cmd) => run_vulnerability_command(cmd),
         Commands::Assurance(cmd) => run_assurance_command(cmd),
+        Commands::Repository(cmd) => run_repository_command(cmd),
+    }
+}
+
+fn run_repository_command(cmd: RepositoryCommand) -> nsep_core::error::Result<()> {
+    let limits = ResourceLimits::default();
+    match cmd.action {
+        RepositorySubcommand::Trust(args) => {
+            let summary = bootstrap_trusted_root_at_trust_store_path(
+                &args.enclave_dir,
+                args.trust_store.as_deref(),
+                &args.repo_id,
+                &args.root,
+                args.expected_root_sha256.as_deref(),
+                &limits,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(())
+        }
+        RepositorySubcommand::Inspect(args) => {
+            let report = inspect_offline_tuf_repository(
+                &args.source_repo,
+                args.trusted_root.as_deref(),
+                args.trusted_epoch_s,
+                &limits,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        RepositorySubcommand::Verify(args) => {
+            let clock = ManualTrustedTime::new(args.trusted_epoch_s);
+            let bundle = if let Some(root_path) = &args.trusted_root {
+                let root_raw = read_tuf_json_file_bounded(root_path, &limits)?;
+                verify_offline_tuf_repository_with_trusted_root(
+                    &root_raw,
+                    &args.source_repo,
+                    &clock,
+                    !args.skip_target_blobs,
+                    &limits,
+                )?
+            } else if let (Some(enclave_dir), Some(repo_id)) = (&args.enclave_dir, &args.repo_id) {
+                verify_enclave_tuf_source_at_trust_store_path(
+                    enclave_dir,
+                    args.trust_store.as_deref(),
+                    repo_id,
+                    &args.source_repo,
+                    &clock,
+                    !args.skip_target_blobs,
+                    &limits,
+                )?
+            } else {
+                return Err(NsepError::TufInvalid(
+                    "repository verify requires `--trusted-root` or `--enclave-dir --repo-id`"
+                        .to_string(),
+                ));
+            };
+            let targets: Vec<serde_json::Value> = bundle
+                .list_all_targets()
+                .into_iter()
+                .map(|(path, role, desc)| {
+                    serde_json::json!({
+                        "target_path": path,
+                        "signing_role": role,
+                        "length": desc.length,
+                        "hashes": desc.hashes,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "outcome": RepositoryOutcomeKind::Verified.as_str(),
+                    "verified": true,
+                    "root_version": bundle.root.version,
+                    "targets_version": bundle.targets.version,
+                    "snapshot_version": bundle.snapshot.version,
+                    "timestamp_version": bundle.timestamp.version,
+                    "consistent_snapshot": bundle.root.consistent_snapshot,
+                    "update_start_epoch_s": bundle.update_start_clock.epoch_s,
+                    "target_count": targets.len(),
+                    "targets": targets,
+                }))?
+            );
+            Ok(())
+        }
+        RepositorySubcommand::Update(args) => {
+            let clock = ManualTrustedTime::new(args.trusted_epoch_s);
+            let report = update_enclave_tuf_repository_at_trust_store_path(
+                &args.enclave_dir,
+                args.trust_store.as_deref(),
+                &args.repo_id,
+                &args.source_repo,
+                &clock,
+                &limits,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        RepositorySubcommand::ListTargets(args) => {
+            let clock = ManualTrustedTime::new(args.trusted_epoch_s);
+            let entries =
+                list_verified_tuf_targets(&args.enclave_dir, &args.repo_id, &clock, &limits)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "outcome": RepositoryOutcomeKind::Verified.as_str(),
+                    "repository_id": args.repo_id,
+                    "target_count": entries.len(),
+                    "targets": entries,
+                }))?
+            );
+            Ok(())
+        }
+        RepositorySubcommand::ExportTarget(args) => {
+            let clock = ManualTrustedTime::new(args.trusted_epoch_s);
+            let report = export_verified_tuf_target_at_trust_store_path(
+                &args.enclave_dir,
+                &args.repo_id,
+                &args.source_repo,
+                &args.target,
+                &args.out,
+                args.overwrite,
+                &clock,
+                &limits,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        RepositorySubcommand::Import(args) => {
+            let recipient_prov = args
+                .policy
+                .recipient_key
+                .as_ref()
+                .map(|p| LocalSoftwareRecipientKeyProvider::load_from_path(p))
+                .transpose()?;
+            let assurance_key = args
+                .phase2d
+                .assurance_key
+                .as_ref()
+                .map(|p| LocalSoftwareKeyProvider::load_from_path(p))
+                .transpose()?;
+            let opts = ControlPlaneOptions {
+                policy: args
+                    .policy
+                    .to_verification_policy(false, recipient_prov.is_some()),
+                recipient_provider: recipient_prov
+                    .as_ref()
+                    .map(|p| p as &dyn RecipientKeyProvider),
+                trusted_epoch_s: args.phase2d.trusted_epoch_s,
+                assurance_signer: assurance_key.as_ref().map(|k| k as &dyn KeyCustodyProvider),
+                evidence_id_prefix: args.phase2d.evidence_id_prefix.as_deref(),
+            };
+            let clock = ManualTrustedTime::new(args.phase2d.trusted_epoch_s);
+            let summary = import_tuf_target_into_nsep_enclave_at_trust_store_path(
+                &args.enclave_dir,
+                &args.trust_store,
+                &args.repo_id,
+                &args.source_repo,
+                &args.target,
+                &clock,
+                &opts,
+                &limits,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(())
+        }
+        RepositorySubcommand::ShowState(args) => {
+            let state = inspect_trusted_enclave_tuf_state_at_trust_store_path(
+                &args.enclave_dir,
+                &args.repo_id,
+                &limits,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&state)?);
+            Ok(())
+        }
     }
 }
 

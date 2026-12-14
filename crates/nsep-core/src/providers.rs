@@ -1684,7 +1684,7 @@ impl RecipientKeyProvider for LocalSoftwareRecipientKeyProvider {
     }
 }
 
-fn read_private_key_json_bounded<T: DeserializeOwned + Zeroize>(
+pub(crate) fn read_private_key_json_bounded<T: DeserializeOwned + Zeroize>(
     path: &Path,
     max_bytes: usize,
     label: &str,
@@ -1719,7 +1719,7 @@ fn read_private_key_json_bounded<T: DeserializeOwned + Zeroize>(
         .map_err(|_| NsepError::KeyError(format!("malformed {label} JSON at `{}`", path.display())))
 }
 
-fn write_private_key_json_noclobber<T: Serialize + Zeroize>(
+pub(crate) fn write_private_key_json_noclobber<T: Serialize + Zeroize>(
     path: &Path,
     key_file: &Zeroizing<T>,
 ) -> Result<()> {

@@ -1,0 +1,44 @@
+{
+  "signatures": [
+    {
+      "keyid": "5a992c804793a40a3fe312637d524955cbd7d8f0e6f4cfe5f456e1264d055c3b",
+      "sig": "304502200533a7e366fb820edf357526a4723bdec9bd5c81c33962007ce8fa2e46904731022100fa44a98e8236b2e38cf3308b2d123bb5747bb359e0f70f2ed3be9a9399344c00"
+    }
+  ],
+  "signed": {
+    "_type": "snapshot",
+    "spec_version": "1.0.37",
+    "version": 2,
+    "expires": "2035-01-01T00:00:00Z",
+    "meta": {
+      "targets.json": {
+        "version": 2,
+        "length": 2448,
+        "hashes": {
+          "sha256": "c28a7ea3573885cbc1b645d6564605a80844107a31da1b9427ddb0c0c592c113"
+        }
+      },
+      "delegation-a.json": {
+        "version": 1,
+        "length": 1822,
+        "hashes": {
+          "sha256": "b414aa5aa7fc22112f404656134f6322aa0ee9f79f71e73313a0f9e6aa0357af"
+        }
+      },
+      "delegation-a-leaf.json": {
+        "version": 1,
+        "length": 751,
+        "hashes": {
+          "sha256": "74f3c8147108654e9138b25c1bef64ec342c2628027adb152d7c71f3bfa10eae"
+        }
+      },
+      "delegation-b.json": {
+        "version": 1,
+        "length": 1425,
+        "hashes": {
+          "sha256": "7459b4640350f25001d5ccc18c7a95eff041cae9c1d98aad3359c220dc985e86"
+        }
+      }
+    }
+  }
+}

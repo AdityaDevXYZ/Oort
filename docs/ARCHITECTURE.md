@@ -163,11 +163,10 @@ Execution of capsule $C$ at version $V$ requires:
   - `ledger_tail_hash`, `anti_rollback_counter`, `enclave_signature`
 - Arbitrary free-text fields, filenames, hostnames, IP addresses, or workload payloads are **rejected by schema validation** prior to export and again upon vendor ingestion.
 
-### 4.6 Verifiable Disconnected Software Updates
-- Follows **TUF (The Update Framework)** offline bundle semantics:
-  - Signed `root.json`, `timestamp.json` (epoch-based for offline), `snapshot.json`, and `targets.json`.
-  - Prevents version rollback attacks, freeze attacks (via explicit epoch/generation floors), and mix-and-match layer attacks.
-  - Requires fresh Enterprise co-signing approval before activating an updated capsule version.
+### 4.6 Verifiable Disconnected Software Updates (`Phase 3-A TUF v1.0.37 Implemented — Software Custody`)
+- Implements offline **The Update Framework (TUF) Specification v1.0.37** per [`ADR 0008`](ADR/0008-phase3a-offline-tuf-repository-architecture.md) and [`TUF_OFFLINE_REPOSITORY_SPEC.md`](PHASE_3/TUF_OFFLINE_REPOSITORY_SPEC.md):
+  - Enforces separate `Root`, `Targets`, `Snapshot`, and `Timestamp` roles (plus prioritized recursive delegations) using OLPC Canonical JSON (`olpc-cjson`), multi-algorithm `Ed25519` + `ECDSA P-256` signatures (reporting RSA as honest `Unsupported`), out-of-band bootstrap (`oort-cp repository trust`), sequential `N -> N+1` Root rotation with §5.3.11 cache purge, offline multi-party threshold ceremonies (`oort-pkg repository metadata`), §6.2 consistent snapshots, WAL crash recovery (`.pending_tuf_tx.json` under `TsLock(0) -> L1(1) -> L2 TufRepo(2)`), and mandatory explicit `--trusted-epoch-s` capture (failing closed as `Indeterminate` on missing/regressed clocks without OS wall-clock fallback).
+  - Streams and unpacks verified `oort-capsule-bundle/v1` packages safely and hands off strictly to NSEP import + Phase 2-B/C/D policy verification (`oort-cp repository import`), preserving no-DEK-unwrap and mandatory `EnterpriseApproval` v2 before activation (`oort-cp deploy`). Software TUF keys (`0o600`), `repo_state.json` floors, and operator-supplied epochs remain explicitly non-hardware-backed (`SIMULATED - NOT FOR PRODUCTION`).
 
 ### 4.7 AI Model Provenance and Lifecycle Verification
 - AI models inside capsules carry dedicated provenance descriptors:
@@ -211,5 +210,6 @@ Execution of capsule $C$ at version $V$ requires:
 | Phase 2-B Sealed Capsule Distribution (`nsep/v0.2`, `ADR 0004`) | **Implemented & Tier 1/2 Verified** | RFC 9180 HPKE (`X25519`/`HKDF-SHA256`/`ChaCha20Poly1305`) + `XChaCha20Poly1305` `StreamBE32`, `TrustStore v0.2` recipient custody/revocation (`LocalSoftwareRecipientKeyProvider`, `SIMULATED - NOT FOR PRODUCTION`), deferred unwrap into `0o700` staging/`rootfs/` |
 | Phase 2-C Supply-Chain Assurance (`ADR 0005`) | **Implemented & Tier 1/2 Verified** | Bounded CycloneDX v1.5/1.6 & SPDX v2.3 JSON, `SbomCompleteness` honesty (`LocalFileInventory` never `VendorAttested`), DSSE in-toto v1/SLSA Provenance v1, `reproducibility_verified: false`, `OfflineVerificationReport` |
 | Phase 2-D Policy-as-Code, Offline Vulnerability & Signed Assurance (`ADR 0006`, `ADR 0007`) | **Implemented & Tier 1/2 Verified** | Sandboxed `regorus 0.11.0` Rego (`EnterprisePolicy` DSSE + `policy_floor.json` WAL + obligations before DEK unwrap), offline OSV feeds (`EnterpriseVulnerabilityFeed` `crates.io`/`npm`/`Go`/`PyPI` + honest `Unknown`/`unverified` freshness), signed `EnterpriseAssuranceEvidenceV1` (`EnterpriseAssurance` WAL), `RR-009` re-import approval merge, `RR-010` `cbor4ii` decision + `scripts/prepare-offline-vendor.sh` |
-| TPM 2.0 / TEE Attestation, HSM Custody, Hardware Counters & Full TUF | **Deferred to Phase 3** | Intel TDX / AMD SEV-SNP / TPM 2.0 / HSM / threshold & CRLs |
+| Phase 3-A Offline TUF v1.0.37 Repository Infrastructure (`ADR 0008`) | **Implemented & Offline Verified (`Software Custody`)** | Pure-Rust `tuf_repo` (`olpc-cjson`, `Ed25519` + `P-256`), detached ceremonies, sequential Root rotation + §5.3.11 purge, delegations, consistent snapshots, WAL recovery, mandatory `--trusted-epoch-s`, `TUF -> NSEP` CLI/pipeline; software keys/floors & manual epoch remain `SIMULATED - NOT FOR PRODUCTION` |
+| TPM 2.0 / TEE Attestation, HSM/PKCS#11 Custody, Hardware Counters & Hardware Clocks | **Deferred to Phase 3 Hardware Milestones** | Intel TDX / AMD SEV-SNP / NVIDIA CC / TPM 2.0 quotes, HSM wrap/unwrap, hardware NV monotonic counters, attested time |
 | Vendor Distribution Portal & Full Diagnostics Layer | **Deferred to Phase 4** | Connected vendor UI/API + redacted support bundles |

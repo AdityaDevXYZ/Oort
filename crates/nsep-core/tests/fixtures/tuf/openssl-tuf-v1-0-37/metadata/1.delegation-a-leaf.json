@@ -1,0 +1,23 @@
+{
+  "signatures": [
+    {
+      "keyid": "48c5ed5620834dfc7c1d00818c2399d1b6dd82e37be345d95882e82bdc4c48c5",
+      "sig": "62a4145f1e0959858941def1d2bcdfe87c5a141886e4dd40af2d0f6ffc8529f458239e6dbae59ce4b9739d66348fab319684b268d0b68c79d281f5e07510b003"
+    }
+  ],
+  "signed": {
+    "_type": "targets",
+    "spec_version": "1.0.37",
+    "version": 1,
+    "expires": "2035-01-01T00:00:00Z",
+    "targets": {
+      "models/leaf/weights.bin": {
+        "hashes": {
+          "sha256": "64cafde8852bb5b959831038aa6aeec10a4701f75721c3c2be88f5c84e994096",
+          "sha512": "73e692015396eea0ae5ca26bdc8c56836f2b0169622885e7747851324ac4e7334f02eb9de4b5baed3b3fcd35c9f3fa7aa3c8bdf75262f80bf98a41ae33ab62a1"
+        },
+        "length": 28
+      }
+    }
+  }
+}

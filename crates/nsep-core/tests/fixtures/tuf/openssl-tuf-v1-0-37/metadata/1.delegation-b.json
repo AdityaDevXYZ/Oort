@@ -1,0 +1,37 @@
+{
+  "signatures": [
+    {
+      "keyid": "4f6929a4491de3d652629a86803ede3fe50ef654da2e467fde303c48a1ee42f4",
+      "sig": "304402206385979847eaee0ee516cb7c3c700a2a46e3a16f599bd6f049ef42a49151fcfd02207872c83979780032720f38d492acc785d30548be36557efa781aaea4224f071b"
+    }
+  ],
+  "signed": {
+    "_type": "targets",
+    "spec_version": "1.0.37",
+    "version": 1,
+    "expires": "2035-01-01T00:00:00Z",
+    "targets": {
+      "plugins/p1.bin": {
+        "hashes": {
+          "sha256": "7fd4802e403c57c0d43e37aab88d0d51a49452319e1b35436f64e4783d8fb2fb",
+          "sha512": "9a39e9936b1ab2498acd1bae3c81779c83d5d993445ddb7ab389b5528c65689cf0f02764a5c929dc2a7bcde7549953b259e5a44e42caa23a3af3b049824ab8bd"
+        },
+        "length": 22
+      },
+      "plugins/unauthorized/evil.bin": {
+        "hashes": {
+          "sha256": "7fd4802e403c57c0d43e37aab88d0d51a49452319e1b35436f64e4783d8fb2fb",
+          "sha512": "9a39e9936b1ab2498acd1bae3c81779c83d5d993445ddb7ab389b5528c65689cf0f02764a5c929dc2a7bcde7549953b259e5a44e42caa23a3af3b049824ab8bd"
+        },
+        "length": 22
+      },
+      "blocked/shadow.bin": {
+        "hashes": {
+          "sha256": "81d397a9fc764b20598dc36e887cba653dbec1f701c18201c870267222feb230",
+          "sha512": "30c87d905ab2b1d9d699bcc1dddde68fc6739a4e86ecb77b405acaa4219f011c1cd4284179c87917f1a134706a27e608c5a7cf41b7c9b133cacc1ccaf985f49c"
+        },
+        "length": 24
+      }
+    }
+  }
+}

@@ -2,7 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -21,6 +22,19 @@ use nsep_core::providers::{
 };
 use nsep_core::supply_chain::{read_sbom_file_bounded, SbomCompleteness};
 use nsep_core::trust::{KeyRole, RecipientKeyStatus, TrustDomain, TrustStore};
+use nsep_core::tuf_repo::metadata::{parse_signed_tuf_json, verify_parsed_signatures};
+use nsep_core::tuf_repo::{
+    add_capsule_bundle_target_to_repo, add_file_target_to_repo, canonical_payload_digest_of_signed,
+    collect_tuf_detached_signatures, collect_tuf_rotated_root_signatures,
+    init_offline_tuf_repository, inspect_vendor_tuf_repository, prepare_tuf_signing_request,
+    prepare_vendor_role_metadata_with_refs, publish_vendor_tuf_repository,
+    read_tuf_json_file_bounded, read_vendor_tuf_root_definition, remove_target_from_repo,
+    sign_tuf_request_with_key, verify_offline_tuf_repository_with_trusted_root,
+    verify_published_vendor_tuf_repository, write_tuf_public_json_file, LocalSoftwareTufKey,
+    ManualTrustedTime, PublishRepoCredentials, RepositoryOutcomeKind, TufDetachedSignature,
+    TufKeyRecord, TufPublicKeyExport, TufRoleDefinition, TufRootMetadata, TufSigningRequest,
+    VendorPublishSummary, VendorRepoInitRequest,
+};
 use nsep_core::SIMULATED_MARKER;
 
 #[derive(Debug, Parser)]
@@ -46,6 +60,345 @@ enum Commands {
     Verify(VerifyArgs),
     /// Receipt verification commands.
     Receipt(ReceiptCommand),
+    /// Offline TUF v1.0.37 repository authoring, threshold signing ceremony, and verification (Phase 3-A).
+    Repository(RepositoryCommand),
+}
+
+#[derive(Debug, Args)]
+struct RepositoryCommand {
+    #[command(subcommand)]
+    action: RepositorySubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum RepositorySubcommand {
+    /// Generate a local software TUF signing key (`0o600` private file + optional public key export).
+    Keygen(RepoKeygenArgs),
+    /// Initialize an offline vendor TUF authoring workspace (`consistent_snapshot` default true).
+    Init(RepoInitArgs),
+    /// Inspect vendor TUF authoring state safely.
+    Inspect(RepoInspectArgs),
+    /// Register or remove TUF targets in vendor authoring state.
+    Targets(RepoTargetsCommand),
+    /// Offline multi-party TUF signing ceremony and role metadata preparation.
+    Metadata(RepoMetadataCommand),
+    /// Sign/collect metadata and atomically publish a verified TUF repository to disk.
+    Publish(Box<RepoPublishArgs>),
+    /// Verify a published offline TUF repository cleanly using explicit `--trusted-epoch-s`.
+    Verify(RepoVerifyArgs),
+}
+
+#[derive(Debug, Args)]
+struct RepoKeygenArgs {
+    /// Authority entity identifier bound to this TUF key.
+    #[arg(long)]
+    entity_id: String,
+    /// Advisory TUF role hint (`root`, `targets`, `snapshot`, `timestamp`, or delegation name).
+    #[arg(long)]
+    role: String,
+    /// Output path for the private TUF key JSON (`0o600`, strict no-clobber).
+    #[arg(long)]
+    out: PathBuf,
+    /// Optional output path for public-only key export (`oort-tuf-public-key/v1`).
+    #[arg(long)]
+    public_out: Option<PathBuf>,
+    /// Allow atomic overwrite of `--public-out` only (private `--out` never overwrites).
+    #[arg(long, requires = "public_out", default_value_t = false)]
+    overwrite: bool,
+}
+
+#[derive(Debug, Args)]
+struct RepoInitArgs {
+    /// Target directory to initialize as an offline vendor TUF repository.
+    repo_dir: PathBuf,
+    /// Logical repository identifier (safe filename segment, e.g. `vendor-alpha`).
+    #[arg(long)]
+    repo_id: String,
+    /// Vendor identifier owning this repository.
+    #[arg(long)]
+    vendor_id: String,
+    /// Initial ISO-8601 UTC expiration timestamp (e.g. `2030-01-01T00:00:00Z`).
+    #[arg(long)]
+    expires: String,
+    /// Enable TUF §6.2 consistent snapshots (default true).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    consistent_snapshot: bool,
+    /// Public key export or local TUF key files authorized for `root`.
+    #[arg(long = "root-key", required = true)]
+    root_keys: Vec<PathBuf>,
+    /// Signature threshold for `root`.
+    #[arg(long, default_value_t = 1)]
+    root_threshold: u32,
+    /// Public key export or local TUF key files authorized for `targets`.
+    #[arg(long = "targets-key", required = true)]
+    targets_keys: Vec<PathBuf>,
+    /// Signature threshold for `targets`.
+    #[arg(long, default_value_t = 1)]
+    targets_threshold: u32,
+    /// Public key export or local TUF key files authorized for `snapshot`.
+    #[arg(long = "snapshot-key", required = true)]
+    snapshot_keys: Vec<PathBuf>,
+    /// Signature threshold for `snapshot`.
+    #[arg(long, default_value_t = 1)]
+    snapshot_threshold: u32,
+    /// Public key export or local TUF key files authorized for `timestamp`.
+    #[arg(long = "timestamp-key", required = true)]
+    timestamp_keys: Vec<PathBuf>,
+    /// Signature threshold for `timestamp`.
+    #[arg(long, default_value_t = 1)]
+    timestamp_threshold: u32,
+}
+
+#[derive(Debug, Args)]
+struct RepoInspectArgs {
+    /// Vendor TUF authoring directory.
+    repo_dir: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct RepoTargetsCommand {
+    #[command(subcommand)]
+    action: RepoTargetsSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum RepoTargetsSubcommand {
+    /// Register an arbitrary verified file or packed NSEP capsule bundle directory as a TUF target.
+    Add(RepoTargetAddArgs),
+    /// Remove a target registration from vendor authoring state.
+    Remove(RepoTargetRemoveArgs),
+}
+
+#[derive(Debug, Args)]
+#[group(required = true, multiple = false)]
+struct TargetSourceGroup {
+    /// Regular artifact file to stream into the TUF repository.
+    #[arg(long)]
+    file: Option<PathBuf>,
+    /// Verified NSEP capsule directory to package as an `oort-capsule-bundle/v1` target.
+    #[arg(long)]
+    capsule_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct RepoTargetAddArgs {
+    /// Vendor TUF repository directory.
+    repo_dir: PathBuf,
+    /// Normalized POSIX relative TUF target path (`TARGETPATH`; required for `--file`, optional default for `--capsule-dir`).
+    #[arg(long)]
+    target_path: Option<String>,
+    /// Offline TrustStore JSON path used to verify an NSEP capsule before packaging (`--capsule-dir`).
+    #[arg(long)]
+    trust_store: Option<PathBuf>,
+    #[command(flatten)]
+    source: TargetSourceGroup,
+}
+
+#[derive(Debug, Args)]
+struct RepoTargetRemoveArgs {
+    /// Vendor TUF repository directory.
+    repo_dir: PathBuf,
+    /// Normalized POSIX relative TUF target path (`TARGETPATH`).
+    #[arg(long)]
+    target_path: String,
+}
+
+#[derive(Debug, Args)]
+struct RepoMetadataCommand {
+    #[command(subcommand)]
+    action: RepoMetadataSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum RepoMetadataSubcommand {
+    /// Prepare next role JSON for offline multi-party threshold signing or root rotation.
+    Prepare(RepoMetadataPrepareArgs),
+    /// Create an inspectable canonical TUF signing request from prepared role JSON.
+    SignRequest(RepoMetadataSignRequestArgs),
+    /// Sign a TUF signing request with one offline private TUF key without leaking secrets.
+    Sign(RepoMetadataSignArgs),
+    /// Combine and verify detached keyholder signature fragments into signed TUF role JSON.
+    CollectSignatures(RepoMetadataCollectArgs),
+    /// Verify one signed TUF role JSON envelope offline.
+    Verify(RepoMetadataVerifyArgs),
+}
+
+#[derive(Debug, Args)]
+struct RepoMetadataPrepareArgs {
+    /// Vendor TUF repository directory.
+    repo_dir: PathBuf,
+    /// Role to prepare (`root`, `targets`, `snapshot`, `timestamp`).
+    #[arg(long)]
+    role: String,
+    /// Updated ISO-8601 UTC expiration timestamp.
+    #[arg(long)]
+    expires: Option<String>,
+    /// Increment role metadata version before preparing.
+    #[arg(long, default_value_t = false)]
+    bump_version: bool,
+    /// Optional replacement threshold when preparing rotated `root`.
+    #[arg(long)]
+    root_threshold: Option<u32>,
+    /// Optional replacement `root` key files when preparing rotated `root`.
+    #[arg(long = "root-key")]
+    root_keys: Vec<PathBuf>,
+    /// Optional pre-signed `targets` JSON file when preparing `snapshot` prior to publish.
+    #[arg(long)]
+    targets_signed: Option<PathBuf>,
+    /// Optional pre-signed `snapshot` JSON file when preparing `timestamp` prior to publish.
+    #[arg(long)]
+    snapshot_signed: Option<PathBuf>,
+    /// Destination path for prepared unsigned role JSON.
+    #[arg(long)]
+    out: PathBuf,
+    /// Explicitly overwrite existing destination regular file atomically.
+    #[arg(long, default_value_t = false)]
+    overwrite: bool,
+}
+
+#[derive(Debug, Args)]
+struct RepoMetadataSignRequestArgs {
+    /// Prepared role JSON file (`{ "signed": ... }` or bare role object).
+    #[arg(long)]
+    role_file: PathBuf,
+    /// Optional logical repository ID label recorded in the signing request.
+    #[arg(long)]
+    repo_id: Option<String>,
+    /// Optional vendor repository dir to infer role threshold and key IDs automatically.
+    #[arg(long)]
+    repo_dir: Option<PathBuf>,
+    /// Optional prior signed Root JSON when preparing a rotated Root ceremony request.
+    #[arg(long)]
+    prior_root: Option<PathBuf>,
+    /// Signature threshold when not inferred from `--repo-dir` / root metadata.
+    #[arg(long)]
+    threshold: Option<u32>,
+    /// Explicit authorized SHA-256 `keyid`s (or loaded from `--public-key`).
+    #[arg(long = "authorized-key-id")]
+    authorized_key_ids: Vec<String>,
+    /// Public key files used to authorize signers in the request.
+    #[arg(long = "public-key")]
+    public_keys: Vec<PathBuf>,
+    /// Output path for the `oort-tuf-sign-request/v1` JSON file.
+    #[arg(long)]
+    out: PathBuf,
+    /// Explicitly overwrite existing destination regular file atomically.
+    #[arg(long, default_value_t = false)]
+    overwrite: bool,
+}
+
+#[derive(Debug, Args)]
+struct RepoMetadataSignArgs {
+    /// Path to `oort-tuf-sign-request/v1` JSON file.
+    #[arg(long)]
+    request: PathBuf,
+    /// Path to local offline TUF private key JSON (`oort-tuf-key/v1`).
+    #[arg(long)]
+    key: PathBuf,
+    /// Require the private key's advisory `role_hint` to match the requested TUF role.
+    #[arg(long, default_value_t = false)]
+    require_role_match: bool,
+    /// Output path for `oort-tuf-sig-fragment/v1` detached signature JSON.
+    #[arg(long)]
+    out: PathBuf,
+    /// Explicitly overwrite existing destination regular file atomically.
+    #[arg(long, default_value_t = false)]
+    overwrite: bool,
+}
+
+#[derive(Debug, Args)]
+struct RepoMetadataCollectArgs {
+    /// Prepared role JSON file whose canonical `signed` object matches all detached fragments.
+    #[arg(long)]
+    role_file: PathBuf,
+    /// Detached signature fragments from offline keyholders (`--sig-fragment ...`).
+    #[arg(long = "sig-fragment", required = true)]
+    sig_fragments: Vec<PathBuf>,
+    /// Signed Root JSON supplying authorized keys & role thresholds.
+    #[arg(long)]
+    root: Option<PathBuf>,
+    /// Prior signed Root JSON when collecting dual-threshold signatures for rotated Root.
+    #[arg(long)]
+    prior_root: Option<PathBuf>,
+    /// Authoring repository directory supplying current Root key definitions.
+    #[arg(long)]
+    repo_dir: Option<PathBuf>,
+    /// Explicit public key export files authorizing detached signatures.
+    #[arg(long = "public-key")]
+    public_keys: Vec<PathBuf>,
+    /// Explicit threshold when supplying `--public-key` directly.
+    #[arg(long)]
+    threshold: Option<u32>,
+    /// Destination path for complete signed TUF role JSON (`{ "signatures": ..., "signed": ... }`).
+    #[arg(long)]
+    out: PathBuf,
+    /// Explicitly overwrite existing destination regular file atomically.
+    #[arg(long, default_value_t = false)]
+    overwrite: bool,
+}
+
+#[derive(Debug, Args)]
+struct RepoMetadataVerifyArgs {
+    /// Signed TUF role JSON file to inspect and cryptographically verify.
+    #[arg(long)]
+    file: PathBuf,
+    /// Signed Root JSON supplying trusted public keys & role thresholds (optional when verifying Root v1 itself).
+    #[arg(long)]
+    root: Option<PathBuf>,
+    /// Vendor authoring directory supplying current Root definitions.
+    #[arg(long)]
+    repo_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct RepoPublishArgs {
+    /// Vendor TUF repository directory.
+    repo_dir: PathBuf,
+    /// Increment `targets`, `snapshot`, and `timestamp` versions if already published.
+    #[arg(long, default_value_t = false)]
+    bump_versions: bool,
+    /// Direct signing keys for `root`.
+    #[arg(long = "root-key")]
+    root_keys: Vec<PathBuf>,
+    /// Direct prior `root` keys when publishing a rotated Root directly.
+    #[arg(long = "prior-root-key")]
+    prior_root_keys: Vec<PathBuf>,
+    /// Direct signing keys for `targets`.
+    #[arg(long = "targets-key")]
+    targets_keys: Vec<PathBuf>,
+    /// Direct signing keys for `snapshot`.
+    #[arg(long = "snapshot-key")]
+    snapshot_keys: Vec<PathBuf>,
+    /// Direct signing keys for `timestamp`.
+    #[arg(long = "timestamp-key")]
+    timestamp_keys: Vec<PathBuf>,
+    /// Pre-signed ceremony `root` JSON file.
+    #[arg(long)]
+    root_signed: Option<PathBuf>,
+    /// Pre-signed ceremony `targets` JSON file.
+    #[arg(long)]
+    targets_signed: Option<PathBuf>,
+    /// Pre-signed ceremony `snapshot` JSON file.
+    #[arg(long)]
+    snapshot_signed: Option<PathBuf>,
+    /// Pre-signed ceremony `timestamp` JSON file.
+    #[arg(long)]
+    timestamp_signed: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct RepoVerifyArgs {
+    /// Published offline TUF repository directory (`metadata/` + `targets/`).
+    repo_dir: PathBuf,
+    /// Optional out-of-band trusted initial Root JSON (defaults to published `1.root.json` check).
+    #[arg(long)]
+    trusted_root: Option<PathBuf>,
+    /// Explicit offline trusted epoch seconds (omitting fails closed as `indeterminate`; zero OS wall-clock fallback).
+    #[arg(long)]
+    trusted_epoch_s: Option<u64>,
+    /// Verify metadata chain only without streaming target blobs on disk.
+    #[arg(long, default_value_t = false)]
+    skip_target_blobs: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -269,9 +622,31 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let code = exit_code_for(&err);
-            eprintln!("oort-pkg error: {err}");
+            if let Some(outcome) = tuf_error_outcome(&err) {
+                eprintln!("oort-pkg error [outcome={}]: {err}", outcome.as_str());
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "outcome": outcome.as_str(),
+                        "error": err.to_string(),
+                    })
+                );
+            } else {
+                eprintln!("oort-pkg error: {err}");
+            }
             ExitCode::from(code)
         }
+    }
+}
+
+fn tuf_error_outcome(err: &NsepError) -> Option<RepositoryOutcomeKind> {
+    match err {
+        NsepError::TufInvalid(_)
+        | NsepError::TufExpired(_)
+        | NsepError::TufUnavailable(_)
+        | NsepError::TufUnsupported(_)
+        | NsepError::TufTimeIndeterminate(_) => Some(RepositoryOutcomeKind::from_error(err)),
+        _ => None,
     }
 }
 
@@ -542,5 +917,569 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
                 Ok(())
             }
         },
+        Commands::Repository(cmd) => run_repository_command(cmd),
+    }
+}
+
+fn load_public_tuf_key_entry(
+    path: &Path,
+    limits: &ResourceLimits,
+) -> nsep_core::error::Result<(String, TufKeyRecord)> {
+    if let Ok(pub_exp) = TufPublicKeyExport::load_from_path(path, limits) {
+        return Ok((pub_exp.key_id, pub_exp.key));
+    }
+    let key = LocalSoftwareTufKey::load_from_path(path)?;
+    Ok((key.key_id().to_string(), key.public_key_record().clone()))
+}
+
+fn build_key_dict_and_role(
+    paths: &[PathBuf],
+    threshold: u32,
+    all_keys: &mut BTreeMap<String, TufKeyRecord>,
+    limits: &ResourceLimits,
+) -> nsep_core::error::Result<TufRoleDefinition> {
+    let mut keyids = Vec::with_capacity(paths.len());
+    for p in paths {
+        let (kid, rec) = load_public_tuf_key_entry(p, limits)?;
+        if let Some(existing) = all_keys.get(&kid) {
+            if existing != &rec {
+                return Err(NsepError::TufInvalid(format!(
+                    "conflicting public key definition for keyid `{kid}`"
+                )));
+            }
+        }
+        all_keys.insert(kid.clone(), rec);
+        keyids.push(kid);
+    }
+    Ok(TufRoleDefinition { threshold, keyids })
+}
+
+fn role_def_from_root<'a>(
+    root: &'a TufRootMetadata,
+    role: &str,
+) -> nsep_core::error::Result<&'a TufRoleDefinition> {
+    match role {
+        "root" => Ok(&root.roles.root),
+        "targets" => Ok(&root.roles.targets),
+        "snapshot" => Ok(&root.roles.snapshot),
+        "timestamp" => Ok(&root.roles.timestamp),
+        other => Err(NsepError::TufInvalid(format!(
+            "cannot infer top-level role keys for `{other}` from root metadata"
+        ))),
+    }
+}
+
+fn run_repository_command(cmd: RepositoryCommand) -> nsep_core::error::Result<()> {
+    let limits = ResourceLimits::default();
+    match cmd.action {
+        RepositorySubcommand::Keygen(args) => {
+            eprintln!(
+                "[{SIMULATED_MARKER}] Generating local software TUF signing key (`0o600`, no HSM)."
+            );
+            let key = LocalSoftwareTufKey::generate(&args.entity_id, &args.role)?;
+            key.save_to_path(&args.out)?;
+            if let Some(pub_out) = &args.public_out {
+                let pub_exp = TufPublicKeyExport::from_signing_key(&key)?;
+                pub_exp.save_to_path(pub_out, args.overwrite)?;
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "notice": SIMULATED_MARKER,
+                    "key_id": key.key_id(),
+                    "entity_id": key.entity_id(),
+                    "role_hint": key.role_hint(),
+                    "key_type": key.public_key_record().keytype,
+                    "scheme": key.public_key_record().scheme,
+                    "key_file": args.out,
+                    "public_key_file": args.public_out,
+                }))?
+            );
+            Ok(())
+        }
+        RepositorySubcommand::Init(args) => {
+            let mut keys = BTreeMap::new();
+            let root_role =
+                build_key_dict_and_role(&args.root_keys, args.root_threshold, &mut keys, &limits)?;
+            let targets_role = build_key_dict_and_role(
+                &args.targets_keys,
+                args.targets_threshold,
+                &mut keys,
+                &limits,
+            )?;
+            let snapshot_role = build_key_dict_and_role(
+                &args.snapshot_keys,
+                args.snapshot_threshold,
+                &mut keys,
+                &limits,
+            )?;
+            let timestamp_role = build_key_dict_and_role(
+                &args.timestamp_keys,
+                args.timestamp_threshold,
+                &mut keys,
+                &limits,
+            )?;
+            let summary = init_offline_tuf_repository(
+                &args.repo_dir,
+                &VendorRepoInitRequest {
+                    repository_id: args.repo_id,
+                    vendor_id: args.vendor_id,
+                    consistent_snapshot: args.consistent_snapshot,
+                    keys,
+                    root_role,
+                    targets_role,
+                    snapshot_role,
+                    timestamp_role,
+                    initial_expires_iso8601: args.expires,
+                },
+            )?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(())
+        }
+        RepositorySubcommand::Inspect(args) => {
+            let report = inspect_vendor_tuf_repository(&args.repo_dir)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        RepositorySubcommand::Targets(tcmd) => match tcmd.action {
+            RepoTargetsSubcommand::Add(args) => {
+                let summary = if let Some(file_path) = args.source.file {
+                    let tp = args.target_path.as_deref().ok_or_else(|| {
+                        NsepError::TufInvalid(
+                            "repository targets add --file requires `--target-path`".to_string(),
+                        )
+                    })?;
+                    add_file_target_to_repo(&args.repo_dir, &file_path, tp, None, &limits)?
+                } else if let Some(cap_dir) = args.source.capsule_dir {
+                    let ts_path = args.trust_store.as_ref().ok_or_else(|| {
+                        NsepError::TrustViolation(
+                            "repository targets add --capsule-dir requires `--trust-store` to verify vendor authenticity before publication"
+                                .to_string(),
+                        )
+                    })?;
+                    let locked_ts = TrustStore::open_locked(ts_path)?;
+                    add_capsule_bundle_target_to_repo(
+                        &args.repo_dir,
+                        &cap_dir,
+                        locked_ts.store(),
+                        args.target_path.as_deref(),
+                        &limits,
+                    )?
+                } else {
+                    return Err(NsepError::TufInvalid(
+                        "either --file or --capsule-dir is required".to_string(),
+                    ));
+                };
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+                Ok(())
+            }
+            RepoTargetsSubcommand::Remove(args) => {
+                let removed = remove_target_from_repo(&args.repo_dir, &args.target_path)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "target_path": args.target_path,
+                        "removed": removed,
+                    }))?
+                );
+                Ok(())
+            }
+        },
+        RepositorySubcommand::Metadata(mcmd) => match mcmd.action {
+            RepoMetadataSubcommand::Prepare(args) => {
+                let (updated_keys, updated_roles) = if args.role == "root"
+                    && (!args.root_keys.is_empty() || args.root_threshold.is_some())
+                {
+                    let cur_root = read_vendor_tuf_root_definition(&args.repo_dir)?;
+                    let new_thresh = args.root_threshold.unwrap_or(cur_root.roles.root.threshold);
+                    let mut new_keys = cur_root.keys.clone();
+                    let new_root_role = if args.root_keys.is_empty() {
+                        TufRoleDefinition {
+                            threshold: new_thresh,
+                            keyids: cur_root.roles.root.keyids.clone(),
+                        }
+                    } else {
+                        // Retain active non-root keys while replacing root key IDs cleanly.
+                        let non_root_kids: BTreeSet<&str> = cur_root
+                            .roles
+                            .targets
+                            .keyids
+                            .iter()
+                            .chain(cur_root.roles.snapshot.keyids.iter())
+                            .chain(cur_root.roles.timestamp.keyids.iter())
+                            .map(String::as_str)
+                            .collect();
+                        new_keys.retain(|k, _| non_root_kids.contains(k.as_str()));
+                        build_key_dict_and_role(
+                            &args.root_keys,
+                            new_thresh,
+                            &mut new_keys,
+                            &limits,
+                        )?
+                    };
+                    let mut roles = cur_root.roles;
+                    roles.root = new_root_role;
+                    (Some(new_keys), Some(roles))
+                } else {
+                    (None, None)
+                };
+                let targets_bytes = args
+                    .targets_signed
+                    .as_ref()
+                    .map(|p| read_tuf_json_file_bounded(p, &limits))
+                    .transpose()?;
+                let snapshot_bytes = args
+                    .snapshot_signed
+                    .as_ref()
+                    .map(|p| read_tuf_json_file_bounded(p, &limits))
+                    .transpose()?;
+                let raw = prepare_vendor_role_metadata_with_refs(
+                    &args.repo_dir,
+                    &args.role,
+                    args.expires.as_deref(),
+                    args.bump_version,
+                    updated_keys,
+                    updated_roles,
+                    targets_bytes.as_deref(),
+                    snapshot_bytes.as_deref(),
+                )?;
+                write_tuf_public_json_file(&args.out, &raw, args.overwrite)?;
+                let digest = canonical_payload_digest_of_signed(&raw)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "prepared": true,
+                        "role": args.role,
+                        "out": args.out,
+                        "canonical_payload_sha256": digest,
+                    }))?
+                );
+                Ok(())
+            }
+            RepoMetadataSubcommand::SignRequest(args) => {
+                let raw_role = read_tuf_json_file_bounded(&args.role_file, &limits)?;
+                let val: serde_json::Value = serde_json::from_slice(&raw_role)?;
+                let signed_val = val.get("signed").unwrap_or(&val);
+                let role_name = signed_val
+                    .get("_type")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| NsepError::TufInvalid("role file missing `_type`".into()))?
+                    .to_string();
+
+                let mut keyids = args.authorized_key_ids.clone();
+                for pk in &args.public_keys {
+                    let (kid, _) = load_public_tuf_key_entry(pk, &limits)?;
+                    if !keyids.contains(&kid) {
+                        keyids.push(kid);
+                    }
+                }
+                let threshold = if let Some(prior_path) = &args.prior_root {
+                    if role_name != "root" {
+                        return Err(NsepError::TufInvalid(
+                            "--prior-root is valid only when signing rotated `root` metadata"
+                                .to_string(),
+                        ));
+                    }
+                    let prior_raw = read_tuf_json_file_bounded(prior_path, &limits)?;
+                    let prior = parse_signed_tuf_json::<TufRootMetadata>(&prior_raw, "prior_root")?;
+                    let next_root: TufRootMetadata = serde_json::from_value(signed_val.clone())?;
+                    if keyids.is_empty() {
+                        let mut seen = BTreeSet::new();
+                        for k in prior
+                            .typed
+                            .roles
+                            .root
+                            .keyids
+                            .iter()
+                            .chain(next_root.roles.root.keyids.iter())
+                        {
+                            if seen.insert(k.as_str()) {
+                                keyids.push(k.clone());
+                            }
+                        }
+                    }
+                    args.threshold.unwrap_or(next_root.roles.root.threshold)
+                } else if !keyids.is_empty() {
+                    args.threshold.unwrap_or(1)
+                } else if let Some(repo_dir) = &args.repo_dir {
+                    let root = read_vendor_tuf_root_definition(repo_dir)?;
+                    let def = role_def_from_root(&root, &role_name)?;
+                    keyids = def.keyids.clone();
+                    args.threshold.unwrap_or(def.threshold)
+                } else if role_name == "root" {
+                    let root: TufRootMetadata = serde_json::from_value(signed_val.clone())?;
+                    keyids = root.roles.root.keyids;
+                    args.threshold.unwrap_or(root.roles.root.threshold)
+                } else {
+                    return Err(NsepError::TufInvalid(
+                        "sign-request requires `--repo-dir`, `--prior-root`, `--public-key`, or `--authorized-key-id`"
+                            .to_string(),
+                    ));
+                };
+
+                let req = prepare_tuf_signing_request(
+                    args.repo_id.as_deref(),
+                    &raw_role,
+                    threshold,
+                    &keyids,
+                )?;
+                let req_bytes = serde_json::to_vec_pretty(&req)?;
+                write_tuf_public_json_file(&args.out, &req_bytes, args.overwrite)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "notice": req.simulated_notice,
+                        "role": req.role,
+                        "version": req.version,
+                        "threshold": req.threshold,
+                        "authorized_key_ids": req.authorized_key_ids,
+                        "canonical_payload_sha256": req.canonical_payload_sha256,
+                        "out": args.out,
+                    }))?
+                );
+                Ok(())
+            }
+            RepoMetadataSubcommand::Sign(args) => {
+                let req_raw = read_tuf_json_file_bounded(&args.request, &limits)?;
+                let req: TufSigningRequest = serde_json::from_slice(&req_raw)?;
+                let key = LocalSoftwareTufKey::load_from_path(&args.key)?;
+                let frag = sign_tuf_request_with_key(&req, &key, args.require_role_match)?;
+                let frag_bytes = serde_json::to_vec_pretty(&frag)?;
+                write_tuf_public_json_file(&args.out, &frag_bytes, args.overwrite)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "notice": SIMULATED_MARKER,
+                        "signed": true,
+                        "role": frag.role,
+                        "version": frag.version,
+                        "key_id": frag.key_id,
+                        "canonical_payload_sha256": frag.canonical_payload_sha256,
+                        "out": args.out,
+                    }))?
+                );
+                Ok(())
+            }
+            RepoMetadataSubcommand::CollectSignatures(args) => {
+                let raw_role = read_tuf_json_file_bounded(&args.role_file, &limits)?;
+                let mut frags: Vec<TufDetachedSignature> =
+                    Vec::with_capacity(args.sig_fragments.len());
+                for fp in &args.sig_fragments {
+                    let fraw = read_tuf_json_file_bounded(fp, &limits)?;
+                    let frag: TufDetachedSignature = serde_json::from_slice(&fraw)?;
+                    frags.push(frag);
+                }
+                let signed_bytes = if let Some(prior_path) = &args.prior_root {
+                    let prior_raw = read_tuf_json_file_bounded(prior_path, &limits)?;
+                    let prior = parse_signed_tuf_json::<TufRootMetadata>(&prior_raw, "prior_root")?;
+                    collect_tuf_rotated_root_signatures(
+                        &prior.typed.keys,
+                        &prior.typed.roles.root.keyids,
+                        prior.typed.roles.root.threshold,
+                        &raw_role,
+                        &frags,
+                    )?
+                } else {
+                    let val: serde_json::Value = serde_json::from_slice(&raw_role)?;
+                    let signed_val = val.get("signed").unwrap_or(&val);
+                    let role_name = signed_val
+                        .get("_type")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| NsepError::TufInvalid("role file missing `_type`".into()))?
+                        .to_string();
+
+                    let (auth_keys, auth_ids, threshold) = if !args.public_keys.is_empty() {
+                        let mut kmap = BTreeMap::new();
+                        let def = build_key_dict_and_role(
+                            &args.public_keys,
+                            args.threshold.unwrap_or(1),
+                            &mut kmap,
+                            &limits,
+                        )?;
+                        (kmap, def.keyids, def.threshold)
+                    } else if let Some(root_path) = &args.root {
+                        let root_raw = read_tuf_json_file_bounded(root_path, &limits)?;
+                        let root = parse_signed_tuf_json::<TufRootMetadata>(&root_raw, "root")?;
+                        let def = role_def_from_root(&root.typed, &role_name)?.clone();
+                        (root.typed.keys, def.keyids, def.threshold)
+                    } else if let Some(repo_dir) = &args.repo_dir {
+                        let root = read_vendor_tuf_root_definition(repo_dir)?;
+                        let def = role_def_from_root(&root, &role_name)?.clone();
+                        (root.keys, def.keyids, def.threshold)
+                    } else if role_name == "root" {
+                        let root: TufRootMetadata = serde_json::from_value(signed_val.clone())?;
+                        (root.keys, root.roles.root.keyids, root.roles.root.threshold)
+                    } else {
+                        return Err(NsepError::TufInvalid(
+                            "collect-signatures requires `--root`, `--repo-dir`, `--prior-root`, or `--public-key`"
+                                .to_string(),
+                        ));
+                    };
+                    collect_tuf_detached_signatures(
+                        &raw_role, &auth_keys, &auth_ids, threshold, &frags,
+                    )?
+                };
+                write_tuf_public_json_file(&args.out, &signed_bytes, args.overwrite)?;
+                let digest = canonical_payload_digest_of_signed(&signed_bytes)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "collected": true,
+                        "out": args.out,
+                        "canonical_payload_sha256": digest,
+                    }))?
+                );
+                Ok(())
+            }
+            RepoMetadataSubcommand::Verify(args) => {
+                let raw = read_tuf_json_file_bounded(&args.file, &limits)?;
+                let parsed = parse_signed_tuf_json::<serde_json::Value>(&raw, "metadata")?;
+                let role_name = parsed
+                    .typed
+                    .get("_type")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| NsepError::TufInvalid("signed object missing `_type`".into()))?
+                    .to_string();
+                let root_meta = if let Some(root_path) = &args.root {
+                    let r_raw = read_tuf_json_file_bounded(root_path, &limits)?;
+                    parse_signed_tuf_json::<TufRootMetadata>(&r_raw, "root")?.typed
+                } else if let Some(repo_dir) = &args.repo_dir {
+                    read_vendor_tuf_root_definition(repo_dir)?
+                } else if role_name == "root" {
+                    parse_signed_tuf_json::<TufRootMetadata>(&raw, "root")?.typed
+                } else {
+                    return Err(NsepError::TufInvalid(
+                        "metadata verify requires `--root` or `--repo-dir` for non-root roles"
+                            .to_string(),
+                    ));
+                };
+                let def = role_def_from_root(&root_meta, &role_name)?;
+                verify_parsed_signatures(
+                    &role_name,
+                    &parsed,
+                    def.threshold,
+                    &def.keyids,
+                    &root_meta.keys,
+                )?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "outcome": RepositoryOutcomeKind::Verified.as_str(),
+                        "verified": true,
+                        "role": role_name,
+                        "signature_count": parsed.signatures.len(),
+                        "threshold": def.threshold,
+                    }))?
+                );
+                Ok(())
+            }
+        },
+        RepositorySubcommand::Publish(args) => {
+            let args = *args;
+            let load_keys =
+                |paths: &[PathBuf]| -> nsep_core::error::Result<Vec<LocalSoftwareTufKey>> {
+                    paths
+                        .iter()
+                        .map(|p| LocalSoftwareTufKey::load_from_path(p))
+                        .collect()
+                };
+            let root_owned = load_keys(&args.root_keys)?;
+            let prior_root_owned = load_keys(&args.prior_root_keys)?;
+            let targets_owned = load_keys(&args.targets_keys)?;
+            let snapshot_owned = load_keys(&args.snapshot_keys)?;
+            let timestamp_owned = load_keys(&args.timestamp_keys)?;
+            let r_refs: Vec<&LocalSoftwareTufKey> = root_owned.iter().collect();
+            let pr_refs: Vec<&LocalSoftwareTufKey> = prior_root_owned.iter().collect();
+            let t_refs: Vec<&LocalSoftwareTufKey> = targets_owned.iter().collect();
+            let s_refs: Vec<&LocalSoftwareTufKey> = snapshot_owned.iter().collect();
+            let ts_refs: Vec<&LocalSoftwareTufKey> = timestamp_owned.iter().collect();
+
+            let mut pre_signed = BTreeMap::new();
+            for (role, opt) in [
+                ("root", args.root_signed),
+                ("targets", args.targets_signed),
+                ("snapshot", args.snapshot_signed),
+                ("timestamp", args.timestamp_signed),
+            ] {
+                if let Some(p) = opt {
+                    pre_signed.insert(role.to_string(), read_tuf_json_file_bounded(&p, &limits)?);
+                }
+            }
+            let summary: VendorPublishSummary = publish_vendor_tuf_repository(
+                &args.repo_dir,
+                &PublishRepoCredentials {
+                    root_keys: &r_refs,
+                    prior_root_keys: &pr_refs,
+                    targets_keys: &t_refs,
+                    snapshot_keys: &s_refs,
+                    timestamp_keys: &ts_refs,
+                    pre_signed_roles: pre_signed,
+                    bump_versions: args.bump_versions,
+                },
+                &limits,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(())
+        }
+        RepositorySubcommand::Verify(args) => {
+            let bundle = if let Some(root_path) = &args.trusted_root {
+                let root_raw = read_tuf_json_file_bounded(root_path, &limits)?;
+                let clock = ManualTrustedTime::new(args.trusted_epoch_s);
+                verify_offline_tuf_repository_with_trusted_root(
+                    &root_raw,
+                    &args.repo_dir,
+                    &clock,
+                    !args.skip_target_blobs,
+                    &limits,
+                )?
+            } else if !args.skip_target_blobs {
+                verify_published_vendor_tuf_repository(
+                    &args.repo_dir,
+                    args.trusted_epoch_s,
+                    &limits,
+                )?
+            } else {
+                let root_raw = read_tuf_json_file_bounded(
+                    &args.repo_dir.join("metadata").join("1.root.json"),
+                    &limits,
+                )?;
+                let clock = ManualTrustedTime::new(args.trusted_epoch_s);
+                verify_offline_tuf_repository_with_trusted_root(
+                    &root_raw,
+                    &args.repo_dir,
+                    &clock,
+                    false,
+                    &limits,
+                )?
+            };
+            let targets: Vec<serde_json::Value> = bundle
+                .list_all_targets()
+                .into_iter()
+                .map(|(path, role, desc)| {
+                    serde_json::json!({
+                        "target_path": path,
+                        "signing_role": role,
+                        "length": desc.length,
+                        "hashes": desc.hashes,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "outcome": RepositoryOutcomeKind::Verified.as_str(),
+                    "verified": true,
+                    "root_version": bundle.root.version,
+                    "targets_version": bundle.targets.version,
+                    "snapshot_version": bundle.snapshot.version,
+                    "timestamp_version": bundle.timestamp.version,
+                    "consistent_snapshot": bundle.root.consistent_snapshot,
+                    "update_start_epoch_s": bundle.update_start_clock.epoch_s,
+                    "target_count": targets.len(),
+                    "targets": targets,
+                }))?
+            );
+            Ok(())
+        }
     }
 }

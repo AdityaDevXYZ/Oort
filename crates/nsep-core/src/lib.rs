@@ -25,6 +25,7 @@ pub mod sealing;
 pub mod signing;
 pub mod supply_chain;
 pub mod trust;
+pub mod tuf_repo;
 pub mod vulnerability;
 
 /// Protocol version identifier for NSEP Phase 1 MVP (`nsep/v0.1`).

@@ -63,7 +63,8 @@ enum LockTier {
     Enclave = 1,
     Capsule = 2,
     Metering = 3,
-    AntiRollback = 4,
+    TufRepo = 4,
+    AntiRollback = 5,
 }
 
 impl LockTier {
@@ -71,7 +72,7 @@ impl LockTier {
         match self {
             LockTier::TrustStore => 0,
             LockTier::Enclave => 1,
-            LockTier::Capsule | LockTier::Metering => 2,
+            LockTier::Capsule | LockTier::Metering | LockTier::TufRepo => 2,
             LockTier::AntiRollback => 3,
         }
     }
@@ -97,8 +98,8 @@ impl TierPermit {
                         "lock hierarchy violation acquiring {tier:?} `{lock_desc}` while thread holds higher-numbered tier {existing:?}"
                     )));
                 }
-                if (tier == LockTier::Capsule && existing == LockTier::Metering)
-                    || (tier == LockTier::Metering && existing == LockTier::Capsule)
+                if (req_rank == 2 && existing.rank() == 2 && tier != existing)
+                    || (tier == LockTier::TufRepo && existing == LockTier::TufRepo)
                 {
                     return Err(NsepError::LockError(format!(
                         "lock hierarchy violation: cannot nest {tier:?} `{lock_desc}` while holding {existing:?}"
@@ -763,6 +764,38 @@ impl ScopedMeteringLockGuard {
     }
 }
 
+/// Level-2 TUF repository lock guard (`<enclave_dir>/.locks/tuf-<sha256>.lock`).
+#[derive(Debug)]
+pub struct TufRepoLockGuard {
+    _guard: AdvisoryLockGuard,
+}
+
+impl TufRepoLockGuard {
+    pub(crate) fn proof(&self) -> TufRepoLockProof<'_> {
+        TufRepoLockProof { _guard: self }
+    }
+}
+
+/// Internal compile-time proof token indicating a [`TufRepoLockGuard`] is currently held.
+#[derive(Clone, Copy)]
+pub(crate) struct TufRepoLockProof<'a> {
+    _guard: &'a TufRepoLockGuard,
+}
+
+impl<'a> TufRepoLockProof<'a> {
+    pub(crate) fn is_exclusive(self) -> bool {
+        self._guard._guard.mode() == LockMode::Exclusive
+    }
+}
+
+/// Combined Level-1 (`enclave.lock`) + Level-2 (`tuf-<sha256>.lock`) RAII lock guard.
+#[derive(Debug)]
+pub struct ScopedTufRepoLockGuard {
+    // Field drop order is top-down: drop Level-2 TUF lock BEFORE Level-1 enclave lock.
+    _tuf_repo: TufRepoLockGuard,
+    _enclave: Option<EnclaveLockGuard>,
+}
+
 /// Level-3 `FileAntiRollbackStore` per-scope lock guard (`<root_dir>/.locks/arb-<sha256>.lock`).
 #[derive(Debug)]
 pub struct AntiRollbackLockGuard {
@@ -858,6 +891,40 @@ pub(crate) fn acquire_standalone_ledger_lock(
     Ok(ScopedMeteringLockGuard {
         metering: MeteringLockGuard { _guard: guard },
         _enclave: None,
+    })
+}
+
+/// Acquires Level-2 (`tuf-<sha256>.lock`) strictly while holding Level-1 (`EnclaveLockProof`).
+pub(crate) fn acquire_tuf_repo_lock_under_enclave(
+    _enclave_lock: &EnclaveLockProof<'_>,
+    enclave_dir: &Path,
+    repo_id: &str,
+    mode: LockMode,
+    wait: LockWait,
+) -> Result<TufRepoLockGuard> {
+    validate_non_empty_identifier("tuf_repo_id", repo_id)?;
+    let locks_dir = enclave_locks_dir(enclave_dir);
+    ensure_private_dir_nofollow(&locks_dir)?;
+    let lock_path = locks_dir.join(format!("tuf-{}.lock", sha256_hex(repo_id.as_bytes())));
+    let guard = acquire_lock_internal(&lock_path, mode, wait, false, Some(LockTier::TufRepo))?;
+    Ok(TufRepoLockGuard { _guard: guard })
+}
+
+/// Acquires `(L1 -> L2 TUF)` locks for one offline repository under `enclave_dir`.
+pub fn acquire_scoped_tuf_repo_locks(
+    enclave_dir: &Path,
+    repo_id: &str,
+    mode: LockMode,
+    wait: LockWait,
+) -> Result<ScopedTufRepoLockGuard> {
+    validate_non_empty_identifier("tuf_repo_id", repo_id)?;
+    let enclave = acquire_enclave_lock(enclave_dir, LockMode::Shared, wait)?;
+    let enclave_proof = enclave.proof();
+    let tuf_repo =
+        acquire_tuf_repo_lock_under_enclave(&enclave_proof, enclave_dir, repo_id, mode, wait)?;
+    Ok(ScopedTufRepoLockGuard {
+        _tuf_repo: tuf_repo,
+        _enclave: Some(enclave),
     })
 }
 

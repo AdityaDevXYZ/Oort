@@ -2,7 +2,7 @@
 
 **Product:** OORT (by NECTRRA)  
 **Protocol:** Nectrra Sealed Execution Protocol (`NSEP v0.1` + `NSEP v0.2`)  
-**Current Phase:** Phase 1 Unix Prototype Conditionally Approved (`COND-005` Resolved) | **Phase 2-A:** `PHASE 2-A IMPLEMENTATION COMPLETE — LINUX QUALIFICATION BLOCKED` (`P2A-M1`..`M4`, `M6` Complete; `P2A-M5`/`M7` Awaiting Dedicated Rootless Linux VM) | **Phase 2-B, 2-C & 2-D:** Implemented & Tier 1/2 Verified (`nsep/v0.2` HPKE + `StreamBE32` Sealing, SBOM & SLSA Provenance, Sandboxed Rego Policy, OSV Intelligence & Signed Assurance Evidence; [`PHASE_2_B_C_EXIT_CRITERIA.md`](SECURITY_ASSURANCE/PHASE_2_B_C_EXIT_CRITERIA.md), [`PHASE_2_D_EXIT_CRITERIA.md`](SECURITY_ASSURANCE/PHASE_2_D_EXIT_CRITERIA.md))
+**Current Phase:** Phase 1 Unix Prototype Conditionally Approved (`COND-005` Resolved) | **Phase 2-A:** `PHASE 2-A IMPLEMENTATION COMPLETE — LINUX QUALIFICATION BLOCKED` (`P2A-M1`..`M4`, `M6` Complete; `P2A-M5`/`M7` Awaiting Dedicated Rootless Linux VM) | **Phase 2-B, 2-C & 2-D:** Implemented & Tier 1/2 Verified (`nsep/v0.2` HPKE + `StreamBE32` Sealing, SBOM & SLSA Provenance, Sandboxed Rego Policy, OSV Intelligence & Signed Assurance Evidence; [`PHASE_2_B_C_EXIT_CRITERIA.md`](SECURITY_ASSURANCE/PHASE_2_B_C_EXIT_CRITERIA.md), [`PHASE_2_D_EXIT_CRITERIA.md`](SECURITY_ASSURANCE/PHASE_2_D_EXIT_CRITERIA.md)) | **Phase 3-A:** Offline TUF v1.0.37 Software Infrastructure Implemented & Offline Verified (`ADR 0008`, [`PHASE_3_A_EXIT_CRITERIA.md`](SECURITY_ASSURANCE/PHASE_3_A_EXIT_CRITERIA.md); Hardware Roots Deferred in [`PHASE_3_DEFERRED_WORK.md`](SECURITY_ASSURANCE/PHASE_3_DEFERRED_WORK.md))
 
 ---
 
@@ -46,14 +46,15 @@ flowchart LR
 
 ---
 
-## Phase 3: Hardware-Backed Attestation, Key Custody & Full TUF Updates (`v0.3`)
-- **Objective:** Implement production security providers behind the Phase 1 trait boundaries.
+## Phase 3: Offline TUF Updates & Hardware-Backed Roots (`v0.3`) *(Phase 3-A Software TUF Complete; Hardware Roots Deferred)*
+- **Objective:** Implement standards-based offline TUF distribution (`Phase 3-A`) and replace software-simulated hardware boundaries with real TPM/TEE/HSM hardware providers (`Phase 3-B`+).
 - **Key Workstreams:**
-  - **Attestation Providers:** TPM 2.0 quote verification + TEE attestation (Intel TDX / AMD SEV-SNP; NVIDIA Confidential Computing GPU attestation investigation/adapter).
-  - **Hardware Anti-Rollback:** TPM 2.0 NV monotonic counters / PKCS#11 HSM counter integration replacing file-based simulation.
-  - **Key Custody:** PKCS#11 / HSM vendor signing and enterprise key unwrapping.
-  - **Full TUF Offline Repository:** Complete TUF role separation (`root`, `targets`, `snapshot`, epoch `timestamp`), threshold signing, and key rotation workflows offline.
-- **Exit Gate:** Hardware-backed attestation and anti-rollback verified on physical/CI-accessible TPM/TEE test targets; independent security design review of key release & rollback flows.
+  - **Phase 3-A — Full Offline TUF v1.0.37 Repository Infrastructure *(Software-Only Implemented — [`ADR 0008`](ADR/0008-phase3a-offline-tuf-repository-architecture.md), [`TUF_OFFLINE_REPOSITORY_SPEC.md`](PHASE_3/TUF_OFFLINE_REPOSITORY_SPEC.md))*:** Complete TUF v1.0.37 `Root`/`Targets`/`Snapshot`/`Timestamp` + prioritized delegation roles, `olpc-cjson`, `Ed25519` + `ECDSA P-256`, offline detached multi-party ceremonies, sequential Root rotation + §5.3.11 purge, §6.2 consistent snapshots, enclave WAL recovery, mandatory `--trusted-epoch-s`, `oort-pkg repository` & `oort-cp repository` CLIs, and `TUF -> NSEP` import handoff (`SIMULATED - NOT FOR PRODUCTION` software key custody & floors).
+  - **Remaining Hardware Phase 3 Work *(Explicitly Deferred — [`PHASE_3_DEFERRED_WORK.md`](SECURITY_ASSURANCE/PHASE_3_DEFERRED_WORK.md))*:**
+    - **Attestation Providers:** TPM 2.0 quote verification + TEE attestation (Intel TDX / AMD SEV-SNP; NVIDIA Confidential Computing GPU attestation).
+    - **Hardware Anti-Rollback & Clocks:** TPM 2.0 NV monotonic counters, HSM counters, and hardware-attested trusted clocks replacing file-based simulation & manual `--trusted-epoch-s`.
+    - **Key Custody:** PKCS#11 / HSM vendor signing, TUF hardware custody, and enterprise recipient key unwrapping.
+- **Exit Gate:** Phase 3-A passes software-only TUF v1.0.37 + NSEP CI verification cleanly; overall Phase 3 exit awaits physical/CI-accessible TPM/TEE/HSM hardware qualification plus independent security review.
 
 ---
 
