@@ -4,10 +4,16 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use dsse::Envelope;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use tempfile::TempDir;
 
+use crate::assurance::{
+    assurance_dir, export_assurance_evidence_file, persist_signed_assurance_evidence_locked,
+    reconcile_pending_assurance_locked, verify_assurance_evidence_path,
+    AssuranceVerifyExpectations, VerifiedAssuranceEvidence,
+};
 use crate::capsule::{
     ensure_regular_dir_no_symlink, unwrap_owned_unsealed_capsule, verify_capsule_with_enclave_lock,
     verify_capsule_with_limits, verify_capsule_with_policy, verify_capsule_with_policy_internal,
@@ -35,7 +41,8 @@ use crate::lock::{
     detect_enclave_root_for_capsule, EnclaveLockGuard, EnclaveLockProof, LockMode,
 };
 use crate::manifest::{
-    normalize_relative_path, validate_non_empty_identifier, validate_sha256_hex, SealingMode,
+    normalize_relative_path, validate_non_empty_identifier, validate_sha256_hex,
+    EnterpriseApproval, SealingMode,
 };
 use crate::metering::{migrate_legacy_metering_if_present_locked, UsageEvent, UsageLedger};
 use crate::oci_runtime::bundle::cleanup_bundle_dir_path;
@@ -46,18 +53,35 @@ use crate::oci_runtime::journal::{
     ExecutionTxPhase, OrphanRecoveryDisposition, PendingExecutionTx,
 };
 use crate::oci_runtime::probe::RuntimeBinaryConfig;
+use crate::policy::{
+    build_policy_evaluation_input, configure_enclave_policy_mode_locked, evaluate_policy_bundle,
+    host_capability_input_from_report, install_policy_bundle_locked,
+    list_installed_policies_locked, load_enforced_active_policy_locked, policy_dir,
+    verify_policy_bundle_path, EnclavePolicyConfig, InstalledPolicySummary, PolicyEnforcementMode,
+    PolicyEvaluationResult, PolicyHostCapabilityInput, PolicyRollbackState, PolicyTimeInput,
+    VerifiedPolicyBundle,
+};
 use crate::providers::{
     build_deployment_challenge, validate_enclave_identity_and_challenge_with_trust_store_locked,
     validate_runtime_capabilities_for_requirements, AntiRollbackState, AntiRollbackStore,
     AttestationAssurance, AttestationProvider, DeploymentExecutionResult, DeploymentSpec,
     EnclaveIdentityAssurance, EnclaveIdentityProvider, EnclaveInstanceIdentity,
-    FileAntiRollbackStore, LocalSoftwareEnclaveIdentityProvider, RecipientKeyProvider,
-    RuntimeSimulationKind, SimulatedAttestationProvider, StagedPayloadExpectation, WorkloadRuntime,
+    FileAntiRollbackStore, KeyCustodyProvider, LocalSoftwareEnclaveIdentityProvider,
+    RecipientKeyProvider, RuntimeSimulationKind, SimulatedAttestationProvider,
+    StagedPayloadExpectation, WorkloadRuntime,
 };
 use crate::sealing::{stream_decrypt_sealed_payload_to_file, OwnedUnsealedCapsule};
-use crate::trust::{KeyRole, TrustStore};
+use crate::signing::{verify_and_decode_cbor_dsse, ENTERPRISE_APPROVAL_PAYLOAD_TYPE};
+use crate::supply_chain::{extract_sbom_components, SbomComponentDescriptor};
+use crate::trust::{KeyRole, TrustDomain, TrustStore};
+use crate::vulnerability::{
+    assess_sbom_against_feed, compute_feed_freshness, import_vulnerability_feed_locked,
+    list_installed_vulnerability_feeds_locked, load_active_vulnerability_feed_locked,
+    verify_vulnerability_feed_path, InstalledVulnFeedSummary, VerifiedVulnerabilityFeed,
+    VulnerabilityAssessment,
+};
 
-/// Policy and recipient key custody options passed to Phase 2-B/2-C control-plane workflows.
+/// Policy, recipient key custody, and Phase 2-D assurance options passed to control-plane workflows.
 #[derive(Clone, Default)]
 pub struct ControlPlaneOptions<'a> {
     /// Fail-closed verification policy (`require_sealed`, `require_sbom`, `require_provenance`, etc.).
@@ -65,6 +89,34 @@ pub struct ControlPlaneOptions<'a> {
     /// Optional enterprise recipient decryption key provider used to authorize and decrypt
     /// confidentiality-sealed `nsep/v0.2` capsules during verification or staging.
     pub recipient_provider: Option<&'a dyn RecipientKeyProvider>,
+    /// Explicit trusted epoch seconds supplied offline for expiration / feed freshness checks.
+    /// Untrusted OS clocks never populate this implicitly.
+    pub trusted_epoch_s: Option<u64>,
+    /// Optional explicit `KeyRole::EnterpriseAssurance` signer used to record durable signed
+    /// Enterprise Assurance Evidence Bundles during lifecycle evaluations.
+    pub assurance_signer: Option<&'a dyn KeyCustodyProvider>,
+    /// Optional evidence ID prefix used when generating durable assurance bundles.
+    pub evidence_id_prefix: Option<&'a str>,
+}
+
+/// Consolidated Phase 2-D policy, vulnerability intelligence, and signed assurance outcome.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Phase2dEvaluationReport {
+    /// Enterprise policy posture on the enclave (`disabled`, `enforced`, or `strict_required`).
+    pub enforcement_mode: PolicyEnforcementMode,
+    /// True only when an active signed enterprise Rego policy bundle evaluated this transition.
+    pub policy_evaluated: bool,
+    /// Deterministic policy decision, reason codes, input digest, and obligation tracking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_result: Option<PolicyEvaluationResult>,
+    /// Offline OSV vulnerability assessment summary over verified SBOM components.
+    pub vulnerability_assessment: VulnerabilityAssessment,
+    /// Optional path where signed `EnterpriseAssuranceEvidenceV1` DSSE bundle was persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assurance_bundle_path: Option<PathBuf>,
+    /// Optional canonical digest of persisted assurance evidence payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assurance_evidence_digest: Option<String>,
 }
 
 /// Format identifier for non-authoritative imported capsule inventory records.
@@ -231,6 +283,11 @@ pub struct ImportedCapsuleSummary {
     pub application_version: String,
     /// Monotonic release sequence.
     pub release_sequence: u64,
+    /// Number of newly authenticated enterprise approvals merged during idempotent re-import (`RR-009`).
+    pub merged_approvals_count: usize,
+    /// Optional Phase 2-D policy, OSV vulnerability, and signed assurance outcome.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase2d: Option<Phase2dEvaluationReport>,
 }
 
 /// Summary returned after workload deployment, metering, and activation.
@@ -245,6 +302,9 @@ pub struct DeploymentSummary {
     /// Optional Phase 2-A OCI live verification, output truncation, and event metadata.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oci_outcome: Option<OciExecutionOutcome>,
+    /// Optional Phase 2-D policy, OSV vulnerability, and signed assurance outcome.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase2d: Option<Phase2dEvaluationReport>,
 }
 
 /// Handle owning a private enclave-managed staging directory created for a single deployment.
@@ -457,13 +517,15 @@ pub fn import_capsule_to_local_enclave_with_options_at_trust_store_path(
 
     let lock = acquire_enclave_lock(enclave_dir, LockMode::Exclusive, default_lock_wait())?;
     let anti_rb = FileAntiRollbackStore::new(enclave_dir.join("anti_rollback"))?;
-    import_capsule_locked(
+    import_capsule_locked_with_options(
         &lock.proof(),
         source_capsule_dir,
         enclave_dir,
         locked_ts.store(),
         &anti_rb,
         &verified,
+        options,
+        "import",
         &limits,
         #[cfg(test)]
         None,
@@ -516,6 +578,36 @@ fn import_capsule_locked(
     #[cfg(test)] fault: Option<ImportFaultPoint>,
     write_hook: Option<WriteCorruptionHook<'_>>,
 ) -> Result<ImportedCapsuleSummary> {
+    import_capsule_locked_with_options(
+        lock,
+        source_capsule_dir,
+        enclave_dir,
+        trust_store,
+        anti_rollback,
+        verified,
+        &ControlPlaneOptions::default(),
+        "import",
+        limits,
+        #[cfg(test)]
+        fault,
+        write_hook,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_capsule_locked_with_options(
+    lock: &EnclaveLockProof<'_>,
+    source_capsule_dir: &Path,
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+    anti_rollback: &dyn AntiRollbackStore,
+    verified: &VerifiedCapsule,
+    options: &ControlPlaneOptions<'_>,
+    stage_label: &str,
+    limits: &ResourceLimits,
+    #[cfg(test)] fault: Option<ImportFaultPoint>,
+    write_hook: Option<WriteCorruptionHook<'_>>,
+) -> Result<ImportedCapsuleSummary> {
     if !lock.is_exclusive() {
         return Err(NsepError::LockError(
             "internal error: import_capsule_locked requires exclusive enclave lock".to_string(),
@@ -531,12 +623,29 @@ fn import_capsule_locked(
         anti_rollback,
     )?;
 
+    let phase2d = evaluate_enclave_policy_and_record_assurance_locked(
+        lock,
+        enclave_dir,
+        trust_store,
+        expected_identity.as_ref(),
+        stage_label,
+        "none",
+        verified,
+        source_capsule_dir,
+        PolicyHostCapabilityInput::not_evaluated(),
+        options,
+        None,
+        limits,
+        true,
+    )?;
+
     let enclave_capsule_dir = imported_capsule_path(enclave_dir, &verified.manifest_sha256)?;
-    copy_verified_capsule_internal(
+    let merged_approvals_count = copy_verified_capsule_internal(
         source_capsule_dir,
         &enclave_capsule_dir,
         verified,
         trust_store,
+        expected_identity.as_ref(),
         limits,
         #[cfg(test)]
         fault,
@@ -571,6 +680,8 @@ fn import_capsule_locked(
         vendor_id: verified.manifest.vendor_id.clone(),
         application_version: verified.manifest.application_version.clone(),
         release_sequence: verified.manifest.release_sequence,
+        merged_approvals_count,
+        phase2d,
     })
 }
 
@@ -811,6 +922,38 @@ fn deploy_capsule_locked_with_options(
     options: &ControlPlaneOptions<'_>,
     #[cfg(test)] activation_fault: Option<ActivationFaultPoint>,
 ) -> Result<DeploymentSummary> {
+    deploy_capsule_locked_with_options_for_stage(
+        lock,
+        capsule_digest,
+        enclave_dir,
+        trust_store,
+        identity_provider,
+        attestation_provider,
+        anti_rollback,
+        runtime,
+        limits,
+        options,
+        "deploy",
+        #[cfg(test)]
+        activation_fault,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deploy_capsule_locked_with_options_for_stage(
+    lock: &EnclaveLockGuard,
+    capsule_digest: &str,
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+    identity_provider: &dyn EnclaveIdentityProvider,
+    attestation_provider: &dyn AttestationProvider,
+    anti_rollback: &dyn AntiRollbackStore,
+    runtime: &dyn WorkloadRuntime,
+    limits: &ResourceLimits,
+    options: &ControlPlaneOptions<'_>,
+    stage_label: &str,
+    #[cfg(test)] activation_fault: Option<ActivationFaultPoint>,
+) -> Result<DeploymentSummary> {
     let lock_proof = lock.proof();
     if !lock_proof.is_exclusive() {
         return Err(NsepError::LockError(
@@ -1003,9 +1146,30 @@ fn deploy_capsule_locked_with_options(
         None
     };
 
+    let (runtime_mode_label, host_caps_input) = if let Some(oci) = runtime.as_oci_adapter() {
+        ("oci", host_capability_input_from_report(oci.host_report()))
+    } else {
+        ("simulated", PolicyHostCapabilityInput::not_evaluated())
+    };
+    let phase2d = evaluate_enclave_policy_and_record_assurance_locked(
+        &lock_proof,
+        enclave_dir,
+        trust_store,
+        Some(&local_identity),
+        stage_label,
+        runtime_mode_label,
+        &verified,
+        &enclave_capsule_dir,
+        host_caps_input,
+        options,
+        None,
+        limits,
+        true,
+    )?;
+
     // Only AFTER layout, vendor signature, ciphertext digests, supply-chain checks, enclave
-    // approval, anti-rollback floor, execution requirements, and attestation succeed may we unwrap
-    // the capsule DEK for staging/execution.
+    // approval, anti-rollback floor, execution requirements, attestation, and enterprise Rego
+    // policy succeed may we unwrap the capsule DEK for staging/execution.
     let unsealed = if verified.is_sealed() {
         let provider = options.recipient_provider.ok_or_else(|| {
             NsepError::SealingError(
@@ -1160,6 +1324,7 @@ fn deploy_capsule_locked_with_options(
         execution,
         usage_event,
         oci_outcome,
+        phase2d,
     })
 }
 
@@ -1408,13 +1573,19 @@ fn update_capsule_locked_with_options(
         ));
     }
 
-    let _imported = import_capsule_locked(
+    let import_opts = ControlPlaneOptions {
+        assurance_signer: None,
+        ..options.clone()
+    };
+    let _imported = import_capsule_locked_with_options(
         &lock_proof,
         update_capsule_dir,
         enclave_dir,
         trust_store,
         anti_rollback,
         &candidate,
+        &import_opts,
+        "import",
         &limits,
         #[cfg(test)]
         None,
@@ -1422,7 +1593,7 @@ fn update_capsule_locked_with_options(
     )?;
     drop(ext_cap_guard);
 
-    deploy_capsule_locked_with_options(
+    deploy_capsule_locked_with_options_for_stage(
         lock,
         &candidate.capsule_digest,
         enclave_dir,
@@ -1433,6 +1604,7 @@ fn update_capsule_locked_with_options(
         runtime,
         &limits,
         options,
+        "update",
         #[cfg(test)]
         None,
     )
@@ -3115,15 +3287,17 @@ fn commit_activation_internal_locked(
     Ok(target_record)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_verified_capsule_internal(
     src_dir: &Path,
     dest_dir: &Path,
     verified: &VerifiedCapsule,
     trust_store: &TrustStore,
+    expected_identity: Option<&EnclaveInstanceIdentity>,
     limits: &ResourceLimits,
     #[cfg(test)] fault: Option<ImportFaultPoint>,
     write_hook: Option<WriteCorruptionHook<'_>>,
-) -> Result<()> {
+) -> Result<usize> {
     limits.validate()?;
     verified.validate_with_limits(limits)?;
     if sha256_prefixed(&verified.manifest_bytes) != verified.capsule_digest {
@@ -3133,8 +3307,18 @@ fn copy_verified_capsule_internal(
     }
     ensure_regular_dir_no_symlink(src_dir)?;
 
-    // Never overwrite existing destinations; verify identical valid capsules idempotently and fail
-    // closed on any corrupt, mismatched, or unexpected existing entry.
+    let allow_rel_prov = verified
+        .verified_provenance
+        .as_ref()
+        .is_some_and(|p| p.signer_role == KeyRole::VendorRelease);
+    let existing_policy = OfflineVerificationPolicy {
+        allow_vendor_release_key_for_provenance: allow_rel_prov,
+        ..OfflineVerificationPolicy::default()
+    };
+
+    // Never overwrite existing destinations; verify identical valid capsules idempotently,
+    // merge authenticated enclave-bound approvals (`RR-009`) atomically, and fail closed on any
+    // corrupt, mismatched, conflicting, or unexpected existing entry.
     match fs::symlink_metadata(dest_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -3144,14 +3328,6 @@ fn copy_verified_capsule_internal(
                 )));
             }
             open_dir_nofollow(dest_dir)?;
-            let allow_rel_prov = verified
-                .verified_provenance
-                .as_ref()
-                .is_some_and(|p| p.signer_role == KeyRole::VendorRelease);
-            let existing_policy = OfflineVerificationPolicy {
-                allow_vendor_release_key_for_provenance: allow_rel_prov,
-                ..OfflineVerificationPolicy::default()
-            };
             let existing = verify_capsule_with_policy_internal(
                 dest_dir,
                 trust_store,
@@ -3172,7 +3348,28 @@ fn copy_verified_capsule_internal(
                     verified.capsule_digest
                 )));
             }
-            return Ok(());
+            let merged = merge_reimport_approvals_locked(
+                src_dir,
+                dest_dir,
+                verified,
+                &existing,
+                trust_store,
+                expected_identity,
+                limits,
+            )?;
+            if merged > 0 {
+                let _reverified = verify_capsule_with_policy_internal(
+                    dest_dir,
+                    trust_store,
+                    None,
+                    None,
+                    &existing_policy,
+                    limits,
+                    #[cfg(test)]
+                    None,
+                )?;
+            }
+            return Ok(merged);
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(NsepError::Io(e)),
@@ -3391,7 +3588,7 @@ fn copy_verified_capsule_internal(
         Ok(()) => {
             let _ = stage_tmp.keep();
             sync_dir_nofollow(dest_parent)?;
-            Ok(())
+            Ok(0)
         }
         Err(NsepError::Io(ref e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             if let Ok(existing) = verify_capsule_with_policy_internal(
@@ -3407,7 +3604,28 @@ fn copy_verified_capsule_internal(
                 if existing.manifest_sha256 == verified.manifest_sha256
                     && existing.capsule_digest == verified.capsule_digest
                 {
-                    return Ok(());
+                    let merged = merge_reimport_approvals_locked(
+                        src_dir,
+                        dest_dir,
+                        verified,
+                        &existing,
+                        trust_store,
+                        expected_identity,
+                        limits,
+                    )?;
+                    if merged > 0 {
+                        let _reverified = verify_capsule_with_policy_internal(
+                            dest_dir,
+                            trust_store,
+                            None,
+                            None,
+                            &self_policy,
+                            limits,
+                            #[cfg(test)]
+                            None,
+                        )?;
+                    }
+                    return Ok(merged);
                 }
             }
             Err(NsepError::IntegrityFailure(format!(
@@ -3626,6 +3844,1030 @@ fn copy_approvals_to_stage(
         write_atomic_noclobber_nofollow(&approvals_dest.join(file_name), &app_bytes, false)?;
     }
     Ok(())
+}
+
+/// Validates and atomically merges new `approvals/*.json` artifacts on idempotent re-import (`RR-009`).
+///
+/// All candidate incoming approvals are verified in full (layout, bounded read, DSSE `EnterpriseApproval`
+/// signature & role, `TrustStore` authorization, local `expected_identity` binding when initialized,
+/// and non-conflict across both filenames and canonical approver+identity digests) BEFORE any file is
+/// written into `dest_dir/approvals/` via same-directory `write_atomic_noclobber_nofollow` + `fsync`.
+#[allow(clippy::too_many_arguments)]
+fn merge_reimport_approvals_locked(
+    src_dir: &Path,
+    dest_dir: &Path,
+    verified: &VerifiedCapsule,
+    existing: &VerifiedCapsule,
+    trust_store: &TrustStore,
+    expected_identity: Option<&EnclaveInstanceIdentity>,
+    limits: &ResourceLimits,
+) -> Result<usize> {
+    let approvals_src = src_dir.join("approvals");
+    match fs::symlink_metadata(&approvals_src) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(NsepError::Io(e)),
+        Ok(_) => ensure_dir_nofollow(&approvals_src)?,
+    }
+    let approvals_dest = dest_dir.join("approvals");
+    ensure_dir_nofollow(&approvals_dest)?;
+
+    let mut existing_files_by_name: BTreeMap<String, String> = BTreeMap::new();
+    let mut existing_entries: Vec<_> =
+        fs::read_dir(&approvals_dest)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    existing_entries.sort_by_key(|e| e.file_name());
+    for entry in existing_entries {
+        let p = entry.path();
+        let meta = fs::symlink_metadata(&p)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(NsepError::UnsafePath(format!(
+                "refusing non-regular or symlink existing approval `{}`",
+                p.display()
+            )));
+        }
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if p.extension().is_none_or(|e| e != "json") || fname.starts_with('.') {
+            return Err(NsepError::ApprovalRequired(format!(
+                "unexpected existing file `{}` in `{}`",
+                fname,
+                approvals_dest.display()
+            )));
+        }
+        let rel = format!("approvals/{fname}");
+        let f = open_regular_file_nofollow(dest_dir, &rel)?;
+        let bytes = read_bounded_opened_file(
+            &f,
+            &rel,
+            limits.max_enterprise_approval_bytes,
+            BoundedReadKind::EnterpriseApproval,
+        )?;
+        existing_files_by_name.insert(fname, sha256_prefixed(&bytes));
+    }
+
+    let mut existing_signer_digests: BTreeMap<(String, String, String, u64), String> =
+        BTreeMap::new();
+    for (app, _) in &existing.verified_approvals {
+        let cbor = to_canonical_cbor(app)?;
+        let dig = sha256_prefixed(&cbor);
+        let key = (
+            app.enterprise_id.clone(),
+            app.approved_by_key_id.clone(),
+            app.enclave_identity_key_id.clone(),
+            app.enclave_identity_generation,
+        );
+        existing_signer_digests.insert(key, dig);
+    }
+
+    let mut incoming_entries: Vec<_> =
+        fs::read_dir(&approvals_src)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    incoming_entries.sort_by_key(|e| e.file_name());
+
+    let mut to_write: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut incoming_signer_digests = existing_signer_digests;
+
+    for entry in incoming_entries {
+        let p = entry.path();
+        let meta = fs::symlink_metadata(&p)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(NsepError::UnsafePath(format!(
+                "refusing non-regular or symlink approval `{}`",
+                p.display()
+            )));
+        }
+        if p.extension().is_none_or(|e| e != "json") {
+            return Err(NsepError::ApprovalRequired(format!(
+                "unexpected non-json approval artifact `{}`",
+                p.display()
+            )));
+        }
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if file_name.is_empty()
+            || file_name.starts_with('.')
+            || file_name == "."
+            || file_name == ".."
+            || file_name.contains('/')
+            || file_name.contains('\\')
+        {
+            return Err(NsepError::UnsafePath(format!(
+                "unsafe approval filename `{file_name}`"
+            )));
+        }
+        let rel = format!("approvals/{file_name}");
+        let file = open_regular_file_nofollow(src_dir, &rel)?;
+        let app_bytes = read_bounded_opened_file(
+            &file,
+            &rel,
+            limits.max_enterprise_approval_bytes,
+            BoundedReadKind::EnterpriseApproval,
+        )?;
+        let incoming_sha = sha256_prefixed(&app_bytes);
+        if let Some(existing_sha) = existing_files_by_name.get(&file_name) {
+            if existing_sha == &incoming_sha {
+                continue;
+            }
+            return Err(NsepError::IntegrityFailure(format!(
+                "conflicting approval artifact `{file_name}` already exists in `{}` with different content",
+                approvals_dest.display()
+            )));
+        }
+
+        let env = Envelope::from_json(&app_bytes).map_err(|e| NsepError::Dsse(e.to_string()))?;
+        if env.payload_type != ENTERPRISE_APPROVAL_PAYLOAD_TYPE {
+            return Err(NsepError::ApprovalRequired(format!(
+                "refusing to merge non-v2 approval payload type `{}` during capsule re-import",
+                env.payload_type
+            )));
+        }
+        let (approval, artifact) = verify_and_decode_cbor_dsse::<EnterpriseApproval>(
+            &env,
+            ENTERPRISE_APPROVAL_PAYLOAD_TYPE,
+            trust_store,
+            TrustDomain::Enterprise,
+            KeyRole::EnterpriseApproval,
+            None,
+        )?;
+        approval.validate_against(&verified.manifest, &verified.manifest_sha256)?;
+        if !artifact.accepted_records.iter().any(|r| {
+            r.entity_id == approval.enterprise_id && r.key_id == approval.approved_by_key_id
+        }) {
+            return Err(NsepError::TrustViolation(format!(
+                "approval key does not match enterprise_id `{}` and approved_by_key_id `{}`",
+                approval.enterprise_id, approval.approved_by_key_id
+            )));
+        }
+        if let Some(target_id) = expected_identity {
+            approval.validate_enclave_binding(target_id)?;
+        }
+        let signer_key = (
+            approval.enterprise_id.clone(),
+            approval.approved_by_key_id.clone(),
+            approval.enclave_identity_key_id.clone(),
+            approval.enclave_identity_generation,
+        );
+        let cbor_dig = sha256_prefixed(&to_canonical_cbor(&approval)?);
+        if let Some(prev_dig) = incoming_signer_digests.get(&signer_key) {
+            if prev_dig == &cbor_dig {
+                return Err(NsepError::IntegrityFailure(format!(
+                    "duplicate enterprise approval `{file_name}` for already-present approver `{}` on enclave `{}`",
+                    approval.approved_by_key_id, approval.enclave_identity_key_id
+                )));
+            }
+            return Err(NsepError::IntegrityFailure(format!(
+                "conflicting enterprise approval `{file_name}` for approver `{}` and enclave identity `{}` (gen {})",
+                approval.approved_by_key_id,
+                approval.enclave_identity_key_id,
+                approval.enclave_identity_generation
+            )));
+        }
+        incoming_signer_digests.insert(signer_key, cbor_dig);
+        to_write.push((file_name, app_bytes));
+    }
+
+    if existing_files_by_name.len().saturating_add(to_write.len())
+        > limits.max_approval_files_per_capsule
+    {
+        return Err(NsepError::ApprovalRequired(format!(
+            "merged approvals/ would exceed maximum file limit ({})",
+            limits.max_approval_files_per_capsule
+        )));
+    }
+    if to_write.is_empty() {
+        return Ok(0);
+    }
+
+    for (file_name, app_bytes) in &to_write {
+        write_atomic_noclobber_nofollow(&approvals_dest.join(file_name), app_bytes, false)?;
+    }
+    sync_dir_nofollow(&approvals_dest)?;
+    Ok(to_write.len())
+}
+
+fn extract_verified_capsule_sbom_components(
+    capsule_dir: &Path,
+    verified: &VerifiedCapsule,
+    limits: &ResourceLimits,
+) -> Result<Vec<SbomComponentDescriptor>> {
+    if verified.verified_sbom.is_none() {
+        return Ok(Vec::new());
+    }
+    let sbom_file = open_regular_file_nofollow(capsule_dir, "supply_chain/sbom.json")?;
+    let sbom_bytes = read_bounded_opened_file(
+        &sbom_file,
+        "supply_chain/sbom.json",
+        limits.max_sbom_bytes,
+        BoundedReadKind::SbomJson,
+    )?;
+    let expected_ref = verified
+        .manifest_v2
+        .as_ref()
+        .and_then(|v2| v2.supply_chain.as_ref())
+        .and_then(|sc| sc.sbom.as_ref());
+    let (_validated, components) = extract_sbom_components(&sbom_bytes, expected_ref, limits)?;
+    Ok(components)
+}
+
+fn assess_verified_capsule_against_feed(
+    capsule_dir: &Path,
+    verified: &VerifiedCapsule,
+    feed: Option<&VerifiedVulnerabilityFeed>,
+    trusted_epoch_s: Option<u64>,
+    max_feed_age_s: Option<u64>,
+    limits: &ResourceLimits,
+) -> Result<VulnerabilityAssessment> {
+    if verified.verified_sbom.is_none() {
+        return Ok(match feed {
+            None => assess_sbom_against_feed(&[], None, trusted_epoch_s, max_feed_age_s),
+            Some(vf) => VulnerabilityAssessment {
+                assessed: false,
+                feed_present: true,
+                feed_id: Some(vf.bundle.feed_id.clone()),
+                feed_sequence: Some(vf.bundle.feed_sequence),
+                feed_digest: Some(vf.feed_digest.clone()),
+                source_origin: Some(vf.bundle.source_origin.clone()),
+                upstream_source_verified: vf.bundle.upstream_source_verified,
+                freshness_status: compute_feed_freshness(vf, trusted_epoch_s, max_feed_age_s),
+                total_components: 0,
+                affected_count: 0,
+                fixed_count: 0,
+                not_affected_count: 0,
+                unknown_count: 0,
+                unmatched_count: 0,
+                findings: Vec::new(),
+            },
+        });
+    }
+    let components = extract_verified_capsule_sbom_components(capsule_dir, verified, limits)?;
+    Ok(assess_sbom_against_feed(
+        &components,
+        feed,
+        trusted_epoch_s,
+        max_feed_age_s,
+    ))
+}
+
+fn parse_optional_max_feed_age_s(meta: &BTreeMap<String, String>) -> Result<Option<u64>> {
+    match meta.get("max_feed_age_s") {
+        None => Ok(None),
+        Some(raw) => raw.parse::<u64>().map(Some).map_err(|e| {
+            NsepError::PolicyError(format!(
+                "invalid policy metadata.max_feed_age_s `{raw}`: {e}"
+            ))
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_enclave_policy_and_record_assurance_locked(
+    lock: &EnclaveLockProof<'_>,
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+    identity: Option<&EnclaveInstanceIdentity>,
+    stage: &str,
+    runtime_mode: &str,
+    verified: &VerifiedCapsule,
+    capsule_dir: &Path,
+    host_caps: PolicyHostCapabilityInput,
+    options: &ControlPlaneOptions<'_>,
+    expected_bundle_id: Option<&str>,
+    limits: &ResourceLimits,
+    enforce_decision: bool,
+) -> Result<Option<Phase2dEvaluationReport>> {
+    let Some(id) = identity else {
+        if policy_dir(enclave_dir).exists() {
+            return Err(NsepError::PolicyError(
+                "enclave policy directory exists without initialized enclave identity".to_string(),
+            ));
+        }
+        if options.assurance_signer.is_some() {
+            return Err(NsepError::AssuranceError(
+                "generating signed assurance evidence requires initialized enclave identity"
+                    .to_string(),
+            ));
+        }
+        return Ok(None);
+    };
+
+    let (enforcement_mode, active_policy_opt) =
+        load_enforced_active_policy_locked(lock, enclave_dir, trust_store, id, limits)?;
+    let max_feed_age_s = active_policy_opt
+        .as_ref()
+        .map(|p| parse_optional_max_feed_age_s(&p.bundle.metadata))
+        .transpose()?
+        .flatten();
+    let active_feed =
+        load_active_vulnerability_feed_locked(lock, enclave_dir, trust_store, id, limits)?;
+    let vuln_assessment = assess_verified_capsule_against_feed(
+        capsule_dir,
+        verified,
+        active_feed.as_ref(),
+        options.trusted_epoch_s,
+        max_feed_age_s,
+        limits,
+    )?;
+
+    let Some(active_policy) = active_policy_opt.as_ref() else {
+        if options.assurance_signer.is_some() {
+            return Err(NsepError::AssuranceError(
+                "generating signed EnterpriseAssuranceEvidenceV1 requires an installed active enterprise policy bundle"
+                    .to_string(),
+            ));
+        }
+        return Ok(Some(Phase2dEvaluationReport {
+            enforcement_mode,
+            policy_evaluated: false,
+            policy_result: None,
+            vulnerability_assessment: vuln_assessment,
+            assurance_bundle_path: None,
+            assurance_evidence_digest: None,
+        }));
+    };
+
+    if let Some(req_bundle_id) = expected_bundle_id {
+        if active_policy.bundle.bundle_id != req_bundle_id {
+            return Err(NsepError::PolicyError(format!(
+                "active policy bundle `{}` does not match expected `{req_bundle_id}`",
+                active_policy.bundle.bundle_id
+            )));
+        }
+    }
+
+    let vuln_input = vuln_assessment.to_policy_input();
+    let feed_fresh_ok = active_feed.is_some()
+        && options.trusted_epoch_s.is_some()
+        && vuln_assessment.freshness_status == "verified_fresh";
+    let eval_input = build_policy_evaluation_input(
+        stage,
+        runtime_mode,
+        verified,
+        host_caps.clone(),
+        vuln_input.clone(),
+        options.trusted_epoch_s,
+        feed_fresh_ok,
+    );
+    let result = evaluate_policy_bundle(active_policy, &eval_input, limits)?;
+
+    let mut assurance_bundle_path = None;
+    let mut assurance_evidence_digest = None;
+    if let Some(signer) = options.assurance_signer {
+        if !lock.is_exclusive() {
+            return Err(NsepError::LockError(
+                "recording signed assurance evidence requires exclusive enclave lock".to_string(),
+            ));
+        }
+        let prefix = options
+            .evidence_id_prefix
+            .filter(|s| !s.is_empty())
+            .unwrap_or("oort-ev");
+        let short_dig = &verified.manifest_sha256[..12];
+        let ev_id = format!("{prefix}-{stage}-{short_dig}");
+        let (path, ev_verified) = persist_signed_assurance_evidence_locked(
+            lock,
+            enclave_dir,
+            trust_store,
+            id,
+            signer,
+            &ev_id,
+            stage,
+            runtime_mode,
+            verified,
+            vuln_input,
+            &result,
+            host_caps,
+            PolicyTimeInput {
+                trusted_time_available: options.trusted_epoch_s.is_some(),
+                trusted_epoch_s: options.trusted_epoch_s,
+                freshness_verified: eval_input.time.freshness_verified,
+            },
+            limits,
+            #[cfg(test)]
+            None,
+        )?;
+        assurance_bundle_path = Some(path);
+        assurance_evidence_digest = Some(ev_verified.evidence_digest);
+    }
+
+    if enforce_decision && !result.decision.allows_execution(&result.obligations) {
+        let unmet_obs: Vec<String> = result
+            .obligations
+            .iter()
+            .filter(|o| o.mandatory && !o.satisfied)
+            .map(|o| o.id.clone())
+            .collect();
+        return Err(NsepError::PolicyError(format!(
+            "enterprise policy `{}` v{} (seq {}) rejected `{}` with decision `{}` (reasons: {}; unmet mandatory obligations: {})",
+            result.bundle_id,
+            result.policy_version,
+            result.policy_sequence,
+            stage,
+            result.decision.as_str(),
+            result.reason_codes.join(", "),
+            if unmet_obs.is_empty() {
+                "none".to_string()
+            } else {
+                unmet_obs.join(", ")
+            }
+        )));
+    }
+
+    Ok(Some(Phase2dEvaluationReport {
+        enforcement_mode,
+        policy_evaluated: true,
+        policy_result: Some(result),
+        vulnerability_assessment: vuln_assessment,
+        assurance_bundle_path,
+        assurance_evidence_digest,
+    }))
+}
+
+fn load_enclave_identity_locked_verified(
+    lock: &EnclaveLockProof<'_>,
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+    expected_enclave_id: Option<&str>,
+) -> Result<EnclaveInstanceIdentity> {
+    if let Some(cli_id) = expected_enclave_id {
+        validate_non_empty_identifier("enclave_id", cli_id)?;
+    }
+    match fs::symlink_metadata(enclave_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(NsepError::TrustViolation(format!(
+                "enclave directory `{}` does not exist; initialize enclave identity first",
+                enclave_dir.display()
+            )));
+        }
+        Err(e) => return Err(NsepError::Io(e)),
+        Ok(_) => ensure_dir_nofollow(enclave_dir)?,
+    }
+    let identity_provider =
+        LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir_with_trust_store_locked(
+            lock,
+            enclave_dir,
+            trust_store,
+        )?;
+    let identity = identity_provider.instance_identity()?;
+    if let Some(cli_enclave_id) = expected_enclave_id {
+        if cli_enclave_id != identity.enclave_id {
+            return Err(NsepError::TrustViolation(format!(
+                "CLI --enclave-id `{cli_enclave_id}` cannot override persisted enclave identity `{}`",
+                identity.enclave_id
+            )));
+        }
+    }
+    Ok(identity)
+}
+
+/// Configures the enterprise policy enforcement posture on `enclave_dir` under Level-0
+/// `TrustStore` lock and Level-1 exclusive enclave lock.
+pub fn configure_enclave_policy_mode_at_trust_store_path(
+    enclave_dir: &Path,
+    trust_store_path: &Path,
+    expected_enclave_id: Option<&str>,
+    mode: PolicyEnforcementMode,
+) -> Result<EnclavePolicyConfig> {
+    let limits = ResourceLimits::default();
+    limits.validate()?;
+    let locked_ts = TrustStore::open_locked(trust_store_path)?;
+    ensure_dir_nofollow(enclave_dir)?;
+    let lock = acquire_enclave_lock(enclave_dir, LockMode::Exclusive, default_lock_wait())?;
+    let lock_proof = lock.proof();
+    let identity = load_enclave_identity_locked_verified(
+        &lock_proof,
+        enclave_dir,
+        locked_ts.store(),
+        expected_enclave_id,
+    )?;
+    configure_enclave_policy_mode_locked(&lock_proof, enclave_dir, &identity, mode, &limits)
+}
+
+/// Installs a DSSE-signed enterprise Rego policy bundle into `<enclave_dir>/policy/` atomically
+/// and crash-consistently under Level-0 `TrustStore` lock and Level-1 exclusive enclave lock.
+pub fn install_policy_bundle_at_trust_store_path(
+    bundle_path: &Path,
+    enclave_dir: &Path,
+    trust_store_path: &Path,
+    expected_enclave_id: Option<&str>,
+    enforce_mode: Option<PolicyEnforcementMode>,
+) -> Result<InstalledPolicySummary> {
+    let limits = ResourceLimits::default();
+    limits.validate()?;
+    let locked_ts = TrustStore::open_locked(trust_store_path)?;
+    ensure_dir_nofollow(enclave_dir)?;
+    let lock = acquire_enclave_lock(enclave_dir, LockMode::Exclusive, default_lock_wait())?;
+    let lock_proof = lock.proof();
+    let identity = load_enclave_identity_locked_verified(
+        &lock_proof,
+        enclave_dir,
+        locked_ts.store(),
+        expected_enclave_id,
+    )?;
+    install_policy_bundle_locked(
+        &lock_proof,
+        bundle_path,
+        enclave_dir,
+        locked_ts.store(),
+        &identity,
+        enforce_mode,
+        &limits,
+        #[cfg(test)]
+        None,
+    )
+}
+
+/// Lists installed policy bundles, current policy rollback floor, and enforcement mode on `enclave_dir`.
+pub fn list_installed_policies_at_trust_store_path(
+    enclave_dir: &Path,
+    trust_store_path: &Path,
+    expected_enclave_id: Option<&str>,
+) -> Result<(
+    PolicyEnforcementMode,
+    Option<PolicyRollbackState>,
+    Vec<InstalledPolicySummary>,
+)> {
+    let limits = ResourceLimits::default();
+    limits.validate()?;
+    let locked_ts = TrustStore::open_locked(trust_store_path)?;
+    ensure_dir_nofollow(enclave_dir)?;
+    let lock = acquire_enclave_lock(enclave_dir, LockMode::Shared, default_lock_wait())?;
+    let lock_proof = lock.proof();
+    let identity = load_enclave_identity_locked_verified(
+        &lock_proof,
+        enclave_dir,
+        locked_ts.store(),
+        expected_enclave_id,
+    )?;
+    list_installed_policies_locked(
+        &lock_proof,
+        enclave_dir,
+        locked_ts.store(),
+        &identity,
+        &limits,
+    )
+}
+
+/// Returns the active enforced policy bundle (if installed) and posture on `enclave_dir`.
+pub fn show_active_policy_at_trust_store_path(
+    enclave_dir: &Path,
+    trust_store_path: &Path,
+    expected_enclave_id: Option<&str>,
+) -> Result<(PolicyEnforcementMode, Option<VerifiedPolicyBundle>)> {
+    let limits = ResourceLimits::default();
+    limits.validate()?;
+    let locked_ts = TrustStore::open_locked(trust_store_path)?;
+    ensure_dir_nofollow(enclave_dir)?;
+    let lock = acquire_enclave_lock(enclave_dir, LockMode::Shared, default_lock_wait())?;
+    let lock_proof = lock.proof();
+    let identity = load_enclave_identity_locked_verified(
+        &lock_proof,
+        enclave_dir,
+        locked_ts.store(),
+        expected_enclave_id,
+    )?;
+    load_enforced_active_policy_locked(
+        &lock_proof,
+        enclave_dir,
+        locked_ts.store(),
+        &identity,
+        &limits,
+    )
+}
+
+/// Atomically imports a DSSE-signed offline OSV vulnerability feed into `<enclave_dir>/vuln_feeds/`.
+pub fn import_vulnerability_feed_at_trust_store_path(
+    feed_path: &Path,
+    enclave_dir: &Path,
+    trust_store_path: &Path,
+    expected_enclave_id: Option<&str>,
+) -> Result<InstalledVulnFeedSummary> {
+    let limits = ResourceLimits::default();
+    limits.validate()?;
+    let locked_ts = TrustStore::open_locked(trust_store_path)?;
+    ensure_dir_nofollow(enclave_dir)?;
+    let lock = acquire_enclave_lock(enclave_dir, LockMode::Exclusive, default_lock_wait())?;
+    let lock_proof = lock.proof();
+    let identity = load_enclave_identity_locked_verified(
+        &lock_proof,
+        enclave_dir,
+        locked_ts.store(),
+        expected_enclave_id,
+    )?;
+    import_vulnerability_feed_locked(
+        &lock_proof,
+        feed_path,
+        enclave_dir,
+        locked_ts.store(),
+        &identity,
+        &limits,
+    )
+}
+
+/// Lists archived and active signed offline vulnerability feeds on `enclave_dir`.
+pub fn list_installed_vulnerability_feeds_at_trust_store_path(
+    enclave_dir: &Path,
+    trust_store_path: &Path,
+    expected_enclave_id: Option<&str>,
+) -> Result<(
+    Option<InstalledVulnFeedSummary>,
+    Vec<InstalledVulnFeedSummary>,
+)> {
+    let limits = ResourceLimits::default();
+    limits.validate()?;
+    let locked_ts = TrustStore::open_locked(trust_store_path)?;
+    ensure_dir_nofollow(enclave_dir)?;
+    let lock = acquire_enclave_lock(enclave_dir, LockMode::Shared, default_lock_wait())?;
+    let lock_proof = lock.proof();
+    let identity = load_enclave_identity_locked_verified(
+        &lock_proof,
+        enclave_dir,
+        locked_ts.store(),
+        expected_enclave_id,
+    )?;
+    list_installed_vulnerability_feeds_locked(
+        &lock_proof,
+        enclave_dir,
+        locked_ts.store(),
+        &identity,
+        &limits,
+    )
+}
+
+/// Assesses a capsule's verified SBOM components against either an explicit offline OSV feed or
+/// the enclave's active installed feed.
+pub fn assess_capsule_vulnerabilities_at_trust_store_path(
+    capsule_dir: &Path,
+    enclave_dir: Option<&Path>,
+    explicit_feed_path: Option<&Path>,
+    trust_store_path: &Path,
+    expected_enclave_id: Option<&str>,
+    trusted_epoch_s: Option<u64>,
+    max_feed_age_s: Option<u64>,
+) -> Result<VulnerabilityAssessment> {
+    let limits = ResourceLimits::default();
+    limits.validate()?;
+    let locked_ts = TrustStore::open_locked(trust_store_path)?;
+    ensure_regular_dir_no_symlink(capsule_dir)?;
+
+    let explicit_feed = explicit_feed_path
+        .map(|p| verify_vulnerability_feed_path(p, locked_ts.store(), None, &limits))
+        .transpose()?;
+
+    if let Some(enc_dir) = enclave_dir {
+        ensure_dir_nofollow(enc_dir)?;
+        let lock = acquire_enclave_lock(enc_dir, LockMode::Shared, default_lock_wait())?;
+        let lock_proof = lock.proof();
+        let identity = load_enclave_identity_locked_verified(
+            &lock_proof,
+            enc_dir,
+            locked_ts.store(),
+            expected_enclave_id,
+        )?;
+        let policy = OfflineVerificationPolicy::default();
+        let verified = verify_capsule_with_policy_internal(
+            capsule_dir,
+            locked_ts.store(),
+            Some(&identity),
+            None,
+            &policy,
+            &limits,
+            #[cfg(test)]
+            None,
+        )?;
+        let enclave_feed = if explicit_feed.is_none() {
+            load_active_vulnerability_feed_locked(
+                &lock_proof,
+                enc_dir,
+                locked_ts.store(),
+                &identity,
+                &limits,
+            )?
+        } else {
+            None
+        };
+        let feed_ref = explicit_feed.as_ref().or(enclave_feed.as_ref());
+        assess_verified_capsule_against_feed(
+            capsule_dir,
+            &verified,
+            feed_ref,
+            trusted_epoch_s,
+            max_feed_age_s,
+            &limits,
+        )
+    } else {
+        let verified = verify_capsule_with_policy(
+            capsule_dir,
+            locked_ts.store(),
+            None,
+            None,
+            &OfflineVerificationPolicy::default(),
+            &limits,
+        )?;
+        assess_verified_capsule_against_feed(
+            capsule_dir,
+            &verified,
+            explicit_feed.as_ref(),
+            trusted_epoch_s,
+            max_feed_age_s,
+            &limits,
+        )
+    }
+}
+
+/// Deterministically evaluates a capsule against either `enclave_dir`'s active installed policy or
+/// an explicit DSSE-signed policy bundle, optionally generating signed assurance evidence if
+/// `options.assurance_signer` is supplied.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_capsule_against_enclave_policy_at_trust_store_path(
+    capsule_dir: &Path,
+    enclave_dir: Option<&Path>,
+    explicit_policy_path: Option<&Path>,
+    explicit_feed_path: Option<&Path>,
+    trust_store_path: &Path,
+    expected_enclave_id: Option<&str>,
+    stage: &str,
+    runtime_mode: &str,
+    host_caps: Option<PolicyHostCapabilityInput>,
+    options: &ControlPlaneOptions<'_>,
+) -> Result<Phase2dEvaluationReport> {
+    let limits = ResourceLimits::default();
+    limits.validate()?;
+    let locked_ts = TrustStore::open_locked(trust_store_path)?;
+    ensure_regular_dir_no_symlink(capsule_dir)?;
+    let hc = host_caps.unwrap_or_else(PolicyHostCapabilityInput::not_evaluated);
+
+    if let Some(pol_path) = explicit_policy_path {
+        if options.assurance_signer.is_some() && enclave_dir.is_none() {
+            return Err(NsepError::AssuranceError(
+                "generating durable enclave assurance evidence requires --enclave-dir".to_string(),
+            ));
+        }
+        let pol = verify_policy_bundle_path(pol_path, locked_ts.store(), None, &limits)?;
+        let feed = explicit_feed_path
+            .map(|p| {
+                verify_vulnerability_feed_path(
+                    p,
+                    locked_ts.store(),
+                    Some(&pol.bundle.enterprise_id),
+                    &limits,
+                )
+            })
+            .transpose()?;
+        let verified = verify_capsule_with_policy(
+            capsule_dir,
+            locked_ts.store(),
+            None,
+            options.recipient_provider,
+            &options.policy,
+            &limits,
+        )?;
+        let max_feed_age_s = parse_optional_max_feed_age_s(&pol.bundle.metadata)?;
+        let vuln = assess_verified_capsule_against_feed(
+            capsule_dir,
+            &verified,
+            feed.as_ref(),
+            options.trusted_epoch_s,
+            max_feed_age_s,
+            &limits,
+        )?;
+        let vuln_in = vuln.to_policy_input();
+        let feed_fresh_ok = feed.is_some()
+            && options.trusted_epoch_s.is_some()
+            && vuln.freshness_status == "verified_fresh";
+        let eval_in = build_policy_evaluation_input(
+            stage,
+            runtime_mode,
+            &verified,
+            hc,
+            vuln_in,
+            options.trusted_epoch_s,
+            feed_fresh_ok,
+        );
+        let res = evaluate_policy_bundle(&pol, &eval_in, &limits)?;
+        return Ok(Phase2dEvaluationReport {
+            enforcement_mode: PolicyEnforcementMode::Enforced,
+            policy_evaluated: true,
+            policy_result: Some(res),
+            vulnerability_assessment: vuln,
+            assurance_bundle_path: None,
+            assurance_evidence_digest: None,
+        });
+    }
+
+    let enc_dir = enclave_dir.ok_or_else(|| {
+        NsepError::PolicyError(
+            "policy evaluation requires either --enclave-dir or --policy".to_string(),
+        )
+    })?;
+    ensure_dir_nofollow(enc_dir)?;
+    let lock_mode = if options.assurance_signer.is_some() {
+        LockMode::Exclusive
+    } else {
+        LockMode::Shared
+    };
+    let lock = acquire_enclave_lock(enc_dir, lock_mode, default_lock_wait())?;
+    let lock_proof = lock.proof();
+    let identity = load_enclave_identity_locked_verified(
+        &lock_proof,
+        enc_dir,
+        locked_ts.store(),
+        expected_enclave_id,
+    )?;
+    let verified = verify_capsule_with_policy_internal(
+        capsule_dir,
+        locked_ts.store(),
+        Some(&identity),
+        options.recipient_provider,
+        &options.policy,
+        &limits,
+        #[cfg(test)]
+        None,
+    )?;
+    evaluate_enclave_policy_and_record_assurance_locked(
+        &lock_proof,
+        enc_dir,
+        locked_ts.store(),
+        Some(&identity),
+        stage,
+        runtime_mode,
+        &verified,
+        capsule_dir,
+        hc,
+        options,
+        None,
+        &limits,
+        false,
+    )?
+    .ok_or_else(|| NsepError::PolicyError("no policy evaluation report produced".to_string()))
+}
+
+/// Evaluates `capsule_dir` against the enclave's active policy and vulnerability feed and persists
+/// a signed `EnterpriseAssuranceEvidenceV1` DSSE bundle atomically under `<enclave_dir>/assurance/`.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_signed_assurance_evidence_at_trust_store_path(
+    capsule_dir: &Path,
+    enclave_dir: &Path,
+    trust_store_path: &Path,
+    expected_enclave_id: Option<&str>,
+    stage: &str,
+    runtime_mode: &str,
+    signer: &dyn KeyCustodyProvider,
+    evidence_id_prefix: Option<&str>,
+    trusted_epoch_s: Option<u64>,
+    policy_options: &OfflineVerificationPolicy,
+) -> Result<(PathBuf, VerifiedAssuranceEvidence)> {
+    let limits = ResourceLimits::default();
+    limits.validate()?;
+    let locked_ts = TrustStore::open_locked(trust_store_path)?;
+    ensure_regular_dir_no_symlink(capsule_dir)?;
+    ensure_dir_nofollow(enclave_dir)?;
+    let lock = acquire_enclave_lock(enclave_dir, LockMode::Exclusive, default_lock_wait())?;
+    let lock_proof = lock.proof();
+    let identity = load_enclave_identity_locked_verified(
+        &lock_proof,
+        enclave_dir,
+        locked_ts.store(),
+        expected_enclave_id,
+    )?;
+    let verified = verify_capsule_with_policy_internal(
+        capsule_dir,
+        locked_ts.store(),
+        Some(&identity),
+        None,
+        policy_options,
+        &limits,
+        #[cfg(test)]
+        None,
+    )?;
+    let opts = ControlPlaneOptions {
+        policy: policy_options.clone(),
+        recipient_provider: None,
+        trusted_epoch_s,
+        assurance_signer: Some(signer),
+        evidence_id_prefix,
+    };
+    let rep = evaluate_enclave_policy_and_record_assurance_locked(
+        &lock_proof,
+        enclave_dir,
+        locked_ts.store(),
+        Some(&identity),
+        stage,
+        runtime_mode,
+        &verified,
+        capsule_dir,
+        PolicyHostCapabilityInput::not_evaluated(),
+        &opts,
+        None,
+        &limits,
+        false,
+    )?
+    .ok_or_else(|| {
+        NsepError::AssuranceError("assurance generation produced no report".to_string())
+    })?;
+    let bpath = rep.assurance_bundle_path.ok_or_else(|| {
+        NsepError::AssuranceError("assurance generation produced no bundle path".to_string())
+    })?;
+    let expectations = AssuranceVerifyExpectations {
+        expected_enterprise_id: Some(&identity.enterprise_id),
+        expected_capsule_digest: Some(&verified.capsule_digest),
+        expected_policy_digest: None,
+        expected_vuln_feed_digest: None,
+    };
+    let ev = verify_assurance_evidence_path(&bpath, locked_ts.store(), &expectations, &limits)?;
+    Ok((bpath, ev))
+}
+
+/// Lists and verifies all stored signed Enterprise Assurance Evidence Bundles on `enclave_dir`.
+pub fn list_assurance_evidence_at_trust_store_path(
+    enclave_dir: &Path,
+    trust_store_path: &Path,
+    expected_enclave_id: Option<&str>,
+) -> Result<Vec<(PathBuf, VerifiedAssuranceEvidence)>> {
+    let limits = ResourceLimits::default();
+    limits.validate()?;
+    let locked_ts = TrustStore::open_locked(trust_store_path)?;
+    ensure_dir_nofollow(enclave_dir)?;
+    let lock = acquire_enclave_lock(enclave_dir, LockMode::Shared, default_lock_wait())?;
+    let lock_proof = lock.proof();
+    let identity = load_enclave_identity_locked_verified(
+        &lock_proof,
+        enclave_dir,
+        locked_ts.store(),
+        expected_enclave_id,
+    )?;
+    if lock_proof.is_exclusive() {
+        let _ = reconcile_pending_assurance_locked(
+            &lock_proof,
+            enclave_dir,
+            locked_ts.store(),
+            &identity,
+            &limits,
+        )?;
+    }
+    let adir = assurance_dir(enclave_dir);
+    let mut out = Vec::new();
+    if adir.exists() {
+        check_no_intermediate_user_symlinks(&adir)?;
+        ensure_dir_nofollow(&adir)?;
+        let expectations = AssuranceVerifyExpectations {
+            expected_enterprise_id: Some(&identity.enterprise_id),
+            ..AssuranceVerifyExpectations::default()
+        };
+        let mut entries: Vec<_> =
+            fs::read_dir(&adir)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let p = entry.path();
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if fname.starts_with('.') || fname == "evidence_seq.json" {
+                continue;
+            }
+            if fname.ends_with(".dsse.json") {
+                let ev =
+                    verify_assurance_evidence_path(&p, locked_ts.store(), &expectations, &limits)?;
+                out.push((p, ev));
+            }
+        }
+    }
+    out.sort_by_key(|(_, e)| e.evidence.evaluation_sequence);
+    Ok(out)
+}
+
+/// Verifies and atomically exports a signed Enterprise Assurance Evidence Bundle without
+/// following symlinks or accidentally clobbering existing files unless `overwrite` is `true`.
+pub fn export_assurance_evidence_at_trust_store_path(
+    bundle_path: &Path,
+    out_path: &Path,
+    trust_store_path: &Path,
+    enclave_dir_for_identity: Option<&Path>,
+    overwrite: bool,
+) -> Result<VerifiedAssuranceEvidence> {
+    let limits = ResourceLimits::default();
+    limits.validate()?;
+    let locked_ts = TrustStore::open_locked(trust_store_path)?;
+    if let Some(enc_dir) = enclave_dir_for_identity {
+        ensure_dir_nofollow(enc_dir)?;
+        let lock = acquire_enclave_lock(enc_dir, LockMode::Shared, default_lock_wait())?;
+        let identity =
+            load_enclave_identity_locked_verified(&lock.proof(), enc_dir, locked_ts.store(), None)?;
+        let exp = AssuranceVerifyExpectations {
+            expected_enterprise_id: Some(&identity.enterprise_id),
+            ..AssuranceVerifyExpectations::default()
+        };
+        export_assurance_evidence_file(
+            bundle_path,
+            out_path,
+            locked_ts.store(),
+            &exp,
+            overwrite,
+            &limits,
+        )
+    } else {
+        export_assurance_evidence_file(
+            bundle_path,
+            out_path,
+            locked_ts.store(),
+            &AssuranceVerifyExpectations::default(),
+            overwrite,
+            &limits,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -6098,6 +7340,7 @@ mod oci_adapter_tests {
                 &ControlPlaneOptions {
                     policy: OfflineVerificationPolicy::phase2_strict(false),
                     recipient_provider: None,
+                    ..ControlPlaneOptions::default()
                 },
             )
             .unwrap_err(),
@@ -6115,6 +7358,7 @@ mod oci_adapter_tests {
                 &ControlPlaneOptions {
                     policy: OfflineVerificationPolicy::phase2_strict(true),
                     recipient_provider: Some(&rcpt),
+                    ..ControlPlaneOptions::default()
                 },
             )
             .unwrap_err(),
@@ -6131,6 +7375,7 @@ mod oci_adapter_tests {
             &ControlPlaneOptions {
                 policy: OfflineVerificationPolicy::phase2_strict(false),
                 recipient_provider: Some(&rcpt),
+                ..ControlPlaneOptions::default()
             },
         )
         .unwrap();

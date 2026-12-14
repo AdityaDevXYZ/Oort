@@ -2885,3 +2885,599 @@ fn cli_phase2b_phase2c_sealed_supply_chain_recipient_and_revoke_e2e() {
     let upd_json: serde_json::Value = serde_json::from_slice(&upd_ok.stdout).unwrap();
     assert_eq!(upd_json["deployment"]["release_sequence"], 2);
 }
+
+#[test]
+fn cli_phase_2d_policy_vulnerability_assurance_and_rr009_reimport_e2e() {
+    let pkg = oort_pkg_bin();
+    let cp = oort_cp_bin();
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    let trust_store = root.join("trust-store.json");
+    let enclave = root.join("enclave");
+    let keys = root.join("keys");
+    let v_rel = keys.join("vendor-rel.json");
+    let v_prov = keys.join("vendor-prov.json");
+    let e_app1 = keys.join("ent-app-1.json");
+    let e_app2 = keys.join("ent-app-2.json");
+    let e_rcpt = keys.join("ent-rcpt.json");
+    let e_pol = keys.join("ent-policy.json");
+    let e_vuln = keys.join("ent-vuln.json");
+    let e_ass = keys.join("ent-assurance.json");
+
+    // 1. Keygen across vendor + enterprise Phase 2-D roles + enclave identity init.
+    run_ok(
+        &pkg,
+        &[
+            "keygen",
+            "--key-id",
+            "v-rel-cli",
+            "--vendor-id",
+            "acme-ai",
+            "--role",
+            "release",
+            "--out",
+            v_rel.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &pkg,
+        &[
+            "keygen",
+            "--key-id",
+            "v-prov-cli",
+            "--vendor-id",
+            "acme-ai",
+            "--role",
+            "provenance",
+            "--out",
+            v_prov.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    for (id, role, out) in [
+        ("e-app-1", "approval", &e_app1),
+        ("e-app-2", "approval", &e_app2),
+        ("e-rcpt-1", "recipient", &e_rcpt),
+        ("e-pol-1", "policy", &e_pol),
+        ("e-vuln-1", "vuln-feed", &e_vuln),
+        ("e-ass-1", "assurance", &e_ass),
+    ] {
+        run_ok(
+            &cp,
+            &[
+                "keygen",
+                "--key-id",
+                id,
+                "--enterprise-id",
+                "ent-cli",
+                "--role",
+                role,
+                "--out",
+                out.to_str().unwrap(),
+                "--trust-store",
+                trust_store.to_str().unwrap(),
+            ],
+        );
+    }
+    run_ok(
+        &cp,
+        &[
+            "identity",
+            "init",
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--enterprise-id",
+            "ent-cli",
+            "--enclave-id",
+            "edge-p2d-cli",
+        ],
+    );
+
+    // 2. Pack & import offline OSV vulnerability feed via `oort-cp vulnerability pack|validate|inspect|import|show-active|list`.
+    let osv_records = root.join("osv-records.json");
+    fs::write(
+        &osv_records,
+        serde_json::to_vec_pretty(&serde_json::json!([
+            {
+                "id": "RUSTSEC-2026-0650",
+                "modified": "2026-12-01T00:00:00Z",
+                "severity": [{ "type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H" }],
+                "affected": [{
+                    "package": { "ecosystem": "crates.io", "name": "serde_json" },
+                    "ranges": [{ "type": "SEMVER", "events": [{ "introduced": "0" }, { "fixed": "1.0.157" }] }]
+                }]
+            }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let feed_bundle = root.join("feed-v1.dsse.json");
+    run_ok(
+        &cp,
+        &[
+            "vulnerability",
+            "pack",
+            "--records-json",
+            osv_records.to_str().unwrap(),
+            "--feed-id",
+            "corp-osv",
+            "--sequence",
+            "1",
+            "--enterprise-id",
+            "ent-cli",
+            "--source-origin",
+            "offline-mirror://osv/corp",
+            "--created-epoch-s",
+            "1796800000",
+            "--key",
+            e_vuln.to_str().unwrap(),
+            "--out",
+            feed_bundle.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "vulnerability",
+            "validate",
+            feed_bundle.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--enterprise-id",
+            "ent-cli",
+        ],
+    );
+    let feed_insp = run_ok(
+        &cp,
+        &["vulnerability", "inspect", feed_bundle.to_str().unwrap()],
+    );
+    let feed_insp_json: serde_json::Value = serde_json::from_slice(&feed_insp.stdout).unwrap();
+    assert_eq!(feed_insp_json["upstream_source_verified"], false);
+    run_ok(
+        &cp,
+        &[
+            "vulnerability",
+            "import",
+            feed_bundle.to_str().unwrap(),
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--enclave-id",
+            "edge-p2d-cli",
+        ],
+    );
+    let vuln_list = run_ok(
+        &cp,
+        &[
+            "vulnerability",
+            "list",
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    let vuln_list_json: serde_json::Value = serde_json::from_slice(&vuln_list.stdout).unwrap();
+    assert_eq!(vuln_list_json["archived_count"], 1);
+    assert_eq!(vuln_list_json["active_feed"]["feed_sequence"], 1);
+
+    // 3. Pack, verify, inspect, and install strict Enterprise Rego policy via `oort-cp policy`.
+    let rego_file = root.join("corp.rego");
+    fs::write(
+        &rego_file,
+        r#"package oort.policy.v1
+import rego.v1
+default decision := "deny"
+decision := "permit" if {
+    input.verification.vendor_authenticity_verified
+    input.vulnerabilities.assessed
+    input.vulnerabilities.affected_count == 0
+    input.vulnerabilities.unknown_count == 0
+    input.time.freshness_verified
+}
+deny_reasons contains "vuln_detected" if {
+    input.vulnerabilities.affected_count > 0
+}
+"#,
+    )
+    .unwrap();
+    let policy_bundle = root.join("policy-v1.dsse.json");
+    run_ok(
+        &cp,
+        &[
+            "policy",
+            "pack",
+            "--policy",
+            rego_file.to_str().unwrap(),
+            "--bundle-id",
+            "corp-gate",
+            "--policy-version",
+            "1.0.0",
+            "--sequence",
+            "1",
+            "--enterprise-id",
+            "ent-cli",
+            "--package",
+            "oort.policy.v1",
+            "--required-input",
+            "sbom",
+            "--required-input",
+            "vulnerabilities",
+            "--required-input",
+            "time",
+            "--max-feed-age-s",
+            "86400",
+            "--key",
+            e_pol.to_str().unwrap(),
+            "--out",
+            policy_bundle.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "policy",
+            "validate",
+            policy_bundle.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--enterprise-id",
+            "ent-cli",
+        ],
+    );
+    let pol_insp = run_ok(&cp, &["policy", "inspect", policy_bundle.to_str().unwrap()]);
+    let pol_insp_json: serde_json::Value = serde_json::from_slice(&pol_insp.stdout).unwrap();
+    assert_eq!(pol_insp_json["bundle"]["bundle_id"], "corp-gate");
+    run_ok(
+        &cp,
+        &[
+            "policy",
+            "install",
+            policy_bundle.to_str().unwrap(),
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--enclave-id",
+            "edge-p2d-cli",
+            "--mode",
+            "strict-required",
+        ],
+    );
+
+    // 4. Pack vulnerable capsule vs clean capsule, verify scan/evaluate behavior & non-bypassable policy!
+    let src_dir = root.join("workload-src");
+    fs::create_dir_all(src_dir.join("bin")).unwrap();
+    fs::write(src_dir.join("bin/run.sh"), "#!/bin/sh\necho p2d-cli-ok\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            src_dir.join("bin/run.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+
+    let sbom_vuln = root.join("sbom-vuln.json");
+    fs::write(
+        &sbom_vuln,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.6",
+            "version": 1,
+            "metadata": {
+                "tools": { "components": [{ "type": "application", "name": "vendor-sbom", "version": "1.0" }] },
+                "properties": [{ "name": "oort:sbom_completeness", "value": "vendor_attested" }]
+            },
+            "components": [{
+                "type": "library",
+                "name": "serde_json",
+                "version": "1.0.154",
+                "purl": "pkg:cargo/serde_json@1.0.154"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cap_vuln = root.join("cap-vuln");
+    run_ok(
+        &pkg,
+        &[
+            "pack",
+            "--source",
+            src_dir.to_str().unwrap(),
+            "--out",
+            cap_vuln.to_str().unwrap(),
+            "--app-id",
+            "cli-p2d",
+            "--vendor-id",
+            "acme-ai",
+            "--version",
+            "1.0.0",
+            "--sequence",
+            "1",
+            "--entrypoint",
+            "bin/run.sh",
+            "--key",
+            v_rel.to_str().unwrap(),
+            "--v2",
+            "--seal",
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--recipient-key-id",
+            "e-rcpt-1",
+            "--sbom",
+            sbom_vuln.to_str().unwrap(),
+            "--provenance-key",
+            v_prov.to_str().unwrap(),
+        ],
+    );
+
+    let scan_vuln = run_ok(
+        &cp,
+        &[
+            "vulnerability",
+            "scan",
+            cap_vuln.to_str().unwrap(),
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--trusted-epoch-s",
+            "1796810000",
+        ],
+    );
+    let scan_vuln_json: serde_json::Value = serde_json::from_slice(&scan_vuln.stdout).unwrap();
+    assert_eq!(scan_vuln_json["affected_count"], 1);
+
+    // Import of vulnerable capsule MUST fail with exit code 2 (PolicyError)!
+    let bad_imp = Command::new(&cp)
+        .args([
+            "import",
+            cap_vuln.to_str().unwrap(),
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--trusted-epoch-s",
+            "1796810000",
+            "--assurance-key",
+            e_ass.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_imp.status.code(), Some(2));
+
+    // Clean fixed capsule (`serde_json@1.0.157`): import WITHOUT approvals first, then re-import with
+    // approval #1 and approval #2 (`RR-009`), then deploy with `--assurance-key`!
+    let sbom_ok = root.join("sbom-ok.json");
+    fs::write(
+        &sbom_ok,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.6",
+            "version": 1,
+            "metadata": {
+                "tools": { "components": [{ "type": "application", "name": "vendor-sbom", "version": "1.0" }] },
+                "properties": [{ "name": "oort:sbom_completeness", "value": "vendor_attested" }]
+            },
+            "components": [{
+                "type": "library",
+                "name": "serde_json",
+                "version": "1.0.157",
+                "purl": "pkg:cargo/serde_json@1.0.157"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cap_ok = root.join("cap-ok");
+    run_ok(
+        &pkg,
+        &[
+            "pack",
+            "--source",
+            src_dir.to_str().unwrap(),
+            "--out",
+            cap_ok.to_str().unwrap(),
+            "--app-id",
+            "cli-p2d",
+            "--vendor-id",
+            "acme-ai",
+            "--version",
+            "1.0.1",
+            "--sequence",
+            "1",
+            "--entrypoint",
+            "bin/run.sh",
+            "--key",
+            v_rel.to_str().unwrap(),
+            "--v2",
+            "--seal",
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--recipient-key-id",
+            "e-rcpt-1",
+            "--sbom",
+            sbom_ok.to_str().unwrap(),
+            "--provenance-key",
+            v_prov.to_str().unwrap(),
+        ],
+    );
+
+    let eval_ok = run_ok(
+        &cp,
+        &[
+            "policy",
+            "evaluate",
+            cap_ok.to_str().unwrap(),
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--stage",
+            "import",
+            "--trusted-epoch-s",
+            "1796810000",
+        ],
+    );
+    let eval_ok_json: serde_json::Value = serde_json::from_slice(&eval_ok.stdout).unwrap();
+    assert_eq!(eval_ok_json["policy_result"]["decision"], "permit");
+
+    let imp1 = run_ok(
+        &cp,
+        &[
+            "import",
+            cap_ok.to_str().unwrap(),
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--trusted-epoch-s",
+            "1796810000",
+        ],
+    );
+    let imp1_json: serde_json::Value = serde_json::from_slice(&imp1.stdout).unwrap();
+    let digest = imp1_json["capsule_digest"].as_str().unwrap().to_string();
+    assert_eq!(imp1_json["merged_approvals_count"], 0);
+
+    // Approve externally on transfer bundle (`e-app-1` & `e-app-2`) and re-import (`RR-009` CLI merge)!
+    for key in [&e_app1, &e_app2] {
+        run_ok(
+            &cp,
+            &[
+                "approve",
+                cap_ok.to_str().unwrap(),
+                "--trust-store",
+                trust_store.to_str().unwrap(),
+                "--key",
+                key.to_str().unwrap(),
+                "--enclave-dir",
+                enclave.to_str().unwrap(),
+                "--note",
+                "CLI RR-009 merged approval",
+            ],
+        );
+    }
+    let reimp = run_ok(
+        &cp,
+        &[
+            "import",
+            cap_ok.to_str().unwrap(),
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--trusted-epoch-s",
+            "1796810000",
+        ],
+    );
+    let reimp_json: serde_json::Value = serde_json::from_slice(&reimp.stdout).unwrap();
+    assert_eq!(reimp_json["merged_approvals_count"], 2);
+
+    // Deploy fixed capsule with `--assurance-key` + `--trusted-epoch-s`!
+    let dep = run_ok(
+        &cp,
+        &[
+            "deploy",
+            &digest,
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--enclave-id",
+            "edge-p2d-cli",
+            "--recipient-key",
+            e_rcpt.to_str().unwrap(),
+            "--trusted-epoch-s",
+            "1796810000",
+            "--assurance-key",
+            e_ass.to_str().unwrap(),
+            "--evidence-id-prefix",
+            "cli-dep",
+        ],
+    );
+    let dep_json: serde_json::Value = serde_json::from_slice(&dep.stdout).unwrap();
+    let ev_bundle_path = dep_json["phase2d"]["assurance_bundle_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(dep_json["phase2d"]["policy_result"]["decision"], "permit");
+
+    // `oort-cp assurance verify`, `inspect`, `list`, `export` (with no-clobber/overwrite check)!
+    run_ok(
+        &cp,
+        &[
+            "assurance",
+            "verify",
+            &ev_bundle_path,
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--enterprise-id",
+            "ent-cli",
+            "--capsule-digest",
+            &digest,
+        ],
+    );
+    let ass_list = run_ok(
+        &cp,
+        &[
+            "assurance",
+            "list",
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    let ass_list_json: serde_json::Value = serde_json::from_slice(&ass_list.stdout).unwrap();
+    assert_eq!(ass_list_json["evidence_count"], 2); // 1 denial during bad_imp + 1 permit during dep!
+
+    let exp_out = root.join("exported-evidence.dsse.json");
+    run_ok(
+        &cp,
+        &[
+            "assurance",
+            "export",
+            &ev_bundle_path,
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--out",
+            exp_out.to_str().unwrap(),
+        ],
+    );
+    let exp_clobber = Command::new(&cp)
+        .args([
+            "assurance",
+            "export",
+            &ev_bundle_path,
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--out",
+            exp_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!exp_clobber.status.success());
+    run_ok(
+        &cp,
+        &[
+            "assurance",
+            "export",
+            &ev_bundle_path,
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--out",
+            exp_out.to_str().unwrap(),
+            "--overwrite",
+        ],
+    );
+}

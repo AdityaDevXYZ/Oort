@@ -188,6 +188,25 @@ pub struct ValidatedSbom {
     pub root_name: String,
 }
 
+/// Canonical component/package summary extracted from a validated CycloneDX or SPDX SBOM for
+/// offline vulnerability intelligence matching (never constructed prior to schema validation).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SbomComponentDescriptor {
+    /// Component kind (`"library"`, `"application"`, `"spdx-package"`, etc.).
+    pub component_type: String,
+    /// Declared component or package name.
+    pub name: String,
+    /// Optional declared component version string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Optional Package URL (`pkg:...`) used for ecosystem-aware vulnerability matching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purl: Option<String>,
+    /// Optional SHA-256 hex digest recorded in SBOM hashes/checksums.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
 /// Payload descriptor passed when building an honest [`SbomCompleteness::LocalFileInventory`] SBOM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalInventoryItem {
@@ -379,6 +398,59 @@ pub fn validate_sbom_json_bytes_with_declared(
     }
 
     Ok(validated)
+}
+
+/// Validates bounded SBOM JSON bytes against `expected_ref` and extracts validated component
+/// descriptors (`name`, `version`, `purl`, `sha256`) for downstream offline vulnerability checks.
+pub fn extract_sbom_components(
+    bytes: &[u8],
+    expected_ref: Option<&SbomReference>,
+    limits: &ResourceLimits,
+) -> Result<(ValidatedSbom, Vec<SbomComponentDescriptor>)> {
+    let validated = validate_sbom_json_bytes_with_declared(bytes, expected_ref, None, limits)?;
+    let mut components_out = Vec::new();
+    match validated.format {
+        SbomFormat::CycloneDxJson => {
+            let doc: CycloneDxDoc = serde_json::from_slice(bytes)?;
+            for c in doc.components.unwrap_or_default() {
+                let sha = c.hashes.as_ref().and_then(|hs| {
+                    hs.iter()
+                        .find(|h| h.alg == "SHA-256")
+                        .map(|h| h.content.clone())
+                });
+                components_out.push(SbomComponentDescriptor {
+                    component_type: c.component_type,
+                    name: c.name,
+                    version: c.version,
+                    purl: c.purl,
+                    sha256: sha,
+                });
+            }
+        }
+        SbomFormat::SpdxJson => {
+            let doc: SpdxDoc = serde_json::from_slice(bytes)?;
+            for pkg in doc.packages {
+                let purl = pkg.external_refs.as_ref().and_then(|refs| {
+                    refs.iter()
+                        .find(|r| r.reference_type == "purl")
+                        .map(|r| r.reference_locator.clone())
+                });
+                let sha = pkg.checksums.as_ref().and_then(|cs| {
+                    cs.iter()
+                        .find(|c| c.algorithm == "SHA256")
+                        .map(|c| c.checksum_value.clone())
+                });
+                components_out.push(SbomComponentDescriptor {
+                    component_type: "spdx-package".to_string(),
+                    name: pkg.name,
+                    version: pkg.version_info,
+                    purl,
+                    sha256: sha,
+                });
+            }
+        }
+    }
+    Ok((validated, components_out))
 }
 
 #[derive(Debug, Deserialize)]
@@ -627,6 +699,16 @@ struct SpdxPackage {
     download_location: String,
     #[serde(default)]
     checksums: Option<Vec<SpdxChecksum>>,
+    #[serde(default)]
+    external_refs: Option<Vec<SpdxExternalRef>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SpdxExternalRef {
+    reference_category: String,
+    reference_type: String,
+    reference_locator: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -732,6 +814,30 @@ fn validate_spdx_doc(
                             cs.checksum_value
                         ))
                     })?;
+                }
+            }
+        }
+        if let Some(ext_refs) = &pkg.external_refs {
+            if ext_refs.len() > 32 {
+                return Err(NsepError::SupplyChainError(format!(
+                    "packages[{idx}].externalRefs exceeds maximum (32)"
+                )));
+            }
+            for ext in ext_refs {
+                validate_bounded_text(
+                    "externalRef.referenceCategory",
+                    &ext.reference_category,
+                    64,
+                )?;
+                validate_bounded_text("externalRef.referenceType", &ext.reference_type, 64)?;
+                validate_bounded_text("externalRef.referenceLocator", &ext.reference_locator, 512)?;
+                if ext.reference_type == "purl" {
+                    validate_bounded_uri(
+                        &format!("packages[{idx}].externalRefs[purl]"),
+                        &ext.reference_locator,
+                        512,
+                        &["pkg:"],
+                    )?;
                 }
             }
         }

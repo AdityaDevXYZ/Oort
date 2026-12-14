@@ -92,6 +92,18 @@ pub enum NsepError {
     /// Software supply-chain SBOM or provenance validation failure.
     #[error("supply-chain assurance error: {0}")]
     SupplyChainError(String),
+
+    /// Enterprise offline policy bundle validation, installation, or evaluation failure.
+    #[error("enterprise policy error: {0}")]
+    PolicyError(String),
+
+    /// Offline OSV vulnerability feed or SBOM vulnerability matching error.
+    #[error("vulnerability intelligence error: {0}")]
+    VulnerabilityError(String),
+
+    /// Signed Enterprise Assurance Evidence Bundle error.
+    #[error("assurance evidence error: {0}")]
+    AssuranceError(String),
 }
 
 impl NsepError {
@@ -113,7 +125,10 @@ impl NsepError {
             | Self::InvalidManifest(_)
             | Self::KeyError(_)
             | Self::SealingError(_)
-            | Self::SupplyChainError(_) => 2,
+            | Self::SupplyChainError(_)
+            | Self::PolicyError(_)
+            | Self::VulnerabilityError(_)
+            | Self::AssuranceError(_) => 2,
             Self::CborEncode(_)
             | Self::Json(_)
             | Self::Io(_)

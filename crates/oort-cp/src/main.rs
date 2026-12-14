@@ -2,10 +2,14 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use nsep_core::assurance::{
+    inspect_assurance_evidence_path, verify_assurance_evidence_path, AssuranceVerifyExpectations,
+};
 use nsep_core::capsule::{
     approve_capsule, approve_capsule_for_local_enclave_at_trust_store_path,
     ensure_existing_dir_nofollow, inspect_path_strict,
@@ -13,9 +17,18 @@ use nsep_core::capsule::{
     OfflineVerificationPolicy,
 };
 use nsep_core::control_plane::{
+    assess_capsule_vulnerabilities_at_trust_store_path,
+    configure_enclave_policy_mode_at_trust_store_path,
     deploy_for_local_enclave_with_options_at_trust_store_path,
+    evaluate_capsule_against_enclave_policy_at_trust_store_path,
+    export_assurance_evidence_at_trust_store_path,
+    generate_signed_assurance_evidence_at_trust_store_path,
     import_capsule_to_local_enclave_with_options_at_trust_store_path,
+    import_vulnerability_feed_at_trust_store_path, install_policy_bundle_at_trust_store_path,
+    list_assurance_evidence_at_trust_store_path, list_installed_policies_at_trust_store_path,
+    list_installed_vulnerability_feeds_at_trust_store_path,
     recover_local_enclave_runtime_and_orphans_at_trust_store_path,
+    show_active_policy_at_trust_store_path,
     update_for_local_enclave_with_options_at_trust_store_path, ControlPlaneOptions,
 };
 use nsep_core::error::NsepError;
@@ -29,12 +42,21 @@ use nsep_core::oci_runtime::{
     OciRuntimeAdapterConfig, OciRuntimeKind, OrphanRecoveryDisposition, ProbeConfig,
     RuntimeBinaryConfig,
 };
+use nsep_core::policy::{
+    inspect_policy_bundle_path, pack_policy_bundle_to_path, verify_policy_bundle_path,
+    PackPolicyBundleRequest, PolicyEnforcementMode,
+};
 use nsep_core::providers::{
-    EnclaveIdentityProvider, EnclaveInstanceIdentity, LocalSoftwareEnclaveIdentityProvider,
-    LocalSoftwareKeyProvider, LocalSoftwareRecipientKeyProvider, RecipientKeyProvider,
-    SimulatedWorkloadRuntime, WorkloadRuntime,
+    EnclaveIdentityProvider, EnclaveInstanceIdentity, KeyCustodyProvider,
+    LocalSoftwareEnclaveIdentityProvider, LocalSoftwareKeyProvider,
+    LocalSoftwareRecipientKeyProvider, RecipientKeyProvider, SimulatedWorkloadRuntime,
+    WorkloadRuntime,
 };
 use nsep_core::trust::{KeyRole, TrustDomain, TrustStore};
+use nsep_core::vulnerability::{
+    inspect_vulnerability_feed_path, pack_vulnerability_feed_from_records_file,
+    verify_vulnerability_feed_path, PackVulnFeedRequest,
+};
 use nsep_core::SIMULATED_MARKER;
 
 #[derive(Debug, Parser)]
@@ -74,6 +96,455 @@ enum Commands {
     Runtime(RuntimeCommand),
     /// Manage Enterprise HPKE recipient decryption keys registered in TrustStore (Phase 2-B).
     Recipient(RecipientCommand),
+    /// Offline Enterprise OPA/Rego policy bundle creation, verification, installation, and evaluation (Phase 2-D).
+    Policy(PolicyCommand),
+    /// Offline OSV vulnerability feed management and SBOM intelligence commands (Phase 2-D).
+    Vulnerability(VulnerabilityCommand),
+    /// Signed Enterprise Assurance Evidence Bundle generation, verification, inspection, and export (Phase 2-D).
+    Assurance(AssuranceCommand),
+}
+
+#[derive(Debug, Clone, Args, Default)]
+struct Phase2dExecCliArgs {
+    /// Explicit offline trusted epoch seconds for expiration / feed freshness checks (OS wall clock is never trusted implicitly).
+    #[arg(long)]
+    trusted_epoch_s: Option<u64>,
+    /// Optional `EnterpriseAssurance` private key JSON to emit a durable signed Assurance Evidence Bundle.
+    #[arg(long)]
+    assurance_key: Option<PathBuf>,
+    /// Optional evidence ID prefix when generating signed Assurance Evidence Bundles.
+    #[arg(long)]
+    evidence_id_prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum PolicyModeArg {
+    Disabled,
+    Enforced,
+    StrictRequired,
+}
+
+impl From<PolicyModeArg> for PolicyEnforcementMode {
+    fn from(value: PolicyModeArg) -> Self {
+        match value {
+            PolicyModeArg::Disabled => Self::Disabled,
+            PolicyModeArg::Enforced => Self::Enforced,
+            PolicyModeArg::StrictRequired => Self::StrictRequired,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum PolicyStageArg {
+    Import,
+    Verify,
+    Deploy,
+    Update,
+    Manual,
+}
+
+impl PolicyStageArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Import => "import",
+            Self::Verify => "verify",
+            Self::Deploy => "deploy",
+            Self::Update => "update",
+            Self::Manual => "manual",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum PolicyRuntimeModeArg {
+    None,
+    Simulated,
+    Oci,
+}
+
+impl PolicyRuntimeModeArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Simulated => "simulated",
+            Self::Oci => "oci",
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct PolicyCommand {
+    #[command(subcommand)]
+    action: PolicySubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum PolicySubcommand {
+    /// Compile, validate, and DSSE-sign a Rego v1 policy file into a canonical policy bundle.
+    Pack(PolicyPackArgs),
+    /// Strictly validate and verify a signed policy bundle against a TrustStore.
+    Validate(PolicyVerifyArgs),
+    /// Verify a signed policy bundle against a TrustStore (alias for `validate`).
+    Verify(PolicyVerifyArgs),
+    /// Install a verified signed policy bundle atomically into `<enclave-dir>/policy/`.
+    Install(PolicyInstallArgs),
+    /// Configure enclave policy enforcement mode (`disabled`, `enforced`, `strict-required`).
+    Configure(PolicyConfigureArgs),
+    /// Inspect an offline policy bundle DSSE JSON structure safely without execution.
+    Inspect(InspectArgs),
+    /// List archived policy bundles and monotonic policy rollback floor in `--enclave-dir`.
+    List(PolicyEnclaveArgs),
+    /// Show the active verified policy bundle and enforcement posture on `--enclave-dir`.
+    ShowActive(PolicyEnclaveArgs),
+    /// Deterministically evaluate a verified capsule against enclave or explicit Rego policy.
+    Evaluate(PolicyEvaluateArgs),
+}
+
+#[derive(Debug, Args)]
+struct PolicyPackArgs {
+    /// Path to OPA/Rego v1 `.rego` source file.
+    #[arg(long)]
+    policy: PathBuf,
+    /// Stable bundle identifier.
+    #[arg(long)]
+    bundle_id: String,
+    /// Semantic policy version string (e.g., `1.0.0`).
+    #[arg(long)]
+    policy_version: String,
+    /// Monotonic policy sequence number (`>= 1`).
+    #[arg(long)]
+    sequence: u64,
+    /// Owning enterprise entity identifier matching `EnterprisePolicy` TrustStore entry.
+    #[arg(long)]
+    enterprise_id: String,
+    /// Rego package path (e.g., `oort.policy.v1`).
+    #[arg(long, default_value = "oort.policy.v1")]
+    package: String,
+    /// Required top-level input keys before Rego rules pass (repeatable; e.g., `--required-input sbom`).
+    #[arg(long = "required-input")]
+    required_inputs: Vec<String>,
+    /// Optional policy expiration timestamp (Unix epoch seconds under trusted clock).
+    #[arg(long)]
+    not_after_epoch_s: Option<u64>,
+    /// Optional max allowed OSV feed age in seconds under trusted clock (`metadata.max_feed_age_s`).
+    #[arg(long)]
+    max_feed_age_s: Option<u64>,
+    /// Additional bounded `KEY=VAL` metadata entries (repeatable).
+    #[arg(long = "metadata")]
+    metadata: Vec<String>,
+    /// Path to `EnterprisePolicy` private key JSON.
+    #[arg(long)]
+    key: PathBuf,
+    /// Output DSSE `.json` policy bundle path.
+    #[arg(long)]
+    out: PathBuf,
+    /// Allow atomic replacement if `--out` already exists as a regular non-symlink file.
+    #[arg(long, default_value_t = false)]
+    overwrite: bool,
+}
+
+#[derive(Debug, Args)]
+struct PolicyVerifyArgs {
+    /// Path to signed policy bundle `.dsse.json`.
+    bundle: PathBuf,
+    /// Path to offline TrustStore JSON file.
+    #[arg(long)]
+    trust_store: PathBuf,
+    /// Optional expected enterprise entity identifier.
+    #[arg(long)]
+    enterprise_id: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct PolicyInstallArgs {
+    /// Path to signed policy bundle `.dsse.json`.
+    bundle: PathBuf,
+    /// Enterprise enclave state root directory.
+    #[arg(long)]
+    enclave_dir: PathBuf,
+    /// Path to offline TrustStore JSON file.
+    #[arg(long)]
+    trust_store: PathBuf,
+    /// Optional assertion check matching initialized local enclave identity.
+    #[arg(long)]
+    enclave_id: Option<String>,
+    /// Optional policy posture update after install (`enforced` or `strict-required`).
+    #[arg(long, value_enum)]
+    mode: Option<PolicyModeArg>,
+}
+
+#[derive(Debug, Args)]
+struct PolicyConfigureArgs {
+    /// Enterprise enclave state root directory.
+    #[arg(long)]
+    enclave_dir: PathBuf,
+    /// Path to offline TrustStore JSON file.
+    #[arg(long)]
+    trust_store: PathBuf,
+    /// Optional assertion check matching initialized local enclave identity.
+    #[arg(long)]
+    enclave_id: Option<String>,
+    /// Target enforcement mode (`disabled`, `enforced`, or `strict-required`).
+    #[arg(long, value_enum)]
+    mode: PolicyModeArg,
+}
+
+#[derive(Debug, Args)]
+struct PolicyEnclaveArgs {
+    /// Enterprise enclave state root directory.
+    #[arg(long)]
+    enclave_dir: PathBuf,
+    /// Path to offline TrustStore JSON file.
+    #[arg(long)]
+    trust_store: PathBuf,
+    /// Optional assertion check matching initialized local enclave identity.
+    #[arg(long)]
+    enclave_id: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct PolicyEvaluateArgs {
+    /// Capsule directory to verify and evaluate against policy.
+    capsule: PathBuf,
+    /// Local enclave directory providing active installed policy and vulnerability feed.
+    #[arg(long)]
+    enclave_dir: Option<PathBuf>,
+    /// Explicit signed policy bundle `.dsse.json` (dry-run alternative to enclave active policy).
+    #[arg(long)]
+    policy_bundle: Option<PathBuf>,
+    /// Explicit signed vulnerability feed `.dsse.json` to combine with `--policy-bundle`.
+    #[arg(long)]
+    feed: Option<PathBuf>,
+    /// Path to offline TrustStore JSON file.
+    #[arg(long)]
+    trust_store: PathBuf,
+    /// Optional assertion check matching initialized local enclave identity.
+    #[arg(long)]
+    enclave_id: Option<String>,
+    /// Lifecycle stage reported in `input.stage`.
+    #[arg(long, value_enum, default_value_t = PolicyStageArg::Manual)]
+    stage: PolicyStageArg,
+    /// Runtime posture reported in `input.runtime_mode`.
+    #[arg(long, value_enum, default_value_t = PolicyRuntimeModeArg::None)]
+    runtime_mode: PolicyRuntimeModeArg,
+    #[command(flatten)]
+    verification_policy: PolicyCliArgs,
+    #[command(flatten)]
+    phase2d: Phase2dExecCliArgs,
+}
+
+#[derive(Debug, Args)]
+struct VulnerabilityCommand {
+    #[command(subcommand)]
+    action: VulnerabilitySubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum VulnerabilitySubcommand {
+    /// Pack and DSSE-sign an offline OSV JSON records file as an Enterprise vulnerability feed.
+    Pack(VulnPackArgs),
+    /// Import a verified signed offline OSV feed atomically with anti-rollback enforcement.
+    Import(VulnImportArgs),
+    /// Strictly validate and verify a signed offline vulnerability feed bundle.
+    Validate(VulnVerifyArgs),
+    /// Verify a signed offline vulnerability feed bundle (alias for `validate`).
+    Verify(VulnVerifyArgs),
+    /// Inspect an offline vulnerability feed DSSE JSON safely.
+    Inspect(InspectArgs),
+    /// List archived offline vulnerability feeds in `--enclave-dir`.
+    List(PolicyEnclaveArgs),
+    /// Show the currently active offline vulnerability feed in `--enclave-dir`.
+    ShowActive(PolicyEnclaveArgs),
+    /// Scan a capsule's verified SBOM against an active enclave feed or explicit `--feed`.
+    Scan(VulnScanArgs),
+}
+
+#[derive(Debug, Args)]
+struct VulnPackArgs {
+    /// Path to JSON array file containing bounded OSV `OsvRecord` entries.
+    #[arg(long)]
+    records_json: PathBuf,
+    /// Logical vulnerability feed identifier.
+    #[arg(long)]
+    feed_id: String,
+    /// Monotonic feed release sequence (`>= 1`).
+    #[arg(long)]
+    sequence: u64,
+    /// Owning enterprise entity identifier matching `EnterpriseVulnerabilityFeed` key.
+    #[arg(long)]
+    enterprise_id: String,
+    /// Upstream origin URI or offline mirror descriptor (kept honest and distinct from enterprise signature).
+    #[arg(long)]
+    source_origin: String,
+    /// Assert upstream publisher signatures were independently verified prior to packaging (defaults to false).
+    #[arg(long, default_value_t = false)]
+    upstream_verified: bool,
+    /// Optional upstream publisher verification note.
+    #[arg(long)]
+    source_authenticity_note: Option<String>,
+    /// Optional RFC 3339 timestamp string.
+    #[arg(long)]
+    created_at: Option<String>,
+    /// Optional trusted creation Unix epoch seconds for offline freshness comparison.
+    #[arg(long)]
+    created_epoch_s: Option<u64>,
+    /// Path to `EnterpriseVulnerabilityFeed` private key JSON.
+    #[arg(long)]
+    key: PathBuf,
+    /// Output DSSE `.json` feed path.
+    #[arg(long)]
+    out: PathBuf,
+    /// Allow atomic replacement if `--out` already exists as a regular non-symlink file.
+    #[arg(long, default_value_t = false)]
+    overwrite: bool,
+}
+
+#[derive(Debug, Args)]
+struct VulnImportArgs {
+    /// Path to signed offline OSV feed `.dsse.json`.
+    feed: PathBuf,
+    /// Enterprise enclave state root directory.
+    #[arg(long)]
+    enclave_dir: PathBuf,
+    /// Path to offline TrustStore JSON file.
+    #[arg(long)]
+    trust_store: PathBuf,
+    /// Optional assertion check matching initialized local enclave identity.
+    #[arg(long)]
+    enclave_id: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct VulnVerifyArgs {
+    /// Path to signed offline vulnerability feed `.dsse.json`.
+    feed: PathBuf,
+    /// Path to offline TrustStore JSON file.
+    #[arg(long)]
+    trust_store: PathBuf,
+    /// Optional expected enterprise entity identifier.
+    #[arg(long)]
+    enterprise_id: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct VulnScanArgs {
+    /// Capsule directory to verify and scan via verified `supply_chain/sbom.json`.
+    capsule: PathBuf,
+    /// Local enclave directory whose active feed should be used when `--feed` is omitted.
+    #[arg(long)]
+    enclave_dir: Option<PathBuf>,
+    /// Explicit signed OSV feed `.dsse.json` path.
+    #[arg(long)]
+    feed: Option<PathBuf>,
+    /// Path to offline TrustStore JSON file.
+    #[arg(long)]
+    trust_store: PathBuf,
+    /// Optional assertion check matching initialized local enclave identity.
+    #[arg(long)]
+    enclave_id: Option<String>,
+    /// Explicit offline trusted epoch seconds for freshness comparison (never OS wall clock).
+    #[arg(long)]
+    trusted_epoch_s: Option<u64>,
+    /// Maximum allowed feed age in seconds against `--trusted-epoch-s`.
+    #[arg(long)]
+    max_feed_age_s: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+struct AssuranceCommand {
+    #[command(subcommand)]
+    action: AssuranceSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum AssuranceSubcommand {
+    /// Evaluate a capsule against the enclave's active policy and record signed Enterprise Assurance Evidence.
+    Generate(AssuranceGenerateArgs),
+    /// Strictly verify a signed Enterprise Assurance Evidence Bundle offline against a TrustStore.
+    Verify(AssuranceVerifyArgs),
+    /// Inspect an offline Assurance Evidence DSSE JSON safely without modifying state.
+    Inspect(InspectArgs),
+    /// Verify and atomically export a signed Assurance Evidence Bundle without clobbering existing targets unless `--overwrite`.
+    Export(AssuranceExportArgs),
+    /// List and verify stored Assurance Evidence Bundles inside `--enclave-dir`.
+    List(PolicyEnclaveArgs),
+}
+
+#[derive(Debug, Args)]
+struct AssuranceGenerateArgs {
+    /// Capsule directory to verify and evidence.
+    capsule: PathBuf,
+    /// Enterprise enclave state root directory (must have active policy installed).
+    #[arg(long)]
+    enclave_dir: PathBuf,
+    /// Path to offline TrustStore JSON file.
+    #[arg(long)]
+    trust_store: PathBuf,
+    /// Optional assertion check matching initialized local enclave identity.
+    #[arg(long)]
+    enclave_id: Option<String>,
+    /// Path to `EnterpriseAssurance` private key JSON.
+    #[arg(long)]
+    key: PathBuf,
+    /// Lifecycle stage recorded in the evidence bundle.
+    #[arg(long, value_enum, default_value_t = PolicyStageArg::Manual)]
+    stage: PolicyStageArg,
+    /// Runtime posture recorded in the evidence bundle.
+    #[arg(long, value_enum, default_value_t = PolicyRuntimeModeArg::None)]
+    runtime_mode: PolicyRuntimeModeArg,
+    /// Optional evidence ID prefix.
+    #[arg(long)]
+    evidence_id_prefix: Option<String>,
+    /// Explicit offline trusted epoch seconds (OS wall clock never trusted implicitly).
+    #[arg(long)]
+    trusted_epoch_s: Option<u64>,
+    /// Optional public export destination for the generated signed evidence bundle.
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Allow atomic replacement of `--out` when already a regular non-symlink file.
+    #[arg(long, requires = "out", default_value_t = false)]
+    overwrite: bool,
+    #[command(flatten)]
+    verification_policy: PolicyCliArgs,
+}
+
+#[derive(Debug, Args)]
+struct AssuranceVerifyArgs {
+    /// Path to signed `EnterpriseAssuranceEvidenceV1` `.dsse.json` bundle.
+    evidence: PathBuf,
+    /// Path to offline TrustStore JSON file.
+    #[arg(long)]
+    trust_store: PathBuf,
+    /// Optional expected enterprise entity identifier.
+    #[arg(long)]
+    enterprise_id: Option<String>,
+    /// Optional expected subject `"sha256:<hex>"` capsule digest.
+    #[arg(long)]
+    capsule_digest: Option<String>,
+    /// Optional expected active policy `"sha256:<hex>"` digest.
+    #[arg(long)]
+    policy_digest: Option<String>,
+    /// Optional expected active vulnerability feed `"sha256:<hex>"` digest.
+    #[arg(long)]
+    feed_digest: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct AssuranceExportArgs {
+    /// Source signed `EnterpriseAssuranceEvidenceV1` `.dsse.json` path (inside enclave `assurance/` or exported file).
+    evidence: PathBuf,
+    /// Path to offline TrustStore JSON file.
+    #[arg(long)]
+    trust_store: PathBuf,
+    /// Optional enclave state root to cross-check enterprise identity binding during export.
+    #[arg(long)]
+    enclave_dir: Option<PathBuf>,
+    /// Destination regular file path for safe non-clobbering atomic export.
+    #[arg(long)]
+    out: PathBuf,
+    /// Explicitly allow atomic replacement of existing regular destination file.
+    #[arg(long, default_value_t = false)]
+    overwrite: bool,
 }
 
 #[derive(Debug, Args)]
@@ -297,6 +768,12 @@ enum EnterpriseKeyRoleArg {
     Metering,
     /// Enterprise X25519 HPKE recipient key used to unwrap sealed capsule DEKs.
     Recipient,
+    /// Enterprise offline Rego policy bundle signing key.
+    Policy,
+    /// Enterprise offline Assurance Evidence signing key.
+    Assurance,
+    /// Enterprise offline OSV vulnerability feed signing key.
+    VulnFeed,
 }
 
 #[derive(Debug, Args)]
@@ -443,6 +920,8 @@ struct ImportArgs {
     trust_store: PathBuf,
     #[command(flatten)]
     policy: PolicyCliArgs,
+    #[command(flatten)]
+    phase2d: Phase2dExecCliArgs,
 }
 
 #[derive(Debug, Args)]
@@ -479,6 +958,8 @@ struct DeployArgs {
     oci: OciExecutionCliArgs,
     #[command(flatten)]
     policy: PolicyCliArgs,
+    #[command(flatten)]
+    phase2d: Phase2dExecCliArgs,
 }
 
 #[derive(Debug, Args)]
@@ -580,6 +1061,8 @@ struct UpdateArgs {
     oci: OciExecutionCliArgs,
     #[command(flatten)]
     policy: PolicyCliArgs,
+    #[command(flatten)]
+    phase2d: Phase2dExecCliArgs,
 }
 
 fn main() -> ExitCode {
@@ -601,10 +1084,17 @@ fn exit_code_for(err: &NsepError) -> u8 {
 fn run(cli: Cli) -> nsep_core::error::Result<()> {
     match cli.command {
         Commands::Keygen(args) => match args.role {
-            EnterpriseKeyRoleArg::Approval | EnterpriseKeyRoleArg::Metering => {
+            EnterpriseKeyRoleArg::Approval
+            | EnterpriseKeyRoleArg::Metering
+            | EnterpriseKeyRoleArg::Policy
+            | EnterpriseKeyRoleArg::Assurance
+            | EnterpriseKeyRoleArg::VulnFeed => {
                 let role = match args.role {
                     EnterpriseKeyRoleArg::Approval => KeyRole::EnterpriseApproval,
                     EnterpriseKeyRoleArg::Metering => KeyRole::EnterpriseMetering,
+                    EnterpriseKeyRoleArg::Policy => KeyRole::EnterprisePolicy,
+                    EnterpriseKeyRoleArg::Assurance => KeyRole::EnterpriseAssurance,
+                    EnterpriseKeyRoleArg::VulnFeed => KeyRole::EnterpriseVulnerabilityFeed,
                     EnterpriseKeyRoleArg::Recipient => unreachable!(),
                 };
                 eprintln!(
@@ -826,6 +1316,12 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
                 .as_ref()
                 .map(|p| LocalSoftwareRecipientKeyProvider::load_from_path(p))
                 .transpose()?;
+            let assurance_key = args
+                .phase2d
+                .assurance_key
+                .as_ref()
+                .map(|p| LocalSoftwareKeyProvider::load_from_path(p))
+                .transpose()?;
             let opts = ControlPlaneOptions {
                 policy: args
                     .policy
@@ -833,6 +1329,9 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
                 recipient_provider: recipient_prov
                     .as_ref()
                     .map(|p| p as &dyn RecipientKeyProvider),
+                trusted_epoch_s: args.phase2d.trusted_epoch_s,
+                assurance_signer: assurance_key.as_ref().map(|k| k as &dyn KeyCustodyProvider),
+                evidence_id_prefix: args.phase2d.evidence_id_prefix.as_deref(),
             };
             let summary = import_capsule_to_local_enclave_with_options_at_trust_store_path(
                 &args.capsule,
@@ -893,11 +1392,20 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
                 .as_ref()
                 .map(|p| LocalSoftwareRecipientKeyProvider::load_from_path(p))
                 .transpose()?;
+            let assurance_key = args
+                .phase2d
+                .assurance_key
+                .as_ref()
+                .map(|p| LocalSoftwareKeyProvider::load_from_path(p))
+                .transpose()?;
             let opts = ControlPlaneOptions {
                 policy: args.policy.to_verification_policy(true, false),
                 recipient_provider: recipient_prov
                     .as_ref()
                     .map(|p| p as &dyn RecipientKeyProvider),
+                trusted_epoch_s: args.phase2d.trusted_epoch_s,
+                assurance_signer: assurance_key.as_ref().map(|k| k as &dyn KeyCustodyProvider),
+                evidence_id_prefix: args.phase2d.evidence_id_prefix.as_deref(),
             };
             let summary = deploy_for_local_enclave_with_options_at_trust_store_path(
                 &args.capsule_digest,
@@ -983,11 +1491,20 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
                 .as_ref()
                 .map(|p| LocalSoftwareRecipientKeyProvider::load_from_path(p))
                 .transpose()?;
+            let assurance_key = args
+                .phase2d
+                .assurance_key
+                .as_ref()
+                .map(|p| LocalSoftwareKeyProvider::load_from_path(p))
+                .transpose()?;
             let opts = ControlPlaneOptions {
                 policy: args.policy.to_verification_policy(true, false),
                 recipient_provider: recipient_prov
                     .as_ref()
                     .map(|p| p as &dyn RecipientKeyProvider),
+                trusted_epoch_s: args.phase2d.trusted_epoch_s,
+                assurance_signer: assurance_key.as_ref().map(|k| k as &dyn KeyCustodyProvider),
+                evidence_id_prefix: args.phase2d.evidence_id_prefix.as_deref(),
             };
             let summary = update_for_local_enclave_with_options_at_trust_store_path(
                 &args.capsule,
@@ -1045,6 +1562,459 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
                 Ok(())
             }
         },
+        Commands::Policy(cmd) => run_policy_command(cmd),
+        Commands::Vulnerability(cmd) => run_vulnerability_command(cmd),
+        Commands::Assurance(cmd) => run_assurance_command(cmd),
+    }
+}
+
+fn parse_metadata_kv(entries: &[String]) -> nsep_core::error::Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for entry in entries {
+        let Some((k, v)) = entry.split_once('=') else {
+            return Err(NsepError::PolicyError(format!(
+                "invalid `--metadata` entry `{entry}`: expected `KEY=VAL`"
+            )));
+        };
+        if k.trim().is_empty() {
+            return Err(NsepError::PolicyError(
+                "invalid `--metadata` entry with empty key".to_string(),
+            ));
+        }
+        if out.insert(k.to_string(), v.to_string()).is_some() {
+            return Err(NsepError::PolicyError(format!(
+                "duplicate `--metadata` key `{k}`"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+fn run_policy_command(cmd: PolicyCommand) -> nsep_core::error::Result<()> {
+    let limits = ResourceLimits::default();
+    match cmd.action {
+        PolicySubcommand::Pack(args) => {
+            let key = LocalSoftwareKeyProvider::load_from_path(&args.key)?;
+            let mut metadata = parse_metadata_kv(&args.metadata)?;
+            if let Some(age) = args.max_feed_age_s {
+                metadata.insert("max_feed_age_s".to_string(), age.to_string());
+            }
+            let req = PackPolicyBundleRequest {
+                bundle_id: args.bundle_id,
+                policy_version: args.policy_version,
+                policy_sequence: args.sequence,
+                enterprise_id: args.enterprise_id,
+                package_name: args.package,
+                required_inputs: args.required_inputs,
+                not_after_epoch_s: args.not_after_epoch_s,
+                metadata,
+            };
+            let verified = pack_policy_bundle_to_path(
+                &req,
+                &args.policy,
+                &key,
+                &args.out,
+                args.overwrite,
+                &limits,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "packed": true,
+                    "out": args.out,
+                    "bundle_id": verified.bundle.bundle_id,
+                    "policy_version": verified.bundle.policy_version,
+                    "policy_sequence": verified.bundle.policy_sequence,
+                    "policy_digest": verified.policy_digest,
+                    "enterprise_id": verified.bundle.enterprise_id,
+                    "signer_key_id": verified.signer_key_id,
+                }))?
+            );
+            Ok(())
+        }
+        PolicySubcommand::Validate(args) | PolicySubcommand::Verify(args) => {
+            let locked_ts = TrustStore::open_locked(&args.trust_store)?;
+            let verified = verify_policy_bundle_path(
+                &args.bundle,
+                locked_ts.store(),
+                args.enterprise_id.as_deref(),
+                &limits,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "verified": true,
+                    "bundle_id": verified.bundle.bundle_id,
+                    "policy_version": verified.bundle.policy_version,
+                    "policy_sequence": verified.bundle.policy_sequence,
+                    "policy_digest": verified.policy_digest,
+                    "policy_engine": verified.bundle.policy_engine,
+                    "policy_engine_version": verified.bundle.policy_engine_version,
+                    "enterprise_id": verified.bundle.enterprise_id,
+                    "signer_key_id": verified.signer_key_id,
+                }))?
+            );
+            Ok(())
+        }
+        PolicySubcommand::Inspect(args) => {
+            let val = inspect_policy_bundle_path(&args.path, &limits)?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
+            Ok(())
+        }
+        PolicySubcommand::Install(args) => {
+            let summary = install_policy_bundle_at_trust_store_path(
+                &args.bundle,
+                &args.enclave_dir,
+                &args.trust_store,
+                args.enclave_id.as_deref(),
+                args.mode.map(Into::into),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(())
+        }
+        PolicySubcommand::Configure(args) => {
+            let cfg = configure_enclave_policy_mode_at_trust_store_path(
+                &args.enclave_dir,
+                &args.trust_store,
+                args.enclave_id.as_deref(),
+                args.mode.into(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&cfg)?);
+            Ok(())
+        }
+        PolicySubcommand::List(args) => {
+            let (mode, floor, bundles) = list_installed_policies_at_trust_store_path(
+                &args.enclave_dir,
+                &args.trust_store,
+                args.enclave_id.as_deref(),
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "enforcement_mode": mode,
+                    "policy_floor": floor,
+                    "installed_count": bundles.len(),
+                    "bundles": bundles,
+                }))?
+            );
+            Ok(())
+        }
+        PolicySubcommand::ShowActive(args) => {
+            let (mode, active) = show_active_policy_at_trust_store_path(
+                &args.enclave_dir,
+                &args.trust_store,
+                args.enclave_id.as_deref(),
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "enforcement_mode": mode,
+                    "active_policy": active.map(|v| serde_json::json!({
+                        "bundle_id": v.bundle.bundle_id,
+                        "policy_version": v.bundle.policy_version,
+                        "policy_sequence": v.bundle.policy_sequence,
+                        "policy_digest": v.policy_digest,
+                        "policy_engine": v.bundle.policy_engine,
+                        "policy_engine_version": v.bundle.policy_engine_version,
+                        "enterprise_id": v.bundle.enterprise_id,
+                        "signer_key_id": v.signer_key_id,
+                        "required_inputs": v.bundle.required_inputs,
+                        "not_after_epoch_s": v.bundle.not_after_epoch_s,
+                    })),
+                }))?
+            );
+            Ok(())
+        }
+        PolicySubcommand::Evaluate(args) => {
+            let recipient_prov = args
+                .verification_policy
+                .recipient_key
+                .as_ref()
+                .map(|p| LocalSoftwareRecipientKeyProvider::load_from_path(p))
+                .transpose()?;
+            let assurance_key = args
+                .phase2d
+                .assurance_key
+                .as_ref()
+                .map(|p| LocalSoftwareKeyProvider::load_from_path(p))
+                .transpose()?;
+            let opts = ControlPlaneOptions {
+                policy: args
+                    .verification_policy
+                    .to_verification_policy(false, recipient_prov.is_some()),
+                recipient_provider: recipient_prov
+                    .as_ref()
+                    .map(|p| p as &dyn RecipientKeyProvider),
+                trusted_epoch_s: args.phase2d.trusted_epoch_s,
+                assurance_signer: assurance_key.as_ref().map(|k| k as &dyn KeyCustodyProvider),
+                evidence_id_prefix: args.phase2d.evidence_id_prefix.as_deref(),
+            };
+            let report = evaluate_capsule_against_enclave_policy_at_trust_store_path(
+                &args.capsule,
+                args.enclave_dir.as_deref(),
+                args.policy_bundle.as_deref(),
+                args.feed.as_deref(),
+                &args.trust_store,
+                args.enclave_id.as_deref(),
+                args.stage.as_str(),
+                args.runtime_mode.as_str(),
+                None,
+                &opts,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+    }
+}
+
+fn run_vulnerability_command(cmd: VulnerabilityCommand) -> nsep_core::error::Result<()> {
+    let limits = ResourceLimits::default();
+    match cmd.action {
+        VulnerabilitySubcommand::Pack(args) => {
+            let key = LocalSoftwareKeyProvider::load_from_path(&args.key)?;
+            let req = PackVulnFeedRequest {
+                feed_id: args.feed_id,
+                feed_sequence: args.sequence,
+                enterprise_id: args.enterprise_id,
+                source_origin: args.source_origin,
+                upstream_source_verified: args.upstream_verified,
+                source_authenticity_note: args.source_authenticity_note,
+                created_at_rfc3339: args.created_at,
+                created_epoch_s: args.created_epoch_s,
+            };
+            let verified = pack_vulnerability_feed_from_records_file(
+                &req,
+                &args.records_json,
+                &key,
+                &args.out,
+                args.overwrite,
+                &limits,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "packed": true,
+                    "out": args.out,
+                    "feed_id": verified.bundle.feed_id,
+                    "feed_sequence": verified.bundle.feed_sequence,
+                    "feed_digest": verified.feed_digest,
+                    "enterprise_id": verified.bundle.enterprise_id,
+                    "enterprise_signer_key_id": verified.enterprise_signer_key_id,
+                    "source_origin": verified.bundle.source_origin,
+                    "upstream_source_verified": verified.bundle.upstream_source_verified,
+                    "record_count": verified.bundle.records.len(),
+                }))?
+            );
+            Ok(())
+        }
+        VulnerabilitySubcommand::Import(args) => {
+            let summary = import_vulnerability_feed_at_trust_store_path(
+                &args.feed,
+                &args.enclave_dir,
+                &args.trust_store,
+                args.enclave_id.as_deref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(())
+        }
+        VulnerabilitySubcommand::Validate(args) | VulnerabilitySubcommand::Verify(args) => {
+            let locked_ts = TrustStore::open_locked(&args.trust_store)?;
+            let verified = verify_vulnerability_feed_path(
+                &args.feed,
+                locked_ts.store(),
+                args.enterprise_id.as_deref(),
+                &limits,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "verified": true,
+                    "feed_id": verified.bundle.feed_id,
+                    "feed_sequence": verified.bundle.feed_sequence,
+                    "feed_digest": verified.feed_digest,
+                    "enterprise_id": verified.bundle.enterprise_id,
+                    "enterprise_signer_key_id": verified.enterprise_signer_key_id,
+                    "source_origin": verified.bundle.source_origin,
+                    "upstream_source_verified": verified.bundle.upstream_source_verified,
+                    "record_count": verified.bundle.records.len(),
+                }))?
+            );
+            Ok(())
+        }
+        VulnerabilitySubcommand::Inspect(args) => {
+            let val = inspect_vulnerability_feed_path(&args.path, &limits)?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
+            Ok(())
+        }
+        VulnerabilitySubcommand::List(args) => {
+            let (active, all) = list_installed_vulnerability_feeds_at_trust_store_path(
+                &args.enclave_dir,
+                &args.trust_store,
+                args.enclave_id.as_deref(),
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "active_feed": active,
+                    "archived_count": all.len(),
+                    "feeds": all,
+                }))?
+            );
+            Ok(())
+        }
+        VulnerabilitySubcommand::ShowActive(args) => {
+            let (active, _) = list_installed_vulnerability_feeds_at_trust_store_path(
+                &args.enclave_dir,
+                &args.trust_store,
+                args.enclave_id.as_deref(),
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "active_feed": active,
+                }))?
+            );
+            Ok(())
+        }
+        VulnerabilitySubcommand::Scan(args) => {
+            let report = assess_capsule_vulnerabilities_at_trust_store_path(
+                &args.capsule,
+                args.enclave_dir.as_deref(),
+                args.feed.as_deref(),
+                &args.trust_store,
+                args.enclave_id.as_deref(),
+                args.trusted_epoch_s,
+                args.max_feed_age_s,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+    }
+}
+
+fn run_assurance_command(cmd: AssuranceCommand) -> nsep_core::error::Result<()> {
+    let limits = ResourceLimits::default();
+    match cmd.action {
+        AssuranceSubcommand::Generate(args) => {
+            let key = LocalSoftwareKeyProvider::load_from_path(&args.key)?;
+            let policy_opts = args
+                .verification_policy
+                .to_verification_policy(false, false);
+            let (bundle_path, verified) = generate_signed_assurance_evidence_at_trust_store_path(
+                &args.capsule,
+                &args.enclave_dir,
+                &args.trust_store,
+                args.enclave_id.as_deref(),
+                args.stage.as_str(),
+                args.runtime_mode.as_str(),
+                &key,
+                args.evidence_id_prefix.as_deref(),
+                args.trusted_epoch_s,
+                &policy_opts,
+            )?;
+            if let Some(out_path) = &args.out {
+                let _exported = export_assurance_evidence_at_trust_store_path(
+                    &bundle_path,
+                    out_path,
+                    &args.trust_store,
+                    Some(&args.enclave_dir),
+                    args.overwrite,
+                )?;
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "generated": true,
+                    "bundle_path": bundle_path,
+                    "exported_path": args.out,
+                    "evidence_digest": verified.evidence_digest,
+                    "signer_key_id": verified.signer_key_id,
+                    "evidence": verified.evidence,
+                }))?
+            );
+            Ok(())
+        }
+        AssuranceSubcommand::Verify(args) => {
+            let locked_ts = TrustStore::open_locked(&args.trust_store)?;
+            let expectations = AssuranceVerifyExpectations {
+                expected_enterprise_id: args.enterprise_id.as_deref(),
+                expected_capsule_digest: args.capsule_digest.as_deref(),
+                expected_policy_digest: args.policy_digest.as_deref(),
+                expected_vuln_feed_digest: args.feed_digest.as_deref(),
+            };
+            let verified = verify_assurance_evidence_path(
+                &args.evidence,
+                locked_ts.store(),
+                &expectations,
+                &limits,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "verified": true,
+                    "evidence_digest": verified.evidence_digest,
+                    "signer_key_id": verified.signer_key_id,
+                    "evidence": verified.evidence,
+                }))?
+            );
+            Ok(())
+        }
+        AssuranceSubcommand::Inspect(args) => {
+            let val = inspect_assurance_evidence_path(&args.path, &limits)?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
+            Ok(())
+        }
+        AssuranceSubcommand::Export(args) => {
+            let verified = export_assurance_evidence_at_trust_store_path(
+                &args.evidence,
+                &args.out,
+                &args.trust_store,
+                args.enclave_dir.as_deref(),
+                args.overwrite,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "exported": true,
+                    "out": args.out,
+                    "evidence_digest": verified.evidence_digest,
+                    "signer_key_id": verified.signer_key_id,
+                    "evaluation_sequence": verified.evidence.evaluation_sequence,
+                    "decision": verified.evidence.decision,
+                }))?
+            );
+            Ok(())
+        }
+        AssuranceSubcommand::List(args) => {
+            let items = list_assurance_evidence_at_trust_store_path(
+                &args.enclave_dir,
+                &args.trust_store,
+                args.enclave_id.as_deref(),
+            )?;
+            let mapped: Vec<serde_json::Value> = items
+                .into_iter()
+                .map(|(path, ev)| {
+                    serde_json::json!({
+                        "path": path,
+                        "evidence_digest": ev.evidence_digest,
+                        "signer_key_id": ev.signer_key_id,
+                        "evidence_id": ev.evidence.evidence_id,
+                        "evaluation_sequence": ev.evidence.evaluation_sequence,
+                        "stage": ev.evidence.stage,
+                        "decision": ev.evidence.decision,
+                        "capsule_digest": ev.evidence.capsule_digest,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "evidence_count": mapped.len(),
+                    "bundles": mapped,
+                }))?
+            );
+            Ok(())
+        }
     }
 }
 

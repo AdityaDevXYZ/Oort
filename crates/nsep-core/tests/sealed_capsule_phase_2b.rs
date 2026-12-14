@@ -202,6 +202,7 @@ fn sealed_capsule_multi_recipient_confidentiality_deploy_update_and_rollback_e2e
                 ..OfflineVerificationPolicy::default()
             },
             recipient_provider: Some(&keys.ent_a_rcpt_1),
+            ..ControlPlaneOptions::default()
         },
     )
     .unwrap();
@@ -247,6 +248,7 @@ fn sealed_capsule_multi_recipient_confidentiality_deploy_update_and_rollback_e2e
                 ..OfflineVerificationPolicy::default()
             },
             recipient_provider: Some(&keys.ent_b_rcpt),
+            ..ControlPlaneOptions::default()
         },
     )
     .unwrap_err();
@@ -265,6 +267,7 @@ fn sealed_capsule_multi_recipient_confidentiality_deploy_update_and_rollback_e2e
                 ..OfflineVerificationPolicy::default()
             },
             recipient_provider: Some(&keys.ent_a_rcpt_2),
+            ..ControlPlaneOptions::default()
         },
     )
     .unwrap_err();
@@ -283,6 +286,7 @@ fn sealed_capsule_multi_recipient_confidentiality_deploy_update_and_rollback_e2e
                 ..OfflineVerificationPolicy::default()
             },
             recipient_provider: Some(&keys.ent_a_rcpt_1),
+            ..ControlPlaneOptions::default()
         },
     )
     .unwrap();
@@ -335,6 +339,7 @@ fn sealed_capsule_multi_recipient_confidentiality_deploy_update_and_rollback_e2e
                 ..OfflineVerificationPolicy::default()
             },
             recipient_provider: Some(&keys.ent_b_rcpt),
+            ..ControlPlaneOptions::default()
         },
     )
     .unwrap();
@@ -390,6 +395,7 @@ fn sealed_capsule_multi_recipient_confidentiality_deploy_update_and_rollback_e2e
                 ..OfflineVerificationPolicy::default()
             },
             recipient_provider: Some(&keys.ent_a_rcpt_2),
+            ..ControlPlaneOptions::default()
         },
     )
     .unwrap();
@@ -409,6 +415,7 @@ fn sealed_capsule_multi_recipient_confidentiality_deploy_update_and_rollback_e2e
                 ..OfflineVerificationPolicy::default()
             },
             recipient_provider: Some(&keys.ent_a_rcpt_1),
+            ..ControlPlaneOptions::default()
         },
     )
     .unwrap_err();

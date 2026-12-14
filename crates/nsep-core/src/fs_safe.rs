@@ -812,6 +812,10 @@ pub(crate) enum BoundedReadKind {
     ImportedCapsuleRecord,
     EnclaveIdentity,
     SbomJson,
+    PolicyBundle,
+    VulnerabilityFeed,
+    AssuranceEvidence,
+    EnclaveConfig,
 }
 
 fn wrap_bounded_read_error(kind: BoundedReadKind, msg: String) -> NsepError {
@@ -832,6 +836,11 @@ fn wrap_bounded_read_error(kind: BoundedReadKind, msg: String) -> NsepError {
         }
         BoundedReadKind::ImportedCapsuleRecord => NsepError::IntegrityFailure(msg),
         BoundedReadKind::SbomJson => NsepError::SupplyChainError(msg),
+        BoundedReadKind::PolicyBundle | BoundedReadKind::EnclaveConfig => {
+            NsepError::PolicyError(msg)
+        }
+        BoundedReadKind::VulnerabilityFeed => NsepError::VulnerabilityError(msg),
+        BoundedReadKind::AssuranceEvidence => NsepError::AssuranceError(msg),
     }
 }
 
@@ -851,6 +860,10 @@ fn bounded_oversized_error(kind: BoundedReadKind, path_desc: &str, max_bytes: us
         BoundedReadKind::ImportedCapsuleRecord => "imported capsule inventory record",
         BoundedReadKind::EnclaveIdentity => "enclave instance identity record",
         BoundedReadKind::SbomJson => "supply-chain SBOM JSON",
+        BoundedReadKind::PolicyBundle => "enterprise policy bundle",
+        BoundedReadKind::VulnerabilityFeed => "offline vulnerability feed",
+        BoundedReadKind::AssuranceEvidence => "enterprise assurance evidence bundle",
+        BoundedReadKind::EnclaveConfig => "enclave policy configuration",
     };
     let msg = format!("{label} `{path_desc}` exceeds maximum allowed size ({max_bytes} bytes)");
     wrap_bounded_read_error(kind, msg)

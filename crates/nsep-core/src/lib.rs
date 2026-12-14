@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod assurance;
 pub mod capsule;
 pub mod cbor;
 pub mod control_plane;
@@ -18,11 +19,13 @@ pub mod lock;
 pub mod manifest;
 pub mod metering;
 pub mod oci_runtime;
+pub mod policy;
 pub mod providers;
 pub mod sealing;
 pub mod signing;
 pub mod supply_chain;
 pub mod trust;
+pub mod vulnerability;
 
 /// Protocol version identifier for NSEP Phase 1 MVP (`nsep/v0.1`).
 pub const NSEP_PROTOCOL_VERSION: &str = "nsep/v0.1";

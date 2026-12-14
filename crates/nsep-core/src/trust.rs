@@ -70,6 +70,12 @@ pub enum KeyRole {
     EnterpriseApproval,
     /// Signs offline usage receipts (`Enterprise` domain only).
     EnterpriseMetering,
+    /// Authorizes offline enterprise OPA/Rego policy bundles (`Enterprise` domain only).
+    EnterprisePolicy,
+    /// Authenticates offline enterprise-curated vulnerability feeds (`Enterprise` domain only).
+    EnterpriseVulnerabilityFeed,
+    /// Signs offline Enterprise Assurance Evidence Bundles (`Enterprise` domain only).
+    EnterpriseAssurance,
     /// Identifies NECTRRA protocol schemas/reference artifacts (`Nectrra` domain only).
     NectrraProtocol,
 }
@@ -79,7 +85,11 @@ impl KeyRole {
     pub fn required_domain(self) -> TrustDomain {
         match self {
             Self::VendorRelease | Self::VendorProvenance => TrustDomain::Vendor,
-            Self::EnterpriseApproval | Self::EnterpriseMetering => TrustDomain::Enterprise,
+            Self::EnterpriseApproval
+            | Self::EnterpriseMetering
+            | Self::EnterprisePolicy
+            | Self::EnterpriseVulnerabilityFeed
+            | Self::EnterpriseAssurance => TrustDomain::Enterprise,
             Self::NectrraProtocol => TrustDomain::Nectrra,
         }
     }

@@ -352,6 +352,22 @@ pub fn inspect_dsse_envelope_strict(envelope: &Envelope) -> Result<serde_json::V
             }
             Ok(serde_json::to_value(stmt)?)
         }
+        crate::policy::POLICY_BUNDLE_DSSE_PAYLOAD_TYPE => {
+            let bundle = from_canonical_cbor::<crate::policy::PolicyBundleV1>(&raw)?;
+            bundle.validate_and_compile(&crate::limits::ResourceLimits::default())?;
+            Ok(serde_json::to_value(bundle)?)
+        }
+        crate::vulnerability::VULN_FEED_DSSE_PAYLOAD_TYPE => {
+            let feed =
+                from_canonical_cbor::<crate::vulnerability::VulnerabilityFeedBundleV1>(&raw)?;
+            feed.validate(&crate::limits::ResourceLimits::default())?;
+            Ok(serde_json::to_value(feed)?)
+        }
+        crate::assurance::ASSURANCE_EVIDENCE_DSSE_PAYLOAD_TYPE => {
+            let ev = from_canonical_cbor::<crate::assurance::EnterpriseAssuranceEvidenceV1>(&raw)?;
+            ev.validate()?;
+            Ok(serde_json::to_value(ev)?)
+        }
         other => Err(NsepError::UnexpectedPayloadType {
             expected: "known NSEP DSSE payloadType",
             found: other.to_string(),

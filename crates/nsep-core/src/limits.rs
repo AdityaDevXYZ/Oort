@@ -70,6 +70,27 @@ pub const MAX_SEALED_RECIPIENTS: usize = 128;
 /// Maximum serialized local software recipient key file size (`64 KiB`).
 pub const MAX_RECIPIENT_KEY_FILE_BYTES: usize = 64 * 1024;
 
+/// Maximum serialized signed enterprise policy bundle DSSE JSON file size (`2 MiB`).
+pub const MAX_POLICY_BUNDLE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum Rego policy module source byte length inside a single policy bundle (`512 KiB`).
+pub const MAX_POLICY_SOURCE_BYTES: usize = 512 * 1024;
+
+/// Maximum deterministic Rego evaluation work-unit tick budget per policy evaluation.
+pub const MAX_POLICY_EXECUTION_WORK_UNITS: u64 = 10_000;
+
+/// Maximum canonical JSON input size passed into policy evaluation (`4 MiB`).
+pub const MAX_POLICY_EVAL_INPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum serialized offline OSV vulnerability feed DSSE JSON file size (`8 MiB`).
+pub const MAX_VULN_FEED_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum OSV vulnerability records allowed per feed bundle (`16_384`).
+pub const MAX_VULN_FEED_RECORDS: usize = 16_384;
+
+/// Maximum serialized Enterprise Assurance Evidence Bundle DSSE JSON file size (`4 MiB`).
+pub const MAX_ASSURANCE_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Configurable protocol resource limits initialized with OORT Phase 1 defaults.
 ///
 /// Production and default APIs use [`ResourceLimits::default`]; explicit callers and tests can
@@ -116,6 +137,20 @@ pub struct ResourceLimits {
     pub max_sbom_components: usize,
     /// Maximum number of wrapped recipient DEK envelopes in a sealed capsule.
     pub max_sealed_recipients: usize,
+    /// Maximum signed enterprise policy bundle DSSE JSON byte length.
+    pub max_policy_bundle_bytes: usize,
+    /// Maximum Rego policy source length in bytes.
+    pub max_policy_source_bytes: usize,
+    /// Deterministic work-unit tick budget for policy evaluation.
+    pub max_policy_execution_work_units: u64,
+    /// Maximum canonical policy input JSON byte length.
+    pub max_policy_eval_input_bytes: usize,
+    /// Maximum offline vulnerability feed DSSE JSON byte length.
+    pub max_vuln_feed_bytes: usize,
+    /// Maximum OSV vulnerability record count per feed bundle.
+    pub max_vuln_feed_records: usize,
+    /// Maximum Enterprise Assurance Evidence Bundle DSSE JSON byte length.
+    pub max_assurance_bundle_bytes: usize,
 }
 
 impl Default for ResourceLimits {
@@ -141,6 +176,13 @@ impl Default for ResourceLimits {
             max_sbom_bytes: MAX_SBOM_BYTES,
             max_sbom_components: MAX_SBOM_COMPONENTS,
             max_sealed_recipients: MAX_SEALED_RECIPIENTS,
+            max_policy_bundle_bytes: MAX_POLICY_BUNDLE_BYTES,
+            max_policy_source_bytes: MAX_POLICY_SOURCE_BYTES,
+            max_policy_execution_work_units: MAX_POLICY_EXECUTION_WORK_UNITS,
+            max_policy_eval_input_bytes: MAX_POLICY_EVAL_INPUT_BYTES,
+            max_vuln_feed_bytes: MAX_VULN_FEED_BYTES,
+            max_vuln_feed_records: MAX_VULN_FEED_RECORDS,
+            max_assurance_bundle_bytes: MAX_ASSURANCE_BUNDLE_BYTES,
         }
     }
 }
@@ -168,6 +210,19 @@ impl ResourceLimits {
         if self.max_sealed_recipients == 0 {
             return Err(NsepError::InvalidManifest(
                 "max_sealed_recipients must be >= 1".to_string(),
+            ));
+        }
+        if self.max_policy_bundle_bytes == 0
+            || self.max_policy_source_bytes == 0
+            || self.max_policy_execution_work_units == 0
+            || self.max_policy_eval_input_bytes == 0
+            || self.max_vuln_feed_bytes == 0
+            || self.max_vuln_feed_records == 0
+            || self.max_assurance_bundle_bytes == 0
+        {
+            return Err(NsepError::InvalidManifest(
+                "Phase 2-D policy/vulnerability/assurance resource limits must all be >= 1"
+                    .to_string(),
             ));
         }
         Ok(())
