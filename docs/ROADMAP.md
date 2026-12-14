@@ -1,8 +1,8 @@
 # OORT Engineering Roadmap
 
 **Product:** OORT (by NECTRRA)  
-**Protocol:** Nectrra Sealed Execution Protocol (`NSEP v0.1`)  
-**Current Phase:** Phase 1 Unix Prototype Conditionally Approved (`COND-005` Resolved) — **Phase 2-A Decision:** `PHASE 2-A IMPLEMENTATION COMPLETE — LINUX QUALIFICATION BLOCKED` (`P2A-M1`..`M4`, `M6` Complete; `P2A-M5`/`M7` Awaiting Dedicated Rootless Linux VM)
+**Protocol:** Nectrra Sealed Execution Protocol (`NSEP v0.1` + `NSEP v0.2`)  
+**Current Phase:** Phase 1 Unix Prototype Conditionally Approved (`COND-005` Resolved) | **Phase 2-A:** `PHASE 2-A IMPLEMENTATION COMPLETE — LINUX QUALIFICATION BLOCKED` (`P2A-M1`..`M4`, `M6` Complete; `P2A-M5`/`M7` Awaiting Dedicated Rootless Linux VM) | **Phase 2-B & Phase 2-C:** Implemented & Tier 1/2 Verified (`nsep/v0.2` HPKE + `StreamBE32` Sealing, SBOM & SLSA Provenance; [`PHASE_2_B_C_EXIT_CRITERIA.md`](SECURITY_ASSURANCE/PHASE_2_B_C_EXIT_CRITERIA.md))
 
 ---
 
@@ -35,12 +35,13 @@ flowchart LR
 
 ---
 
-## Phase 2: Real Container Runtime, AEAD Sealing & Compliance Engine (`v0.2`) *(In Architecture Design / Next Implementation)*
+## Phase 2: Real Container Runtime, AEAD Sealing & Compliance Engine (`v0.2`) *(Phase 2-A/B/C Code Complete; Phase 2-A Tier 3 Qual & Phase 2-D Pending)*
 - **Objective:** Replace the local demo runner with rootless OCI workload isolation (`Phase 2-A`), add AEAD payload layer encryption/DEK wrapping (`Phase 2-B`), integrate SBOM/provenance (`Phase 2-C`), and enforce Policy-as-Code (`Phase 2-D`).
 - **Key Workstreams:**
   - **Phase 2-A (OCI Runtime Adapter — `P2A-M1`..`M4`, `M6` Complete; `P2A-M5`/`M7` Blocked on Linux Host):** Direct rootless OCI execution via `crun` (primary) / `runc` (compatible) per [ADR 0003](ADR/0003-oci-runtime-integration.md) and [`docs/PHASE_2/OCI_RUNTIME_ARCHITECTURE.md`](PHASE_2/OCI_RUNTIME_ARCHITECTURE.md). Implemented `HostCapabilityProbe`, `RuntimeBinaryVerifier`, `nsep-exec-req/v3`, `RootfsAssembler`, `OciBundleBuilder`, `OciEngineDriver`, `PreStartVerifier`, `PendingExecutionTx` orphan reaper, `OciRuntimeAdapter`, and `oort-cp deploy/update --runtime oci` + `runtime cleanup [--reconcile]`. Tier 1/2 unit, mocked subreaper, and CLI tests pass; normal CI emits `STATIC CI PASSED — OCI TIER 3 QUALIFICATION NOT YET ESTABLISHED`, and Tier 3 (`T-OCI-01`..`T-OCI-16` via [`.github/workflows/oci-linux-qualification.yml`](../.github/workflows/oci-linux-qualification.yml)) awaits a dedicated rootless Linux VM per [`ROOTLESS_LINUX_QUALIFICATION_ENVIRONMENT.md`](PHASE_2/ROOTLESS_LINUX_QUALIFICATION_ENVIRONMENT.md).
-  - **Phase 2-B (AEAD Sealing):** Streaming AEAD layer encryption (`AES-256-GCM` / `ChaCha20-Poly1305`) and policy-gated DEK wrapping (`RR-011`).
-  - **Phase 2-C / 2-D (Supply Chain & Compliance Engine):** SPDX 2.3/3.0 / CycloneDX SBOM & in-toto SLSA provenance verification, Policy-as-Code Compliance Engine (OPA/Cedar), re-import approval merging (`RR-009`), multi-target `cargo vendor`, and direct `cbor4ii` evaluation (`RR-010`).
+  - **Phase 2-B (Sealed Capsule Distribution — *Implemented & Tier 1/2 Verified*):** [`ADR 0004`](ADR/0004-phase2b-sealed-capsule-cryptography.md), [`SEALED_CAPSULE_SPEC.md`](PHASE_2/SEALED_CAPSULE_SPEC.md), [`KEY_LIFECYCLE.md`](PHASE_2/KEY_LIFECYCLE.md). Added `nsep/v0.2` sealed bundles (`sealed/sha256/<ct_hex>` via `XChaCha20Poly1305` `StreamBE32` + `HKDF-SHA256`), RFC 9180 HPKE multi-recipient DEK wrapping (`X25519`), `TrustStore v0.2` recipient registry + fail-closed revocation (`oort-cp keygen --role recipient`, `recipient list|revoke`), `LocalSoftwareRecipientKeyProvider` (`SIMULATED - NOT FOR PRODUCTION`), deferred unwrap into `0o700` staging/`rootfs/`, and full `OciRuntimeAdapter` sealed rootfs support.
+  - **Phase 2-C (Offline Software Supply-Chain Assurance — *Implemented & Tier 1/2 Verified*):** [`ADR 0005`](ADR/0005-phase2c-supply-chain-assurance.md), [`SBOM_AND_PROVENANCE.md`](PHASE_2/SBOM_AND_PROVENANCE.md), [`OFFLINE_DEPLOYMENT_AND_VERIFICATION.md`](PHASE_2/OFFLINE_DEPLOYMENT_AND_VERIFICATION.md). Added strictly bounded pure-Rust CycloneDX `1.5`/`1.6` & SPDX `2.3` JSON validation, honest `SbomCompleteness` tracking (`LocalFileInventory` never promoted to `VendorAttested`), DSSE-signed in-toto v1 / SLSA Provenance v1 verification (`VendorProvenance` role separation, complete subject coverage, `reproducibility_verified: false`), and structured `OfflineVerificationReport`.
+  - **Phase 2-D (Policy-as-Code Compliance Engine & Deferred Hardening — *Next*):** Generalized OPA/Cedar policy engine & assurance evidence bundles, offline CVE feed matching, re-import approval merging (`RR-009`), multi-target `cargo vendor`, and direct `cbor4ii` evaluation (`RR-010`).
 - **Exit Gate:** Unmodified containerized AI inference demo runs in network-isolated OCI runtime under NSEP dual-authority and produces signed assurance bundles.
 
 ---

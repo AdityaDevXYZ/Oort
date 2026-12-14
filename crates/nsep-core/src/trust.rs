@@ -25,6 +25,7 @@ use dsse::Ed25519Verifier;
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::cbor::sha256_prefixed;
 use crate::error::{NsepError, Result};
 use crate::fs_safe::{
     prepare_output_parent_nofollow, read_bounded_regular_file_nofollow,
@@ -37,9 +38,13 @@ use crate::lock::{
     trust_store_lock_path, TrustStoreLockGuard,
 };
 use crate::manifest::validate_non_empty_identifier;
+use crate::sealing::{validate_x25519_public_key_bytes, RECIPIENT_ALGORITHM_HPKE_X25519_CHACHA};
 
-/// Expected format version string for serialized `TrustStore` files.
+/// Expected format version string for Phase 1 `TrustStore` files (`"oort-trust-store/v0.1"`).
 pub const TRUST_STORE_FORMAT_VERSION: &str = "oort-trust-store/v0.1";
+
+/// Extended `TrustStore` format version supporting enterprise recipient HPKE public keys (`v0.2`).
+pub const TRUST_STORE_FORMAT_VERSION_V0_2: &str = "oort-trust-store/v0.2";
 
 /// Independent trust domains defined by OORT/NSEP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -59,6 +64,8 @@ pub enum TrustDomain {
 pub enum KeyRole {
     /// Authorizes vendor capsule manifests (`Vendor` domain only).
     VendorRelease,
+    /// Signs vendor SLSA/in-toto supply-chain provenance attestations (`Vendor` domain only).
+    VendorProvenance,
     /// Authorizes enterprise enclave deployment approvals (`Enterprise` domain only).
     EnterpriseApproval,
     /// Signs offline usage receipts (`Enterprise` domain only).
@@ -71,7 +78,7 @@ impl KeyRole {
     /// Returns the sole trust domain permitted to hold this key role.
     pub fn required_domain(self) -> TrustDomain {
         match self {
-            Self::VendorRelease => TrustDomain::Vendor,
+            Self::VendorRelease | Self::VendorProvenance => TrustDomain::Vendor,
             Self::EnterpriseApproval | Self::EnterpriseMetering => TrustDomain::Enterprise,
             Self::NectrraProtocol => TrustDomain::Nectrra,
         }
@@ -173,6 +180,110 @@ impl TrustedKeyRecord {
     }
 }
 
+/// Lifecycle status of an authorized enterprise encryption recipient key in [`TrustStore`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RecipientKeyStatus {
+    /// Recipient public key is active for HPKE DEK wrapping and unwrapping.
+    Active,
+    /// Recipient public key has been explicitly revoked and must fail closed on wrapping/unwrapping.
+    Revoked {
+        /// Human-readable reason for key revocation or rotation.
+        reason: String,
+        /// Monotonically increasing revocation sequence (`>= 1`).
+        generation: u64,
+    },
+}
+
+/// Public X25519 recipient encryption key registered in [`TrustStore`] for `nsep/v0.2` sealed
+/// capsule distribution (Enterprise trust domain only; NECTRRA/Vendor domains disallowed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedRecipientKeyRecord {
+    /// Globally unique key identifier across both signing keys and recipient keys.
+    pub key_id: String,
+    /// Trust domain owning this recipient key (must be [`TrustDomain::Enterprise`]).
+    pub domain: TrustDomain,
+    /// Enterprise identifier authorized to decrypt capsules sealed for this key.
+    pub entity_id: String,
+    /// Explicit recipient HPKE algorithm suite ([`RECIPIENT_ALGORITHM_HPKE_X25519_CHACHA`]).
+    pub algorithm: String,
+    /// Canonical standard base64-encoded 32-byte X25519 public key.
+    pub public_key_b64: String,
+    /// Canonical `"sha256:<hex>"` digest of the decoded 32-byte X25519 public key.
+    pub public_key_sha256: String,
+    /// Lifecycle state (`Active` or `Revoked`).
+    pub status: RecipientKeyStatus,
+}
+
+impl TrustedRecipientKeyRecord {
+    /// Validates canonical base64, X25519 small-subgroup rejection, and SHA-256 fingerprint binding.
+    pub fn decoded_public_key_bytes(&self) -> Result<[u8; 32]> {
+        let pub_bytes = STANDARD.decode(&self.public_key_b64).map_err(|e| {
+            NsepError::KeyError(format!("invalid base64 recipient public key: {e}"))
+        })?;
+        let arr: [u8; 32] = pub_bytes.try_into().map_err(|v: Vec<u8>| {
+            NsepError::KeyError(format!(
+                "invalid X25519 public key length: expected 32 bytes, got {}",
+                v.len()
+            ))
+        })?;
+        if STANDARD.encode(arr) != self.public_key_b64 {
+            return Err(NsepError::KeyError(format!(
+                "recipient key `{}` public_key_b64 is not canonical standard base64",
+                self.key_id
+            )));
+        }
+        validate_x25519_public_key_bytes(&arr)?;
+        let expected_sha = sha256_prefixed(&arr);
+        if self.public_key_sha256 != expected_sha {
+            return Err(NsepError::TrustViolation(format!(
+                "recipient key `{}` public_key_sha256 `{}` does not match `{expected_sha}`",
+                self.key_id, self.public_key_sha256
+            )));
+        }
+        Ok(arr)
+    }
+
+    /// Validates all domain, identifier, algorithm, key, and revocation invariants.
+    pub fn validate(&self) -> Result<[u8; 32]> {
+        validate_non_empty_identifier("key_id", &self.key_id).map_err(|e| {
+            NsepError::TrustViolation(format!("invalid recipient key_id `{}`: {e}", self.key_id))
+        })?;
+        validate_non_empty_identifier("entity_id", &self.entity_id).map_err(|e| {
+            NsepError::TrustViolation(format!(
+                "invalid recipient entity_id `{}`: {e}",
+                self.entity_id
+            ))
+        })?;
+        if self.domain != TrustDomain::Enterprise {
+            return Err(NsepError::TrustViolation(format!(
+                "recipient key `{}` domain {:?} invalid: only Enterprise may hold decryption recipient keys",
+                self.key_id, self.domain
+            )));
+        }
+        if self.algorithm != RECIPIENT_ALGORITHM_HPKE_X25519_CHACHA {
+            return Err(NsepError::TrustViolation(format!(
+                "recipient key `{}` unsupported algorithm `{}` (expected `{RECIPIENT_ALGORITHM_HPKE_X25519_CHACHA}`)",
+                self.key_id, self.algorithm
+            )));
+        }
+        if let RecipientKeyStatus::Revoked { reason, generation } = &self.status {
+            if *generation == 0
+                || reason.is_empty()
+                || reason.len() > 512
+                || reason.chars().any(|c| c.is_control())
+            {
+                return Err(NsepError::TrustViolation(format!(
+                    "recipient key `{}` has invalid revocation metadata",
+                    self.key_id
+                )));
+            }
+        }
+        self.decoded_public_key_bytes()
+    }
+}
+
 /// Helper used during deserialization so `load_from_path` / `from_json_bytes` can run
 /// `TrustStore::validate()` and preserve typed `NsepError` variants, while direct
 /// `serde_json::from_*::<TrustStore>` also validates and fails closed.
@@ -182,27 +293,51 @@ struct RawTrustStore {
     format_version: String,
     nectrra: NectrraIdentity,
     keys: Vec<TrustedKeyRecord>,
+    #[serde(default)]
+    recipients: Option<Vec<TrustedRecipientKeyRecord>>,
 }
 
-impl From<RawTrustStore> for TrustStore {
-    fn from(raw: RawTrustStore) -> Self {
-        Self {
+impl TryFrom<RawTrustStore> for TrustStore {
+    type Error = NsepError;
+
+    fn try_from(raw: RawTrustStore) -> Result<Self> {
+        let recipients = match raw.format_version.as_str() {
+            TRUST_STORE_FORMAT_VERSION => {
+                if raw.recipients.is_some() {
+                    return Err(NsepError::TrustViolation(format!(
+                        "`{TRUST_STORE_FORMAT_VERSION}` trust store must not declare `recipients`; upgrade format_version to `{TRUST_STORE_FORMAT_VERSION_V0_2}`"
+                    )));
+                }
+                Vec::new()
+            }
+            TRUST_STORE_FORMAT_VERSION_V0_2 => raw.recipients.unwrap_or_default(),
+            other => {
+                return Err(NsepError::TrustViolation(format!(
+                    "unsupported trust store format_version `{other}`"
+                )));
+            }
+        };
+        Ok(Self {
             format_version: raw.format_version,
             nectrra: raw.nectrra,
             keys: raw.keys,
-        }
+            recipients,
+        })
     }
 }
 
 /// Offline store of role-bound public keys across Vendor, Enterprise, and NECTRRA domains.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TrustStore {
-    /// Format version of the trust store file.
+    /// Format version of the trust store file (`v0.1` or `v0.2`).
     pub format_version: String,
     /// NECTRRA protocol metadata (no private keys).
     pub nectrra: NectrraIdentity,
-    /// Registered public keys across trust domains.
+    /// Registered Ed25519 verification keys across trust domains.
     pub keys: Vec<TrustedKeyRecord>,
+    /// Registered X25519 recipient public keys (`oort-trust-store/v0.2`, Enterprise domain only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipients: Vec<TrustedRecipientKeyRecord>,
 }
 
 impl<'de> Deserialize<'de> for TrustStore {
@@ -211,7 +346,7 @@ impl<'de> Deserialize<'de> for TrustStore {
         D: Deserializer<'de>,
     {
         let raw = RawTrustStore::deserialize(deserializer)?;
-        let store = Self::from(raw);
+        let store = Self::try_from(raw).map_err(serde::de::Error::custom)?;
         store.validate().map_err(serde::de::Error::custom)?;
         Ok(store)
     }
@@ -260,24 +395,32 @@ impl TrustStore {
             format_version: TRUST_STORE_FORMAT_VERSION.to_string(),
             nectrra: NectrraIdentity::default(),
             keys: Vec::new(),
+            recipients: Vec::new(),
         }
     }
 
     /// Centrally validates all invariants of the `TrustStore` across all records (active and inactive).
     ///
     /// Enforces:
-    /// 1. Supported `format_version` and valid `nectrra` protocol metadata.
-    /// 2. Per-record validity (`key_id`/`entity_id` identifiers, domain/role pairing, canonical
-    ///    base64, valid non-weak 32-byte Ed25519 public key).
-    /// 3. Global `key_id` uniqueness across the entire `TrustStore`.
-    /// 4. Global public-key uniqueness across the entire `TrustStore` (preventing ambiguous key
-    ///    reuse across distinct identities, authority roles, or alias `key_id`s).
+    /// 1. Supported `format_version` (`v0.1` or `v0.2`; `v0.1` must not carry recipients) and valid `nectrra` metadata.
+    /// 2. Per-record validity across Ed25519 signing keys and X25519 recipient keys.
+    /// 3. Global `key_id` uniqueness across BOTH `keys` and `recipients`.
+    /// 4. Global public-key uniqueness across `keys` and across `recipients`.
     pub fn validate(&self) -> Result<()> {
-        if self.format_version != TRUST_STORE_FORMAT_VERSION {
-            return Err(NsepError::TrustViolation(format!(
-                "unsupported trust store format_version `{}` (expected `{TRUST_STORE_FORMAT_VERSION}`)",
-                self.format_version
-            )));
+        match self.format_version.as_str() {
+            TRUST_STORE_FORMAT_VERSION => {
+                if !self.recipients.is_empty() {
+                    return Err(NsepError::TrustViolation(format!(
+                        "`{TRUST_STORE_FORMAT_VERSION}` trust store cannot carry `recipients`; upgrade format_version to `{TRUST_STORE_FORMAT_VERSION_V0_2}`"
+                    )));
+                }
+            }
+            TRUST_STORE_FORMAT_VERSION_V0_2 => {}
+            other => {
+                return Err(NsepError::TrustViolation(format!(
+                    "unsupported trust store format_version `{other}`"
+                )));
+            }
         }
         if self.nectrra.protocol_version != crate::NSEP_PROTOCOL_VERSION {
             return Err(NsepError::TrustViolation(format!(
@@ -292,6 +435,8 @@ impl TrustStore {
 
         let mut seen_key_ids: BTreeSet<&str> = BTreeSet::new();
         let mut seen_pubkeys: BTreeMap<[u8; 32], &TrustedKeyRecord> = BTreeMap::new();
+        let mut seen_recipient_pks: BTreeMap<[u8; 32], &TrustedRecipientKeyRecord> =
+            BTreeMap::new();
 
         for record in &self.keys {
             record.validate()?;
@@ -317,6 +462,24 @@ impl TrustStore {
                 )));
             }
         }
+        for rcpt in &self.recipients {
+            let pk_bytes = rcpt.validate()?;
+            if !seen_key_ids.insert(rcpt.key_id.as_str()) {
+                return Err(NsepError::TrustViolation(format!(
+                    "duplicate key_id `{}` in trust store across keys/recipients",
+                    rcpt.key_id
+                )));
+            }
+            if let Some(existing) = seen_recipient_pks.insert(pk_bytes, rcpt) {
+                return Err(NsepError::TrustViolation(format!(
+                    "duplicate X25519 recipient public key in trust store: `{}` ({}) conflicts with `{}` ({})",
+                    existing.key_id,
+                    existing.entity_id,
+                    rcpt.key_id,
+                    rcpt.entity_id,
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -336,7 +499,7 @@ impl TrustStore {
         }
         let raw: RawTrustStore = serde_json::from_slice(bytes)
             .map_err(|e| NsepError::TrustViolation(format!("malformed TrustStore JSON: {e}")))?;
-        let store = Self::from(raw);
+        let store = Self::try_from(raw)?;
         store.validate()?;
         Ok(store)
     }
@@ -513,7 +676,9 @@ impl TrustStore {
         self.validate()?;
         record.validate()?;
         let new_pub = record.decoded_public_key_bytes()?;
-        if self.keys.iter().any(|k| k.key_id == record.key_id) {
+        if self.keys.iter().any(|k| k.key_id == record.key_id)
+            || self.recipients.iter().any(|r| r.key_id == record.key_id)
+        {
             return Err(NsepError::TrustViolation(format!(
                 "duplicate key_id `{}` in trust store",
                 record.key_id
@@ -529,6 +694,126 @@ impl TrustStore {
         }
         self.keys.push(record);
         Ok(())
+    }
+
+    /// Registers an Enterprise X25519 recipient public key and upgrades `format_version` to
+    /// [`TRUST_STORE_FORMAT_VERSION_V0_2`] if previously `v0.1`.
+    pub fn add_recipient(&mut self, record: TrustedRecipientKeyRecord) -> Result<()> {
+        self.validate()?;
+        let new_pk = record.validate()?;
+        if self.keys.iter().any(|k| k.key_id == record.key_id)
+            || self.recipients.iter().any(|r| r.key_id == record.key_id)
+        {
+            return Err(NsepError::TrustViolation(format!(
+                "duplicate key_id `{}` in trust store",
+                record.key_id
+            )));
+        }
+        for existing in &self.recipients {
+            if existing.decoded_public_key_bytes()? == new_pk {
+                return Err(NsepError::TrustViolation(format!(
+                    "duplicate X25519 recipient public key in trust store: `{}` conflicts with `{}`",
+                    existing.key_id, record.key_id
+                )));
+            }
+        }
+        self.format_version = TRUST_STORE_FORMAT_VERSION_V0_2.to_string();
+        self.recipients.push(record);
+        Ok(())
+    }
+
+    /// Marks an existing active recipient key as revoked with a monotonic revocation generation,
+    /// upgrading `format_version` to [`TRUST_STORE_FORMAT_VERSION_V0_2`] if needed.
+    pub fn revoke_recipient(
+        &mut self,
+        key_id: &str,
+        reason: &str,
+    ) -> Result<TrustedRecipientKeyRecord> {
+        self.validate()?;
+        validate_non_empty_identifier("key_id", key_id)?;
+        if reason.is_empty() || reason.len() > 512 || reason.chars().any(|c| c.is_control()) {
+            return Err(NsepError::TrustViolation(
+                "revocation reason must be 1..=512 bytes without control characters".to_string(),
+            ));
+        }
+        let max_gen = self
+            .recipients
+            .iter()
+            .filter_map(|r| match &r.status {
+                RecipientKeyStatus::Revoked { generation, .. } => Some(*generation),
+                RecipientKeyStatus::Active => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let next_gen = max_gen
+            .checked_add(1)
+            .ok_or_else(|| NsepError::TrustViolation("revocation generation overflow".into()))?;
+
+        let target = self
+            .recipients
+            .iter_mut()
+            .find(|r| r.key_id == key_id)
+            .ok_or_else(|| {
+                NsepError::TrustViolation(format!(
+                    "cannot revoke unknown recipient key_id `{key_id}`"
+                ))
+            })?;
+        if !matches!(target.status, RecipientKeyStatus::Active) {
+            return Err(NsepError::TrustViolation(format!(
+                "recipient key_id `{key_id}` is already revoked"
+            )));
+        }
+        target.status = RecipientKeyStatus::Revoked {
+            reason: reason.to_string(),
+            generation: next_gen,
+        };
+        let cloned = target.clone();
+        self.format_version = TRUST_STORE_FORMAT_VERSION_V0_2.to_string();
+        self.validate()?;
+        Ok(cloned)
+    }
+
+    /// Looks up a registered enterprise recipient record by `entity_id` and `key_id` (returning
+    /// either `Active` or `Revoked` so callers fail closed on revoked keys).
+    pub fn lookup_recipient(
+        &self,
+        entity_id: &str,
+        key_id: &str,
+    ) -> Result<Option<TrustedRecipientKeyRecord>> {
+        self.validate()?;
+        Ok(self
+            .recipients
+            .iter()
+            .find(|r| {
+                r.domain == TrustDomain::Enterprise
+                    && r.entity_id == entity_id
+                    && r.key_id == key_id
+            })
+            .cloned())
+    }
+
+    /// Returns all active Enterprise recipient records matching an optional `entity_id`.
+    pub fn active_recipients_for(
+        &self,
+        entity_id: Option<&str>,
+    ) -> Result<Vec<TrustedRecipientKeyRecord>> {
+        self.validate()?;
+        let mut out = Vec::new();
+        for rcpt in &self.recipients {
+            if rcpt.domain != TrustDomain::Enterprise
+                || !matches!(rcpt.status, RecipientKeyStatus::Active)
+            {
+                continue;
+            }
+            if let Some(expected_ent) = entity_id {
+                if rcpt.entity_id != expected_ent {
+                    continue;
+                }
+            }
+            rcpt.validate()?;
+            out.push(rcpt.clone());
+        }
+        Ok(out)
     }
 
     /// Validates the `TrustStore` and returns active Ed25519 verifiers strictly matching

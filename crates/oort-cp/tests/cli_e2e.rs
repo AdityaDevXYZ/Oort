@@ -2438,3 +2438,450 @@ fn cli_oci_fail_closed_and_runtime_cleanup() {
         "--reconcile must clear acknowledged CompletionUnknown barrier"
     );
 }
+
+#[test]
+fn cli_phase2b_phase2c_sealed_supply_chain_recipient_and_revoke_e2e() {
+    let pkg = oort_pkg_bin();
+    let cp = oort_cp_bin();
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let trust_store = root.join("trust.json");
+    let keys_dir = root.join("keys");
+    fs::create_dir_all(&keys_dir).unwrap();
+
+    let v_rel = keys_dir.join("v_rel.json");
+    let v_prov = keys_dir.join("v_prov.json");
+    let e_app = keys_dir.join("e_app.json");
+    let e_meter = keys_dir.join("e_meter.json");
+    let e_rcpt1 = keys_dir.join("e_rcpt1.json");
+    let e_rcpt2 = keys_dir.join("e_rcpt2.json");
+
+    run_ok(
+        &pkg,
+        &[
+            "keygen",
+            "--key-id",
+            "v-rel-1",
+            "--vendor-id",
+            "acme-ai",
+            "--role",
+            "release",
+            "--out",
+            v_rel.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &pkg,
+        &[
+            "keygen",
+            "--key-id",
+            "v-prov-1",
+            "--vendor-id",
+            "acme-ai",
+            "--role",
+            "provenance",
+            "--out",
+            v_prov.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "keygen",
+            "--key-id",
+            "e-app-1",
+            "--enterprise-id",
+            "ent-alpha",
+            "--role",
+            "approval",
+            "--out",
+            e_app.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "keygen",
+            "--key-id",
+            "e-meter-1",
+            "--enterprise-id",
+            "ent-alpha",
+            "--role",
+            "metering",
+            "--out",
+            e_meter.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "keygen",
+            "--key-id",
+            "e-rcpt-1",
+            "--enterprise-id",
+            "ent-alpha",
+            "--role",
+            "recipient",
+            "--out",
+            e_rcpt1.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "keygen",
+            "--key-id",
+            "e-rcpt-2",
+            "--enterprise-id",
+            "ent-alpha",
+            "--role",
+            "recipient",
+            "--out",
+            e_rcpt2.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+
+    let enclave = root.join("enclave");
+    run_ok(
+        &cp,
+        &[
+            "identity",
+            "init",
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--enterprise-id",
+            "ent-alpha",
+            "--enclave-id",
+            "edge-alpha-1",
+        ],
+    );
+
+    // Prepare source & VendorAttested CycloneDX SBOM.
+    let src1 = root.join("src1");
+    fs::create_dir_all(&src1).unwrap();
+    fs::write(src1.join("run.sh"), "#!/bin/sh\necho sealed-cli-v1\n").unwrap();
+    let weights_secret = b"SECRET-MODEL-PARAMS-ALPHA-999";
+    fs::write(src1.join("weights.bin"), weights_secret).unwrap();
+
+    let sbom_path = root.join("vendor_sbom.json");
+    fs::write(
+        &sbom_path,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.6",
+            "version": 1,
+            "metadata": {
+                "component": { "type": "application", "name": "sealed-cli-app", "version": "1.0.0" },
+                "properties": [{ "name": "oort:sbom_completeness", "value": "vendor_attested" }]
+            },
+            "components": [
+                { "type": "machine-learning-model", "bom-ref": "model-1", "name": "weights.bin", "version": "1.0.0" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let cap1 = root.join("cap1");
+    let pack1_out = run_ok(
+        &pkg,
+        &[
+            "pack",
+            "--source",
+            src1.to_str().unwrap(),
+            "--out",
+            cap1.to_str().unwrap(),
+            "--app-id",
+            "sealed-cli-app",
+            "--vendor-id",
+            "acme-ai",
+            "--version",
+            "1.0.0",
+            "--sequence",
+            "1",
+            "--entrypoint",
+            "run.sh",
+            "--key",
+            v_rel.to_str().unwrap(),
+            "--seal",
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--recipient-key-id",
+            "e-rcpt-1",
+            "--sbom",
+            sbom_path.to_str().unwrap(),
+            "--sbom-completeness",
+            "vendor-attested",
+            "--provenance-key",
+            v_prov.to_str().unwrap(),
+        ],
+    );
+    let pack1_json: serde_json::Value = serde_json::from_slice(&pack1_out.stdout).unwrap();
+    let digest1 = pack1_json["capsule_digest"].as_str().unwrap().to_string();
+    assert!(!cap1.join("payload").exists());
+    assert!(cap1.join("sealed/sha256").is_dir());
+
+    let verify_ok = run_ok(
+        &cp,
+        &[
+            "verify",
+            cap1.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--require-sealed",
+            "--require-sbom",
+            "--require-vendor-attested-sbom",
+            "--require-provenance",
+            "--recipient-key",
+            e_rcpt1.to_str().unwrap(),
+        ],
+    );
+    let verify_json: serde_json::Value = serde_json::from_slice(&verify_ok.stdout).unwrap();
+    assert_eq!(verify_json["verified"], true);
+    assert_eq!(verify_json["protocol_version"], "nsep/v0.2");
+    assert_eq!(verify_json["sealing_mode"], "sealed");
+    assert_eq!(
+        verify_json["verification_report"]["recipient_access"]["status"],
+        "unwrapped_verified"
+    );
+
+    run_ok(
+        &cp,
+        &[
+            "approve",
+            cap1.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--key",
+            e_app.to_str().unwrap(),
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "import",
+            cap1.to_str().unwrap(),
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--require-sealed",
+            "--require-sbom",
+            "--require-provenance",
+        ],
+    );
+
+    // Deploy without `--recipient-key` must fail closed.
+    let no_rcpt_deploy = Command::new(&cp)
+        .args([
+            "deploy",
+            &digest1,
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!no_rcpt_deploy.status.success());
+
+    let dep1_out = run_ok(
+        &cp,
+        &[
+            "deploy",
+            &digest1,
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--require-sealed",
+            "--require-sbom",
+            "--require-vendor-attested-sbom",
+            "--require-provenance",
+            "--recipient-key",
+            e_rcpt1.to_str().unwrap(),
+        ],
+    );
+    let dep1_json: serde_json::Value = serde_json::from_slice(&dep1_out.stdout).unwrap();
+    assert_eq!(dep1_json["deployment"]["release_sequence"], 1);
+    assert_eq!(dep1_json["execution"]["exit_code"], 0);
+
+    // Export usage receipt and verify via `oort-pkg receipt verify`.
+    let receipt_path = root.join("sealed-usage.dsse.json");
+    run_ok(
+        &cp,
+        &[
+            "usage",
+            "export",
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--key",
+            e_meter.to_str().unwrap(),
+            "--vendor-id",
+            "acme-ai",
+            "--app-id",
+            "sealed-cli-app",
+            "--out",
+            receipt_path.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &pkg,
+        &[
+            "receipt",
+            "verify",
+            receipt_path.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--vendor-id",
+            "acme-ai",
+            "--capsule-digest",
+            &digest1,
+        ],
+    );
+
+    // Revoke `e-rcpt-1` and pack v2 update with `--local-file-inventory` + `e-rcpt-2`.
+    run_ok(
+        &cp,
+        &[
+            "recipient",
+            "revoke",
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--key-id",
+            "e-rcpt-1",
+            "--reason",
+            "rotated after release 1",
+        ],
+    );
+    let list_out = run_ok(
+        &cp,
+        &[
+            "recipient",
+            "list",
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+        ],
+    );
+    let list_json: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_json["recipient_count"], 2);
+
+    // Redeploying release 1 with revoked `e-rcpt-1` fails closed.
+    let revoked_deploy = Command::new(&cp)
+        .args([
+            "deploy",
+            &digest1,
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--recipient-key",
+            e_rcpt1.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!revoked_deploy.status.success());
+
+    let src2 = root.join("src2");
+    fs::create_dir_all(&src2).unwrap();
+    fs::write(src2.join("run.sh"), "#!/bin/sh\necho sealed-cli-v2\n").unwrap();
+    let cap2 = root.join("cap2");
+    run_ok(
+        &pkg,
+        &[
+            "pack",
+            "--source",
+            src2.to_str().unwrap(),
+            "--out",
+            cap2.to_str().unwrap(),
+            "--app-id",
+            "sealed-cli-app",
+            "--vendor-id",
+            "acme-ai",
+            "--version",
+            "2.0.0",
+            "--sequence",
+            "2",
+            "--entrypoint",
+            "run.sh",
+            "--key",
+            v_rel.to_str().unwrap(),
+            "--seal",
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--recipient-key-id",
+            "e-rcpt-2",
+            "--local-file-inventory",
+            "--provenance-key",
+            v_prov.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        &cp,
+        &[
+            "approve",
+            cap2.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--key",
+            e_app.to_str().unwrap(),
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+        ],
+    );
+
+    // Update claiming `--require-vendor-attested-sbom` on `--local-file-inventory` cap2 must FAIL CLOSED!
+    let bad_upd = Command::new(&cp)
+        .args([
+            "update",
+            cap2.to_str().unwrap(),
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--require-sealed",
+            "--require-vendor-attested-sbom",
+            "--recipient-key",
+            e_rcpt2.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_upd.status.success());
+
+    // Update permitting `local_file_inventory` under `--require-sbom` succeeds!
+    let upd_ok = run_ok(
+        &cp,
+        &[
+            "update",
+            cap2.to_str().unwrap(),
+            "--enclave-dir",
+            enclave.to_str().unwrap(),
+            "--trust-store",
+            trust_store.to_str().unwrap(),
+            "--require-sealed",
+            "--require-sbom",
+            "--require-provenance",
+            "--recipient-key",
+            e_rcpt2.to_str().unwrap(),
+        ],
+    );
+    let upd_json: serde_json::Value = serde_json::from_slice(&upd_ok.stdout).unwrap();
+    assert_eq!(upd_json["deployment"]["release_sequence"], 2);
+}

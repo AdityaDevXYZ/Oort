@@ -61,8 +61,8 @@ flowchart LR
 
 ## Explicitly Separated Subsequent Phase 2 Workstreams (Not Part of Phase 2-A)
 
-| Follow-On Workstream | Scope Deferred Here | Dependency on Phase 2-A |
+| Follow-On Workstream | Scope Separated From Phase 2-A | Status & Relationship to Phase 2-A |
 | :--- | :--- | :--- |
-| **Phase 2-B: AEAD Sealing & DEK Custody** | `AES-256-GCM` / `ChaCha20-Poly1305` streaming layer encryption (`blobs/sha256/`, `keys/` DEK envelopes) | Must unwrap/decrypt directly into enclave-private `0o700` staging/rootfs created cleanly by `P2A-M2` |
-| **Phase 2-C: SBOM & in-toto Provenance** | SPDX / CycloneDX parsing & in-toto SLSA signature verification at `oort-pkg` / `oort-cp import` | Authenticates inputs prior to `RootfsAssembler` |
-| **Phase 2-D: Policy-as-Code Compliance Engine** | OPA/Cedar evaluation emitting signed Assurance Evidence Bundles | Evaluates `HostCapabilityReport`, `SBOM`, and `ExecutionRequirements` before `P2A-M3` launch |
+| **Phase 2-B: Sealed Capsule Distribution (`nsep/v0.2`)** | RFC 9180 HPKE (`X25519`/`HKDF-SHA256`/`ChaCha20Poly1305`) + `XChaCha20Poly1305` `StreamBE32` (`sealed/sha256/`), `TrustStore v0.2` recipients/revocation, deferred unwrap | **IMPLEMENTED & TIER 1/2 VERIFIED** (`ADR 0004`; decrypts into `0o700` transient staging/`rootfs/` built by `P2A-M2` & `OciRuntimeAdapter`) |
+| **Phase 2-C: Offline Supply-Chain Assurance (`nsep/v0.2`)** | Bounded CycloneDX `1.5`/`1.6` & SPDX `2.3` JSON, `SbomCompleteness` honesty, DSSE in-toto/SLSA Provenance v1, `OfflineVerificationReport` | **IMPLEMENTED & TIER 1/2 VERIFIED** (`ADR 0005`; authenticates inputs & completeness prior to `RootfsAssembler` & deployment) |
+| **Phase 2-D: Policy-as-Code Compliance Engine** | OPA/Cedar evaluation emitting signed Assurance Evidence Bundles & offline CVE feed correlation | **DEFERRED (NEXT)** — evaluates `HostCapabilityReport`, `OfflineVerificationReport`, and `ExecutionRequirements` before `P2A-M3` launch |

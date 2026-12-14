@@ -84,6 +84,14 @@ pub enum NsepError {
     /// Cross-process or intra-process concurrency lock error, timeout, or unsupported lock backend.
     #[error("concurrency lock error: {0}")]
     LockError(String),
+
+    /// Sealed capsule cryptographic wrapping, unwrapping, or AEAD failure.
+    #[error("sealed capsule cryptographic error: {0}")]
+    SealingError(String),
+
+    /// Software supply-chain SBOM or provenance validation failure.
+    #[error("supply-chain assurance error: {0}")]
+    SupplyChainError(String),
 }
 
 impl NsepError {
@@ -103,7 +111,9 @@ impl NsepError {
             | Self::UnsafePath(_)
             | Self::CborDecode(_)
             | Self::InvalidManifest(_)
-            | Self::KeyError(_) => 2,
+            | Self::KeyError(_)
+            | Self::SealingError(_)
+            | Self::SupplyChainError(_) => 2,
             Self::CborEncode(_)
             | Self::Json(_)
             | Self::Io(_)

@@ -37,21 +37,40 @@ use crate::lock::{
 };
 use crate::manifest::{
     infer_media_type, normalize_relative_path, validate_non_empty_identifier, validate_sha256_hex,
-    CapsuleManifest, EnterpriseApproval, ExecutionRequirements, LegacyEnterpriseApprovalV1,
-    PayloadEntry,
+    CapsuleManifest, CapsuleManifestDocument, CapsuleManifestV2, EnterpriseApproval,
+    ExecutionRequirements, LegacyEnterpriseApprovalV1, PayloadEntry, SealingMode,
 };
 use crate::providers::{
     validate_enclave_identity_and_challenge,
     validate_enclave_identity_and_challenge_with_trust_store_locked, EnclaveIdentityProvider,
-    EnclaveInstanceIdentity, KeyCustodyProvider, LocalSoftwareEnclaveIdentityProvider,
+    EnclaveInstanceIdentity, KeyCustodyAssurance, KeyCustodyProvider,
+    LocalSoftwareEnclaveIdentityProvider, RecipientKeyProvider,
+};
+use crate::sealing::{
+    decrypt_plaintext_digest_table, encrypt_plaintext_digest_table, expected_ciphertext_size,
+    generate_capsule_dek, generate_random_bytes, stream_encrypt_payload_to_sealed,
+    wrap_dek_for_recipient, PlaintextDigestEntry, SealContext, SealSupplyChainBinding,
+    SealedPayloadDescriptor, SealingHeader, SEALING_CIPHER_SUITE_HPKE_XCHACHA20,
 };
 use crate::signing::{
     inspect_dsse_envelope_strict, sign_bytes_dsse, sign_cbor_dsse, verify_and_decode_cbor_dsse,
     verify_dsse_envelope, CAPSULE_MANIFEST_PAYLOAD_TYPE,
     ENTERPRISE_APPROVAL_LEGACY_V1_PAYLOAD_TYPE, ENTERPRISE_APPROVAL_PAYLOAD_TYPE,
 };
-use crate::trust::{KeyRole, TrustDomain, TrustStore, TrustedKeyRecord};
-use crate::NSEP_PROTOCOL_VERSION;
+use crate::supply_chain::{
+    generate_local_file_inventory_sbom, sign_provenance_dsse, validate_sbom_json_bytes,
+    validate_sbom_json_bytes_with_declared, verify_provenance_dsse, InTotoStatementV1,
+    InTotoSubject, LocalInventoryItem, OortProvenanceHonesty, ProvenanceBindingExpectation,
+    SbomCompleteness, SbomReference, SlsaBuildDefinition, SlsaBuildExternalParameters,
+    SlsaBuildMetadata, SlsaBuilder, SlsaProvenancePredicateV1, SlsaResourceDescriptor,
+    SlsaRunDetails, SupplyChainMetadata, ValidatedSbom, VerifiedProvenance,
+    IN_TOTO_DSSE_PAYLOAD_TYPE, IN_TOTO_STATEMENT_TYPE_V1, SLSA_PROVENANCE_PREDICATE_V1,
+};
+use crate::trust::{
+    KeyRole, RecipientKeyStatus, TrustDomain, TrustStore, TrustedKeyRecord,
+    TrustedRecipientKeyRecord,
+};
+use crate::{NSEP_PROTOCOL_VERSION, NSEP_PROTOCOL_VERSION_V0_2};
 
 /// Input specification for packaging a directory of payload artifacts into a Sealed Capsule.
 #[derive(Debug, Clone)]
@@ -85,11 +104,228 @@ pub struct PackedCapsuleSummary {
     pub vendor_key_id: String,
 }
 
+/// Fail-closed offline verification policy configuring Phase 1 and Phase 2-B/2-C enforcement gates.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OfflineVerificationPolicy {
+    /// Require at least one valid enclave-bound v2 `EnterpriseApproval`.
+    pub require_approval: bool,
+    /// Require an authenticated `nsep/v0.2` [`SealingMode::Sealed`] capsule (rejects `v0.1` and unsealed `v0.2`).
+    pub require_sealed: bool,
+    /// Require attached valid `supply_chain/sbom.json`.
+    pub require_sbom: bool,
+    /// Require attached SBOM to declare [`SbomCompleteness::VendorAttested`] (rejects local file inventories).
+    pub require_vendor_attested_sbom: bool,
+    /// Require attached DSSE-signed `signatures/provenance.dsse.json`.
+    pub require_provenance: bool,
+    /// Explicit fallback policy allowing `KeyRole::VendorRelease` to sign provenance when `VendorProvenance` is absent.
+    pub allow_vendor_release_key_for_provenance: bool,
+    /// Require an active enterprise recipient match and cryptographic DEK unwrap verification in memory.
+    pub require_recipient_unwrap: bool,
+}
+
+impl OfflineVerificationPolicy {
+    /// Returns a strict Phase 2-B/2-C policy requiring sealed capsules, SBOM, provenance, and
+    /// enclave-bound enterprise approval.
+    pub fn phase2_strict(require_vendor_attested_sbom: bool) -> Self {
+        Self {
+            require_approval: true,
+            require_sealed: true,
+            require_sbom: true,
+            require_vendor_attested_sbom,
+            require_provenance: true,
+            allow_vendor_release_key_for_provenance: false,
+            require_recipient_unwrap: true,
+        }
+    }
+}
+
+/// Protocol and sealing layout classification reported by offline capsule verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapsuleFormatState {
+    /// Phase 1 / `nsep/v0.1` plaintext capsule.
+    V0_1Plaintext,
+    /// Phase 2-C `nsep/v0.2` unsealed plaintext capsule.
+    V0_2Plaintext,
+    /// Phase 2-B/2-C `nsep/v0.2` confidentiality-sealed capsule.
+    V0_2Sealed,
+}
+
+/// Confidentiality & ciphertext integrity verification state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SealingVerificationState {
+    /// Capsule payloads are plaintext (`nsep/v0.1` or unsealed `nsep/v0.2`).
+    NotSealed,
+    /// Sealed ciphertext descriptors, HKDF salt binding, cipher suite, and `sealed/sha256/*` blobs verified.
+    SealedCiphertextVerified {
+        /// Authenticated cipher suite identifier.
+        cipher_suite: String,
+        /// `"sha256:<hex>"` digest of canonical CBOR `SealContext`.
+        seal_context_sha256: String,
+        /// Number of enterprise recipient DEK envelopes carried in header.
+        recipient_count: usize,
+    },
+}
+
+/// Enterprise recipient authorization & DEK unwrap state (distinct from ciphertext integrity).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RecipientAccessState {
+    /// Not applicable (unsealed capsule).
+    NotApplicable,
+    /// Sealed capsule checked without supplying a local target identity or `RecipientKeyProvider`.
+    NoProviderSupplied,
+    /// An active `Enterprise` recipient key in `TrustStore` matches the target enterprise envelope.
+    MatchedActiveInTrustStore {
+        /// Matching recipient `key_id`.
+        recipient_key_id: String,
+        /// Authorized enterprise entity ID.
+        enterprise_id: String,
+    },
+    /// Supplied `RecipientKeyProvider` cryptographically unwrapped DEK & authenticated plaintext digest table in memory.
+    UnwrappedVerified {
+        /// Recipient `key_id` that unwrapped the DEK.
+        recipient_key_id: String,
+        /// Enterprise ID bound to the recipient.
+        enterprise_id: String,
+        /// Key custody assurance level (`SimulatedSoftware` vs `HardwareHsmOrTpm`).
+        assurance: KeyCustodyAssurance,
+    },
+    /// Matching recipient key in `TrustStore` has been explicitly revoked.
+    RevokedRecipient {
+        /// Revoked recipient `key_id`.
+        recipient_key_id: String,
+        /// Recorded revocation reason.
+        reason: String,
+        /// Revocation generation counter.
+        generation: u64,
+    },
+    /// No active authorized recipient key in `TrustStore` / provider matches this capsule.
+    MissingAuthorizedRecipient,
+}
+
+/// Offline SBOM validation state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SbomVerificationState {
+    /// No SBOM attached in this capsule.
+    Absent,
+    /// Attached SBOM passed schema, size/depth, hash, and honest completeness verification.
+    Verified(ValidatedSbom),
+}
+
+/// Offline SLSA/in-toto provenance verification state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ProvenanceVerificationState {
+    /// No provenance attestation attached in this capsule.
+    Absent,
+    /// Attached provenance DSSE envelope verified cleanly against vendor authority and artifacts.
+    Verified(VerifiedProvenance),
+}
+
+/// Enclave-bound enterprise approval verification state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ApprovalVerificationState {
+    /// One or more enclave-bound v2 enterprise approvals verified cleanly.
+    VerifiedEnclaveBound {
+        /// Verified v2 approval count.
+        count: usize,
+        /// Approver key IDs.
+        approver_key_ids: Vec<String>,
+    },
+    /// Approval was not required for this check and no valid v2 enclave-bound approval applied.
+    NotRequiredAndAbsent {
+        /// Count of legacy unbound v1 approvals inspected (never accepted for deployment).
+        legacy_v1_count: usize,
+    },
+}
+
+/// Non-collapsed offline assurance summary separating metadata, vendor authenticity, sealing,
+/// recipient authorization, SBOM, provenance, and enterprise approval outcomes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OfflineVerificationReport {
+    /// Capsule format & confidentiality classification.
+    pub capsule_format: CapsuleFormatState,
+    /// Protocol version string (`"nsep/v0.1"` or `"nsep/v0.2"`).
+    pub protocol_version: String,
+    /// Canonical `"sha256:<hex>"` capsule manifest digest.
+    pub capsule_digest: String,
+    /// True only when `signatures/vendor.dsse.json` verified under an active `VendorRelease` key.
+    pub vendor_authenticity_verified: bool,
+    /// Authenticated vendor release key ID(s).
+    pub vendor_signer_key_ids: Vec<String>,
+    /// Sealing cipher & encrypted blob status.
+    pub sealing: SealingVerificationState,
+    /// Recipient authorization & unwrap verification state.
+    pub recipient_access: RecipientAccessState,
+    /// Supply-chain SBOM verification state.
+    pub sbom: SbomVerificationState,
+    /// Supply-chain provenance verification state.
+    pub provenance: ProvenanceVerificationState,
+    /// Enterprise deployment approval verification state.
+    pub approvals: ApprovalVerificationState,
+}
+
+/// SBOM input option when packaging a `nsep/v0.2` capsule via [`pack_capsule_v2`].
+#[derive(Debug, Clone)]
+pub enum PackSbomMode {
+    /// Omit `supply_chain/sbom.json`.
+    None,
+    /// Generate an honest [`SbomCompleteness::LocalFileInventory`] CycloneDX v1.6 file inventory.
+    LocalFileInventory,
+    /// Attach an externally supplied CycloneDX v1.5/v1.6 or SPDX v2.3 JSON document with an explicit
+    /// completeness classification (validated strictly before signing/sealing).
+    Provided {
+        /// Raw UTF-8 JSON bytes of the SBOM document.
+        bytes: Vec<u8>,
+        /// Explicit completeness level (must match internal markers; local inventories cannot claim `VendorAttested`).
+        completeness: SbomCompleteness,
+    },
+}
+
+/// Optional vendor provenance configuration when packaging `nsep/v0.2` capsules.
+#[derive(Clone)]
+pub struct PackProvenanceConfig<'a> {
+    /// Vendor signing key (`TrustDomain::Vendor` with role `VendorProvenance` or `VendorRelease`).
+    pub signer: &'a dyn KeyCustodyProvider,
+    /// SLSA `buildDefinition.buildType` URI.
+    pub build_type: String,
+    /// SLSA `runDetails.builder.id` URI.
+    pub builder_id: String,
+    /// Unique build `invocationId`.
+    pub invocation_id: String,
+    /// Optional resolved dependency descriptors committed inside `buildDefinition`.
+    pub resolved_dependencies: Vec<SlsaResourceDescriptor>,
+}
+
+/// Input specification for packaging a Phase 2-B/2-C `nsep/v0.2` capsule.
+#[derive(Clone)]
+pub struct PackV2Request<'a> {
+    /// Base package paths, release identity, and execution requirements.
+    pub base: PackRequest,
+    /// Encrypt payload artifacts using RFC 9180 HPKE + `StreamBE32<XChaCha20Poly1305>`.
+    pub sealing_enabled: bool,
+    /// Active `Enterprise` recipient records authorized to unwrap the capsule DEK (required when `sealing_enabled == true`).
+    pub recipients: Vec<TrustedRecipientKeyRecord>,
+    /// Supply-chain SBOM attachment mode.
+    pub sbom: PackSbomMode,
+    /// Optional DSSE-signed SLSA Provenance v1 / in-toto v1 attestation.
+    pub provenance: Option<PackProvenanceConfig<'a>>,
+}
+
 /// Result of offline capsule verification.
 #[derive(Debug, Clone, Serialize)]
 pub struct VerifiedCapsule {
-    /// Validated `CapsuleManifest` decoded strictly from `manifest.cbor`.
+    /// Validated `CapsuleManifest` projection (unencrypted payloads for `v0.1`/`v0.2` plaintext;
+    /// empty `payloads` for sealed `v0.2` capsules).
     pub manifest: CapsuleManifest,
+    /// Validated `nsep/v0.2` manifest when `protocol_version == "nsep/v0.2"`.
+    pub manifest_v2: Option<CapsuleManifestV2>,
+    /// Sealing posture (`Plaintext` or `Sealed`).
+    pub sealing_mode: SealingMode,
     /// Exact canonical CBOR bytes of `manifest.cbor`.
     pub manifest_bytes: Vec<u8>,
     /// Lowercase SHA-256 hex digest of `manifest.cbor`.
@@ -103,6 +339,54 @@ pub struct VerifiedCapsule {
     /// Legacy unbound v1 enterprise approvals found under `approvals/` (retained inspectable and
     /// verifiable under original v1 signature rules; never authorizes deployment).
     pub legacy_unbound_approvals: Vec<(LegacyEnterpriseApprovalV1, Vec<TrustedKeyRecord>)>,
+    /// Validated SBOM summary when attached.
+    pub verified_sbom: Option<ValidatedSbom>,
+    /// Validated SLSA/in-toto provenance summary when attached.
+    pub verified_provenance: Option<VerifiedProvenance>,
+    /// Non-collapsed offline assurance report covering authenticity, sealing, recipient access,
+    /// SBOM, provenance, and enterprise authorization.
+    pub verification_report: OfflineVerificationReport,
+}
+
+impl VerifiedCapsule {
+    /// Returns `true` if this capsule uses Phase 2-B payload sealing (`nsep/v0.2` `Sealed`).
+    pub fn is_sealed(&self) -> bool {
+        self.sealing_mode == SealingMode::Sealed
+    }
+
+    /// Returns the authenticated protocol version (`"nsep/v0.1"` or `"nsep/v0.2"`).
+    pub fn protocol_version(&self) -> &str {
+        self.manifest.protocol_version.as_str()
+    }
+
+    /// Validates this verified capsule's internal manifest and digest consistency under explicit limits.
+    pub fn validate_with_limits(&self, limits: &ResourceLimits) -> Result<()> {
+        limits.validate()?;
+        if crate::cbor::sha256_prefixed(&self.manifest_bytes) != self.capsule_digest {
+            return Err(NsepError::IntegrityFailure(
+                "verified manifest bytes do not match authenticated capsule_digest".to_string(),
+            ));
+        }
+        match &self.manifest_v2 {
+            Some(v2) => {
+                v2.validate_with_limits(limits)?;
+                if v2.sealing_mode != self.sealing_mode {
+                    return Err(NsepError::SealingError(
+                        "VerifiedCapsule sealing_mode disagrees with manifest_v2".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+            None => {
+                if self.sealing_mode != SealingMode::Plaintext {
+                    return Err(NsepError::SealingError(
+                        "nsep/v0.1 VerifiedCapsule cannot use Sealed mode".to_string(),
+                    ));
+                }
+                self.manifest.validate()
+            }
+        }
+    }
 }
 
 /// Human-readable inspection summary of a capsule directory (for CLI `inspect`).
@@ -110,10 +394,24 @@ pub struct VerifiedCapsule {
 pub struct CapsuleInspection {
     /// Note clarifying canonical CBOR vs JSON display.
     pub encoding_note: String,
+    /// Protocol version (`"nsep/v0.1"` or `"nsep/v0.2"`).
+    pub protocol_version: String,
+    /// Sealing posture (`plaintext` or `sealed`).
+    pub sealing_mode: SealingMode,
+    /// Number of sealed encrypted payload descriptors (`0` when unsealed).
+    pub sealed_payload_count: usize,
+    /// Recipient `key_id` list when sealed.
+    pub recipient_key_ids: Vec<String>,
     /// `"sha256:<hex>"` digest of `manifest.cbor` on disk.
     pub manifest_digest: String,
-    /// Decoded manifest contents.
+    /// Decoded manifest contents (`payloads` empty for sealed capsules; see `manifest_v2`).
     pub manifest: CapsuleManifest,
+    /// Full decoded `nsep/v0.2` manifest when present.
+    pub manifest_v2: Option<CapsuleManifestV2>,
+    /// Validated SBOM summary when present.
+    pub sbom: Option<ValidatedSbom>,
+    /// Provenance DSSE signer key ID hints when `signatures/provenance.dsse.json` is present.
+    pub provenance_keyids: Vec<Option<String>>,
     /// `payloadType` declared in `signatures/vendor.dsse.json`.
     pub vendor_signature_payload_type: String,
     /// Key ID hints in `signatures/vendor.dsse.json`.
@@ -149,13 +447,30 @@ pub fn pack_capsule_with_limits(
     )
 }
 
-pub(crate) fn pack_capsule_internal(
+/// Packages `request.base.source_dir` into a Phase 2-B/2-C `nsep/v0.2` capsule (plaintext or
+/// HPKE/`StreamBE32<XChaCha20Poly1305>` sealed, with optional SBOM and SLSA provenance) using
+/// [`ResourceLimits::default`].
+pub fn pack_capsule_v2(
+    request: &PackV2Request<'_>,
+    vendor_signer: &dyn KeyCustodyProvider,
+) -> Result<PackedCapsuleSummary> {
+    pack_capsule_v2_with_limits(request, vendor_signer, &ResourceLimits::default())
+}
+
+/// Packages an `nsep/v0.2` capsule with explicit [`ResourceLimits`].
+pub fn pack_capsule_v2_with_limits(
+    request: &PackV2Request<'_>,
+    vendor_signer: &dyn KeyCustodyProvider,
+    limits: &ResourceLimits,
+) -> Result<PackedCapsuleSummary> {
+    pack_capsule_v2_internal(request, vendor_signer, limits)
+}
+
+fn validate_pack_common_and_discover(
     request: &PackRequest,
     vendor_signer: &dyn KeyCustodyProvider,
     limits: &ResourceLimits,
-    #[cfg(test)] mut stats_out: Option<&mut Vec<(String, StreamStats)>>,
-    #[cfg(test)] after_first_chunk: Option<AfterChunkHook<'_>>,
-) -> Result<PackedCapsuleSummary> {
+) -> Result<(PathBuf, BTreeMap<String, PathBuf>)> {
     limits.validate()?;
     if vendor_signer.domain() != TrustDomain::Vendor
         || vendor_signer.role() != KeyRole::VendorRelease
@@ -228,6 +543,18 @@ pub(crate) fn pack_capsule_internal(
     request
         .execution_requirements
         .validate(Some(&known_paths))?;
+    Ok((output_dir, discovered))
+}
+
+pub(crate) fn pack_capsule_internal(
+    request: &PackRequest,
+    vendor_signer: &dyn KeyCustodyProvider,
+    limits: &ResourceLimits,
+    #[cfg(test)] mut stats_out: Option<&mut Vec<(String, StreamStats)>>,
+    #[cfg(test)] after_first_chunk: Option<AfterChunkHook<'_>>,
+) -> Result<PackedCapsuleSummary> {
+    let (output_dir, discovered) =
+        validate_pack_common_and_discover(request, vendor_signer, limits)?;
 
     let out_parent = path_parent_or_dot(&output_dir);
     ensure_dir_tree_nofollow(out_parent, false)?;
@@ -370,6 +697,724 @@ pub(crate) fn pack_capsule_internal(
         payload_count: manifest.payloads.len(),
         vendor_key_id: vendor_signer.key_id().to_string(),
     })
+}
+
+fn pack_capsule_v2_internal(
+    request: &PackV2Request<'_>,
+    vendor_signer: &dyn KeyCustodyProvider,
+    limits: &ResourceLimits,
+) -> Result<PackedCapsuleSummary> {
+    let base = &request.base;
+    let (output_dir, discovered) = validate_pack_common_and_discover(base, vendor_signer, limits)?;
+
+    if request.sealing_enabled {
+        if request.recipients.is_empty() {
+            return Err(NsepError::SealingError(
+                "sealing_enabled requires at least one authorized Enterprise recipient".to_string(),
+            ));
+        }
+        if request.recipients.len() > limits.max_sealed_recipients {
+            return Err(NsepError::SealingError(format!(
+                "recipient count {} exceeds max_sealed_recipients ({})",
+                request.recipients.len(),
+                limits.max_sealed_recipients
+            )));
+        }
+        let mut seen_ids = BTreeSet::new();
+        let mut seen_pks = BTreeSet::new();
+        for rcpt in &request.recipients {
+            let pk = rcpt.validate()?;
+            if rcpt.domain != TrustDomain::Enterprise {
+                return Err(NsepError::TrustViolation(format!(
+                    "recipient `{}` must belong to Enterprise domain",
+                    rcpt.key_id
+                )));
+            }
+            if !matches!(rcpt.status, RecipientKeyStatus::Active) {
+                return Err(NsepError::TrustViolation(format!(
+                    "cannot seal capsule for revoked recipient `{}`",
+                    rcpt.key_id
+                )));
+            }
+            if !seen_ids.insert(rcpt.key_id.as_str()) || !seen_pks.insert(pk) {
+                return Err(NsepError::SealingError(format!(
+                    "duplicate recipient key `{}` in PackV2Request",
+                    rcpt.key_id
+                )));
+            }
+        }
+    } else if !request.recipients.is_empty() {
+        return Err(NsepError::SealingError(
+            "recipients supplied while sealing_enabled is false".to_string(),
+        ));
+    }
+
+    if let Some(prov) = &request.provenance {
+        if prov.signer.domain() != TrustDomain::Vendor
+            || !matches!(
+                prov.signer.role(),
+                KeyRole::VendorProvenance | KeyRole::VendorRelease
+            )
+        {
+            return Err(NsepError::TrustViolation(format!(
+                "provenance signer must be Vendor/VendorProvenance or Vendor/VendorRelease, got {:?}/{:?}",
+                prov.signer.domain(),
+                prov.signer.role()
+            )));
+        }
+        if prov.signer.entity_id() != base.vendor_id {
+            return Err(NsepError::TrustViolation(format!(
+                "provenance signer entity `{}` mismatches manifest vendor_id `{}`",
+                prov.signer.entity_id(),
+                base.vendor_id
+            )));
+        }
+    }
+
+    let out_parent = path_parent_or_dot(&output_dir);
+    ensure_dir_tree_nofollow(out_parent, false)?;
+
+    let stage_tmp = create_private_temp_dir_nofollow(out_parent, ".pack-tmp-")?;
+    let stage_root = stage_tmp.path();
+    let sig_dir = stage_root.join("signatures");
+    let approvals_dir = stage_root.join("approvals");
+    ensure_private_dir_nofollow(&sig_dir)?;
+    ensure_private_dir_nofollow(&approvals_dir)?;
+
+    let sbom_bundle: Option<(Vec<u8>, SbomReference)> = match &request.sbom {
+        PackSbomMode::None => None,
+        PackSbomMode::LocalFileInventory => {
+            let mut items = Vec::with_capacity(discovered.len());
+            for (logical_path, src_path) in &discovered {
+                let mut f = crate::fs_safe::open_regular_file_path_nofollow(src_path)?;
+                let (len, hex_digest, _) =
+                    hash_opened_file_chunked(&mut f, limits.stream_chunk_size_bytes)?;
+                items.push(LocalInventoryItem {
+                    logical_path: logical_path.clone(),
+                    size: len,
+                    sha256: hex_digest,
+                });
+            }
+            Some(generate_local_file_inventory_sbom(
+                &base.vendor_id,
+                &base.application_id,
+                &base.application_version,
+                &items,
+            )?)
+        }
+        PackSbomMode::Provided {
+            bytes,
+            completeness,
+        } => {
+            let validated =
+                validate_sbom_json_bytes_with_declared(bytes, None, Some(*completeness), limits)?;
+            if validated.completeness != *completeness {
+                return Err(NsepError::SupplyChainError(format!(
+                    "provided SBOM completeness `{:?}` disagrees with validated `{:?}`",
+                    completeness, validated.completeness
+                )));
+            }
+            let reference = SbomReference {
+                format: validated.format,
+                spec_version: validated.spec_version,
+                completeness: validated.completeness,
+                sbom_sha256: validated.sbom_sha256,
+                sbom_size: bytes.len() as u64,
+            };
+            reference.validate(limits)?;
+            Some((bytes.clone(), reference))
+        }
+    };
+
+    let supply_chain_meta = if sbom_bundle.is_some() || request.provenance.is_some() {
+        Some(SupplyChainMetadata {
+            sbom: sbom_bundle.as_ref().map(|(_, r)| r.clone()),
+            provenance_attached: request.provenance.is_some(),
+        })
+    } else {
+        None
+    };
+
+    let mut artifact_digests: BTreeMap<String, String> = BTreeMap::new();
+    let mut dirs_to_sync_and_chmod = vec![sig_dir.clone(), approvals_dir.clone()];
+
+    if let Some((sbom_bytes, _)) = &sbom_bundle {
+        let sc_dir = stage_root.join("supply_chain");
+        ensure_private_dir_nofollow(&sc_dir)?;
+        write_atomic_noclobber_nofollow(&sc_dir.join("sbom.json"), sbom_bytes, true)?;
+        dirs_to_sync_and_chmod.push(sc_dir);
+    }
+
+    let (sealing_mode, payloads, sealed_payloads, sealing_header, payload_count) = if request
+        .sealing_enabled
+    {
+        let sealed_dir = stage_root.join("sealed");
+        let sealed_sha_dir = sealed_dir.join("sha256");
+        ensure_private_dir_nofollow(&sealed_dir)?;
+        ensure_private_dir_nofollow(&sealed_sha_dir)?;
+
+        let dek = generate_capsule_dek()?;
+        let hkdf_salt = generate_random_bytes::<32>()?;
+        let sc_binding = sbom_bundle.as_ref().map(|(_, r)| SealSupplyChainBinding {
+            sbom_format: r.format.as_str().to_string(),
+            sbom_spec_version: r.spec_version.clone(),
+            sbom_completeness: r.completeness.as_str().to_string(),
+            sbom_sha256: r.sbom_sha256.clone(),
+        });
+        let seal_ctx = SealContext {
+            protocol_version: NSEP_PROTOCOL_VERSION_V0_2.to_string(),
+            vendor_id: base.vendor_id.clone(),
+            application_id: base.application_id.clone(),
+            application_version: base.application_version.clone(),
+            release_sequence: base.release_sequence,
+            execution_requirements: base.execution_requirements.clone(),
+            cipher_suite: SEALING_CIPHER_SUITE_HPKE_XCHACHA20.to_string(),
+            hkdf_salt_b64: STANDARD.encode(*hkdf_salt),
+            supply_chain_binding: sc_binding,
+        };
+        let (seal_ctx_cbor, seal_ctx_sha256) = seal_ctx.canonical_cbor_and_sha256()?;
+
+        let mut sealed_descs = Vec::with_capacity(discovered.len());
+        let mut digest_entries = Vec::with_capacity(discovered.len());
+        let mut pt_total = 0u64;
+        for (logical_path, src_path) in &discovered {
+            let media_type = infer_media_type(logical_path);
+            let executable = Some(logical_path) == base.execution_requirements.entrypoint.as_ref()
+                || media_type == "application/x-sh";
+            let (desc, pt_entry) = stream_encrypt_payload_to_sealed(
+                src_path,
+                &sealed_sha_dir,
+                logical_path,
+                executable,
+                &dek,
+                &hkdf_salt,
+                &seal_ctx_sha256,
+                limits,
+                pt_total,
+            )?;
+            pt_total = checked_accumulate_payload_bytes(
+                pt_total,
+                pt_entry.plaintext_size,
+                limits.max_capsule_total_bytes,
+                logical_path,
+            )?;
+            artifact_digests.insert(
+                format!("sealed/{}", desc.content_address),
+                desc.ciphertext_sha256.clone(),
+            );
+            sealed_descs.push(desc);
+            digest_entries.push(pt_entry);
+        }
+
+        let (table_nonce_b64, enc_table_b64) = encrypt_plaintext_digest_table(
+            &digest_entries,
+            &dek,
+            &hkdf_salt,
+            &seal_ctx_sha256,
+            limits,
+        )?;
+        let mut wrapped_recipients = Vec::with_capacity(request.recipients.len());
+        for rcpt in &request.recipients {
+            wrapped_recipients.push(wrap_dek_for_recipient(
+                rcpt,
+                &dek,
+                &seal_ctx_cbor,
+                &seal_ctx_sha256,
+            )?);
+        }
+        drop(dek);
+
+        let header = SealingHeader {
+            cipher_suite: SEALING_CIPHER_SUITE_HPKE_XCHACHA20.to_string(),
+            seal_context_sha256: seal_ctx_sha256,
+            hkdf_salt_b64: STANDARD.encode(*hkdf_salt),
+            digest_table_nonce_b64: table_nonce_b64,
+            encrypted_plaintext_digests_b64: enc_table_b64,
+            recipients: wrapped_recipients,
+        };
+        dirs_to_sync_and_chmod.push(sealed_sha_dir);
+        dirs_to_sync_and_chmod.push(sealed_dir);
+        let cnt = sealed_descs.len();
+        (
+            SealingMode::Sealed,
+            Vec::new(),
+            sealed_descs,
+            Some(header),
+            cnt,
+        )
+    } else {
+        let payload_dir = stage_root.join("payload");
+        let payload_sha_dir = payload_dir.join("sha256");
+        ensure_private_dir_nofollow(&payload_dir)?;
+        ensure_private_dir_nofollow(&payload_sha_dir)?;
+
+        let mut pt_payloads = Vec::with_capacity(discovered.len());
+        let mut streamed_total_bytes = 0u64;
+        for (logical_path, src_path) in &discovered {
+            let (file_len, digest, _) = stream_package_payload_nofollow(
+                src_path,
+                &payload_sha_dir,
+                logical_path,
+                limits,
+                streamed_total_bytes,
+                #[cfg(test)]
+                None,
+            )?;
+            streamed_total_bytes = checked_accumulate_payload_bytes(
+                streamed_total_bytes,
+                file_len,
+                limits.max_capsule_total_bytes,
+                logical_path,
+            )?;
+            let content_address = format!("sha256/{digest}");
+            artifact_digests.insert(format!("payload/{content_address}"), digest.clone());
+            pt_payloads.push(PayloadEntry {
+                logical_path: logical_path.clone(),
+                content_address,
+                media_type: infer_media_type(logical_path).to_string(),
+                size: file_len,
+                sha256: digest,
+            });
+        }
+        dirs_to_sync_and_chmod.push(payload_sha_dir);
+        dirs_to_sync_and_chmod.push(payload_dir);
+        let cnt = pt_payloads.len();
+        (SealingMode::Plaintext, pt_payloads, Vec::new(), None, cnt)
+    };
+
+    let manifest = CapsuleManifestV2 {
+        protocol_version: NSEP_PROTOCOL_VERSION_V0_2.to_string(),
+        application_id: base.application_id.clone(),
+        vendor_id: base.vendor_id.clone(),
+        application_version: base.application_version.clone(),
+        release_sequence: base.release_sequence,
+        sealing_mode,
+        payloads,
+        sealed_payloads,
+        sealing: sealing_header,
+        supply_chain: supply_chain_meta,
+        execution_requirements: base.execution_requirements.clone(),
+    };
+    manifest.validate_with_limits(limits)?;
+    let (manifest_bytes, capsule_digest) = manifest.canonical_bytes_and_digest()?;
+    if manifest_bytes.len() > limits.max_manifest_cbor_bytes {
+        return Err(NsepError::InvalidManifest(format!(
+            "encoded manifest.cbor size {} bytes exceeds maximum allowed ({} bytes)",
+            manifest_bytes.len(),
+            limits.max_manifest_cbor_bytes
+        )));
+    }
+    let manifest_sha256 = sha256_hex(&manifest_bytes);
+
+    let vendor_env = sign_bytes_dsse(
+        CAPSULE_MANIFEST_PAYLOAD_TYPE,
+        &manifest_bytes,
+        vendor_signer,
+        TrustDomain::Vendor,
+        KeyRole::VendorRelease,
+    )?;
+    let env_json = serde_json::to_vec_pretty(&vendor_env)?;
+    if env_json.len() > limits.max_dsse_envelope_bytes {
+        return Err(NsepError::Dsse(format!(
+            "encoded vendor DSSE envelope size {} exceeds maximum allowed ({})",
+            env_json.len(),
+            limits.max_dsse_envelope_bytes
+        )));
+    }
+    write_atomic_noclobber_nofollow(&stage_root.join("manifest.cbor"), &manifest_bytes, true)?;
+    write_atomic_noclobber_nofollow(&sig_dir.join("vendor.dsse.json"), &env_json, true)?;
+
+    let mut self_store = TrustStore::new();
+    self_store.add_key(TrustedKeyRecord {
+        key_id: vendor_signer.key_id().to_string(),
+        domain: vendor_signer.domain(),
+        role: vendor_signer.role(),
+        entity_id: vendor_signer.entity_id().to_string(),
+        public_key_b64: STANDARD.encode(vendor_signer.public_key_bytes()),
+        active: true,
+    })?;
+    for rcpt in &request.recipients {
+        self_store.add_recipient(rcpt.clone())?;
+    }
+
+    let mut allow_release_for_prov = false;
+    if let Some(prov_cfg) = &request.provenance {
+        if prov_cfg.signer.role() == KeyRole::VendorRelease {
+            allow_release_for_prov = true;
+        }
+        if prov_cfg.signer.key_id() != vendor_signer.key_id() {
+            self_store.add_key(TrustedKeyRecord {
+                key_id: prov_cfg.signer.key_id().to_string(),
+                domain: prov_cfg.signer.domain(),
+                role: prov_cfg.signer.role(),
+                entity_id: prov_cfg.signer.entity_id().to_string(),
+                public_key_b64: STANDARD.encode(prov_cfg.signer.public_key_bytes()),
+                active: true,
+            })?;
+        }
+        let mut subjects = vec![InTotoSubject {
+            name: "manifest.cbor".to_string(),
+            digest: [("sha256".to_string(), manifest_sha256.clone())].into(),
+        }];
+        if let Some((_, ref r)) = sbom_bundle {
+            subjects.push(InTotoSubject {
+                name: "supply_chain/sbom.json".to_string(),
+                digest: [("sha256".to_string(), r.sbom_sha256.clone())].into(),
+            });
+        }
+        for (name, sha) in &artifact_digests {
+            subjects.push(InTotoSubject {
+                name: name.clone(),
+                digest: [("sha256".to_string(), sha.clone())].into(),
+            });
+        }
+        let stmt = InTotoStatementV1 {
+            statement_type: IN_TOTO_STATEMENT_TYPE_V1.to_string(),
+            subject: subjects,
+            predicate_type: SLSA_PROVENANCE_PREDICATE_V1.to_string(),
+            predicate: SlsaProvenancePredicateV1 {
+                build_definition: SlsaBuildDefinition {
+                    build_type: prov_cfg.build_type.clone(),
+                    external_parameters: SlsaBuildExternalParameters {
+                        vendor_id: base.vendor_id.clone(),
+                        application_id: base.application_id.clone(),
+                        application_version: base.application_version.clone(),
+                        release_sequence: base.release_sequence,
+                        sealing_mode: if request.sealing_enabled {
+                            "sealed".to_string()
+                        } else {
+                            "plaintext".to_string()
+                        },
+                        sbom_sha256: sbom_bundle.as_ref().map(|(_, r)| r.sbom_sha256.clone()),
+                        sbom_completeness: sbom_bundle
+                            .as_ref()
+                            .map(|(_, r)| r.completeness.as_str().to_string()),
+                    },
+                    internal_parameters: BTreeMap::new(),
+                    resolved_dependencies: prov_cfg.resolved_dependencies.clone(),
+                },
+                run_details: SlsaRunDetails {
+                    builder: SlsaBuilder {
+                        id: prov_cfg.builder_id.clone(),
+                        version: BTreeMap::new(),
+                    },
+                    metadata: SlsaBuildMetadata {
+                        invocation_id: prov_cfg.invocation_id.clone(),
+                        started_on: None,
+                        finished_on: None,
+                    },
+                    byproducts: Vec::new(),
+                    oort_assurance: Some(OortProvenanceHonesty {
+                        reproducibility_verified: false,
+                        offline_generated: true,
+                    }),
+                },
+            },
+        };
+        let prov_env = sign_provenance_dsse(&stmt, prov_cfg.signer)?;
+        let prov_json = serde_json::to_vec_pretty(&prov_env)?;
+        if prov_json.len() > limits.max_dsse_envelope_bytes {
+            return Err(NsepError::SupplyChainError(
+                "encoded provenance DSSE envelope exceeds maximum DSSE limit".to_string(),
+            ));
+        }
+        write_atomic_noclobber_nofollow(&sig_dir.join("provenance.dsse.json"), &prov_json, true)?;
+    }
+
+    let policy = OfflineVerificationPolicy {
+        require_approval: false,
+        require_sealed: request.sealing_enabled,
+        require_sbom: sbom_bundle.is_some(),
+        require_vendor_attested_sbom: false,
+        require_provenance: request.provenance.is_some(),
+        allow_vendor_release_key_for_provenance: allow_release_for_prov,
+        require_recipient_unwrap: false,
+    };
+    let self_verified = verify_capsule_with_policy_internal(
+        stage_root,
+        &self_store,
+        None,
+        None,
+        &policy,
+        limits,
+        #[cfg(test)]
+        None,
+    )?;
+    if self_verified.capsule_digest != capsule_digest {
+        return Err(NsepError::IntegrityFailure(
+            "staged nsep/v0.2 capsule failed pre-publish self-verification".to_string(),
+        ));
+    }
+
+    for dir in &dirs_to_sync_and_chmod {
+        sync_dir_nofollow(dir)?;
+    }
+    sync_dir_nofollow(stage_root)?;
+    for dir in &dirs_to_sync_and_chmod {
+        set_dir_public_readable_nofollow(dir)?;
+    }
+    set_dir_public_readable_nofollow(stage_root)?;
+
+    publish_dir_noclobber_nofollow(stage_root, &output_dir).map_err(|e| match e {
+        NsepError::Io(ref io_e) if io_e.kind() == std::io::ErrorKind::AlreadyExists => {
+            NsepError::UnsafePath(format!(
+                "output_dir `{}` already exists; refusing overwrite",
+                output_dir.display()
+            ))
+        }
+        other => other,
+    })?;
+    let _ = stage_tmp.keep();
+    sync_dir_nofollow(out_parent)?;
+
+    Ok(PackedCapsuleSummary {
+        capsule_dir: output_dir,
+        capsule_digest,
+        payload_count,
+        vendor_key_id: vendor_signer.key_id().to_string(),
+    })
+}
+
+/// Unwraps the DEK for an already-verified sealed capsule using `trust_store` (verifying `Active`
+/// status) and `recipient_provider`, decrypts the authenticated [`PlaintextDigestEntry`] table in
+/// memory, and validates 1:1 framing consistency against `sealed_payloads`.
+pub fn unwrap_capsule_dek_in_memory(
+    verified: &VerifiedCapsule,
+    trust_store: &TrustStore,
+    recipient_provider: &dyn RecipientKeyProvider,
+    limits: &ResourceLimits,
+) -> Result<(zeroize::Zeroizing<[u8; 32]>, Vec<PlaintextDigestEntry>)> {
+    trust_store.validate()?;
+    limits.validate()?;
+    let v2 = verified.manifest_v2.as_ref().ok_or_else(|| {
+        NsepError::SealingError("cannot unwrap DEK of an unsealed nsep/v0.1 capsule".to_string())
+    })?;
+    if v2.sealing_mode != SealingMode::Sealed {
+        return Err(NsepError::SealingError(
+            "cannot unwrap DEK of an unsealed plaintext capsule".to_string(),
+        ));
+    }
+    let header = v2.sealing.as_ref().ok_or_else(|| {
+        NsepError::SealingError("sealed manifest missing SealingHeader".to_string())
+    })?;
+    let seal_ctx = v2.seal_context()?.ok_or_else(|| {
+        NsepError::SealingError("sealed manifest missing SealContext".to_string())
+    })?;
+    let (seal_ctx_cbor, seal_ctx_sha256) = seal_ctx.canonical_cbor_and_sha256()?;
+    if header.seal_context_sha256 != seal_ctx_sha256 {
+        return Err(NsepError::SealingError(
+            "SealingHeader seal_context_sha256 disagrees with SealContext".to_string(),
+        ));
+    }
+
+    if recipient_provider.domain() != TrustDomain::Enterprise {
+        return Err(NsepError::TrustViolation(format!(
+            "recipient provider `{}` belongs to non-Enterprise domain {:?}",
+            recipient_provider.key_id(),
+            recipient_provider.domain()
+        )));
+    }
+    let trust_rec = trust_store
+        .lookup_recipient(recipient_provider.entity_id(), recipient_provider.key_id())?
+        .ok_or_else(|| {
+            NsepError::TrustViolation(format!(
+                "recipient key `{}` for enterprise `{}` is not registered in TrustStore",
+                recipient_provider.key_id(),
+                recipient_provider.entity_id()
+            ))
+        })?;
+    match &trust_rec.status {
+        RecipientKeyStatus::Active => {}
+        RecipientKeyStatus::Revoked { reason, generation } => {
+            return Err(NsepError::TrustViolation(format!(
+                "recipient key `{}` is revoked (generation {generation}): {reason}",
+                trust_rec.key_id
+            )));
+        }
+    }
+    if trust_rec.decoded_public_key_bytes()? != recipient_provider.public_key_bytes() {
+        return Err(NsepError::TrustViolation(format!(
+            "recipient provider `{}` public key does not match TrustStore record",
+            recipient_provider.key_id()
+        )));
+    }
+
+    let provider_pk_sha = recipient_provider.public_key_sha256();
+    let wrapped = header
+        .recipients
+        .iter()
+        .find(|w| {
+            w.recipient_key_id == recipient_provider.key_id()
+                && w.enterprise_id == recipient_provider.entity_id()
+                && w.recipient_public_key_sha256 == provider_pk_sha
+        })
+        .ok_or_else(|| {
+            NsepError::SealingError(format!(
+                "capsule does not wrap DEK for authorized recipient `{}` (enterprise `{}`)",
+                recipient_provider.key_id(),
+                recipient_provider.entity_id()
+            ))
+        })?;
+
+    let dek = recipient_provider.unwrap_dek(wrapped, &seal_ctx_cbor, &seal_ctx_sha256)?;
+    let hkdf_salt = seal_ctx.validate_and_salt()?;
+    let digest_entries = decrypt_plaintext_digest_table(header, &dek, &hkdf_salt, limits)?;
+
+    if digest_entries.len() != v2.sealed_payloads.len() {
+        return Err(NsepError::SealingError(format!(
+            "decrypted digest table count {} mismatches sealed_payloads count {}",
+            digest_entries.len(),
+            v2.sealed_payloads.len()
+        )));
+    }
+    let mut entry_map: BTreeMap<&str, &PlaintextDigestEntry> = BTreeMap::new();
+    for entry in &digest_entries {
+        entry_map.insert(entry.logical_path.as_str(), entry);
+    }
+    for desc in &v2.sealed_payloads {
+        let pt_entry = entry_map.get(desc.logical_path.as_str()).ok_or_else(|| {
+            NsepError::SealingError(format!(
+                "decrypted digest table missing entry for `{}`",
+                desc.logical_path
+            ))
+        })?;
+        let (exp_chunks, exp_ct) =
+            expected_ciphertext_size(pt_entry.plaintext_size, desc.chunk_plaintext_size)?;
+        if exp_chunks != desc.chunk_count || exp_ct != desc.ciphertext_size {
+            return Err(NsepError::SealingError(format!(
+                "sealed payload `{}` framing ({}, {}) contradicts plaintext length {}",
+                desc.logical_path, desc.chunk_count, desc.ciphertext_size, pt_entry.plaintext_size
+            )));
+        }
+    }
+
+    Ok((dek, digest_entries))
+}
+
+pub(crate) fn unwrap_owned_unsealed_capsule(
+    verified: &VerifiedCapsule,
+    trust_store: &TrustStore,
+    recipient_provider: &dyn RecipientKeyProvider,
+    limits: &ResourceLimits,
+) -> Result<crate::sealing::OwnedUnsealedCapsule> {
+    let (dek, entries) =
+        unwrap_capsule_dek_in_memory(verified, trust_store, recipient_provider, limits)?;
+    let v2 = verified
+        .manifest_v2
+        .as_ref()
+        .ok_or_else(|| NsepError::SealingError("missing v0.2 manifest after unwrap".to_string()))?;
+    let header = v2
+        .sealing
+        .as_ref()
+        .ok_or_else(|| NsepError::SealingError("missing SealingHeader after unwrap".to_string()))?;
+    let seal_ctx = v2
+        .seal_context()?
+        .ok_or_else(|| NsepError::SealingError("missing SealContext after unwrap".to_string()))?;
+    let hkdf_salt = seal_ctx.validate_and_salt()?;
+    let mut digests = BTreeMap::new();
+    for entry in entries {
+        digests.insert(entry.logical_path.clone(), entry);
+    }
+    Ok(crate::sealing::OwnedUnsealedCapsule {
+        dek,
+        hkdf_salt,
+        seal_context_sha256: header.seal_context_sha256.clone(),
+        digests,
+    })
+}
+
+/// Verifies a capsule with an explicit [`OfflineVerificationPolicy`] and optional
+/// [`RecipientKeyProvider`], returning a [`VerifiedCapsule`] containing the full non-collapsed
+/// [`OfflineVerificationReport`].
+pub fn verify_capsule_with_policy(
+    capsule_dir: &Path,
+    trust_store: &TrustStore,
+    target_identity: Option<&EnclaveInstanceIdentity>,
+    recipient_provider: Option<&dyn RecipientKeyProvider>,
+    policy: &OfflineVerificationPolicy,
+    limits: &ResourceLimits,
+) -> Result<VerifiedCapsule> {
+    limits.validate()?;
+    if let Some(id) = target_identity {
+        id.validate()?;
+    }
+    let _lock = acquire_capsule_lock(capsule_dir, false)?;
+    verify_capsule_with_policy_internal(
+        capsule_dir,
+        trust_store,
+        target_identity,
+        recipient_provider,
+        policy,
+        limits,
+        #[cfg(test)]
+        None,
+    )
+}
+
+/// Variant of [`verify_capsule_for_local_enclave_at_trust_store_path`] enforcing explicit
+/// Phase 2-B/2-C [`OfflineVerificationPolicy`] and optional [`RecipientKeyProvider`].
+pub fn verify_capsule_for_local_enclave_with_policy_at_trust_store_path(
+    capsule_dir: &Path,
+    enclave_dir: &Path,
+    trust_store_path: &Path,
+    recipient_provider: Option<&dyn RecipientKeyProvider>,
+    policy: &OfflineVerificationPolicy,
+    limits: &ResourceLimits,
+) -> Result<VerifiedCapsule> {
+    let locked_ts = TrustStore::open_locked(trust_store_path)?;
+    ensure_regular_dir_no_symlink(capsule_dir)?;
+    let lock =
+        LocalSoftwareEnclaveIdentityProvider::acquire_enclave_lock_for_identity_load(enclave_dir)?;
+    let identity_provider =
+        LocalSoftwareEnclaveIdentityProvider::load_from_enclave_dir_with_trust_store_locked(
+            &lock.proof(),
+            enclave_dir,
+            locked_ts.store(),
+        )?;
+    let target_identity = identity_provider.instance_identity()?;
+    if detect_enclave_root_for_capsule(capsule_dir).as_deref() == Some(enclave_dir) {
+        verify_capsule_with_policy_internal(
+            capsule_dir,
+            locked_ts.store(),
+            Some(&target_identity),
+            recipient_provider,
+            policy,
+            limits,
+            #[cfg(test)]
+            None,
+        )
+    } else {
+        drop(lock);
+        verify_capsule_with_policy(
+            capsule_dir,
+            locked_ts.store(),
+            Some(&target_identity),
+            recipient_provider,
+            policy,
+            limits,
+        )
+    }
+}
+
+pub(crate) fn verify_capsule_with_policy_under_enclave_lock(
+    _lock: &EnclaveLockProof<'_>,
+    capsule_dir: &Path,
+    trust_store: &TrustStore,
+    target_identity: Option<&EnclaveInstanceIdentity>,
+    recipient_provider: Option<&dyn RecipientKeyProvider>,
+    policy: &OfflineVerificationPolicy,
+    limits: &ResourceLimits,
+) -> Result<VerifiedCapsule> {
+    verify_capsule_with_policy_internal(
+        capsule_dir,
+        trust_store,
+        target_identity,
+        recipient_provider,
+        policy,
+        limits,
+        #[cfg(test)]
+        None,
+    )
 }
 
 /// Verifies a Sealed Capsule directory completely offline against `trust_store` using
@@ -616,8 +1661,12 @@ pub(crate) fn verify_capsule_with_enclave_lock(
 struct ValidatedCapsuleLayout {
     manifest_path: PathBuf,
     sig_path: PathBuf,
-    payload_dir: PathBuf,
-    payload_sha_dir: PathBuf,
+    provenance_sig_path: Option<PathBuf>,
+    sbom_path: Option<PathBuf>,
+    payload_dir: Option<PathBuf>,
+    payload_sha_dir: Option<PathBuf>,
+    sealed_dir: Option<PathBuf>,
+    sealed_sha_dir: Option<PathBuf>,
     approval_paths: Vec<PathBuf>,
 }
 
@@ -630,6 +1679,8 @@ fn validate_capsule_layout(
 
     let mut seen_manifest = false;
     let mut seen_payload = false;
+    let mut seen_sealed = false;
+    let mut seen_supply_chain = false;
     let mut seen_signatures = false;
     let mut seen_approvals = false;
 
@@ -669,6 +1720,24 @@ fn validate_capsule_layout(
                 }
                 seen_payload = true;
             }
+            "sealed" => {
+                if !meta.is_dir() {
+                    return Err(NsepError::UnsafePath(format!(
+                        "`{}` must be a regular directory",
+                        path.display()
+                    )));
+                }
+                seen_sealed = true;
+            }
+            "supply_chain" => {
+                if !meta.is_dir() {
+                    return Err(NsepError::UnsafePath(format!(
+                        "`{}` must be a regular directory",
+                        path.display()
+                    )));
+                }
+                seen_supply_chain = true;
+            }
             "signatures" => {
                 if !meta.is_dir() {
                     return Err(NsepError::UnsafePath(format!(
@@ -702,13 +1771,13 @@ fn validate_capsule_layout(
         }
     }
 
-    if !seen_manifest || !seen_payload || !seen_signatures || !seen_approvals {
+    if !seen_manifest || !seen_signatures || !seen_approvals || (!seen_payload && !seen_sealed) {
         let mut missing = Vec::new();
         if !seen_manifest {
             missing.push("manifest.cbor");
         }
-        if !seen_payload {
-            missing.push("payload/");
+        if !seen_payload && !seen_sealed {
+            missing.push("payload/ or sealed/");
         }
         if !seen_signatures {
             missing.push("signatures/");
@@ -722,19 +1791,23 @@ fn validate_capsule_layout(
             missing.join(", ")
         )));
     }
+    if seen_payload && seen_sealed {
+        return Err(NsepError::IntegrityFailure(format!(
+            "capsule `{}` illegally mixes `payload/` and `sealed/` directories",
+            capsule_dir.display()
+        )));
+    }
 
     let manifest_path = capsule_dir.join("manifest.cbor");
     let signatures_dir = capsule_dir.join("signatures");
     let sig_path = signatures_dir.join("vendor.dsse.json");
-    let payload_dir = capsule_dir.join("payload");
-    let payload_sha_dir = payload_dir.join("sha256");
     let approvals_dir = capsule_dir.join("approvals");
 
     ensure_dir_nofollow(&signatures_dir)?;
-    ensure_dir_nofollow(&payload_dir)?;
     ensure_dir_nofollow(&approvals_dir)?;
 
     let mut seen_vendor_sig = false;
+    let mut provenance_sig_path = None;
     for entry in fs::read_dir(&signatures_dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -751,12 +1824,15 @@ fn validate_capsule_layout(
                 os.to_string_lossy()
             ))
         })?;
-        if name != "vendor.dsse.json" {
-            return Err(NsepError::IntegrityFailure(format!(
-                "unexpected entry `{name}` in signatures/ (expected only vendor.dsse.json)"
-            )));
+        match name.as_str() {
+            "vendor.dsse.json" => seen_vendor_sig = true,
+            "provenance.dsse.json" => provenance_sig_path = Some(path),
+            _ => {
+                return Err(NsepError::IntegrityFailure(format!(
+                    "unexpected entry `{name}` in signatures/ (expected only vendor.dsse.json or provenance.dsse.json)"
+                )));
+            }
         }
-        seen_vendor_sig = true;
     }
     if !seen_vendor_sig {
         return Err(NsepError::IntegrityFailure(format!(
@@ -765,37 +1841,58 @@ fn validate_capsule_layout(
         )));
     }
 
-    let mut seen_sha256_dir = false;
-    for entry in fs::read_dir(&payload_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(NsepError::UnsafePath(format!(
-                "unexpected non-directory or symlink entry `{}` in payload/",
-                path.display()
-            )));
+    let sbom_path = if seen_supply_chain {
+        let sc_dir = capsule_dir.join("supply_chain");
+        ensure_dir_nofollow(&sc_dir)?;
+        let mut found_sbom: Option<PathBuf> = None;
+        for entry in fs::read_dir(&sc_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(NsepError::UnsafePath(format!(
+                    "unexpected non-regular or symlink entry `{}` in supply_chain/",
+                    path.display()
+                )));
+            }
+            let name = entry.file_name().into_string().map_err(|os| {
+                NsepError::UnsafePath(format!(
+                    "non-UTF-8 entry `{}` in supply_chain/",
+                    os.to_string_lossy()
+                ))
+            })?;
+            if name != "sbom.json" {
+                return Err(NsepError::SupplyChainError(format!(
+                    "unexpected entry `{name}` in supply_chain/ (expected only sbom.json)"
+                )));
+            }
+            found_sbom = Some(path);
         }
-        let name = entry.file_name().into_string().map_err(|os| {
-            NsepError::UnsafePath(format!(
-                "non-UTF-8 entry `{}` in payload/",
-                os.to_string_lossy()
-            ))
-        })?;
-        if name != "sha256" {
-            return Err(NsepError::IntegrityFailure(format!(
-                "unexpected directory `{name}` in payload/ (expected only payload/sha256)"
-            )));
+        if found_sbom.is_none() {
+            return Err(NsepError::SupplyChainError(
+                "supply_chain/ directory cannot be empty (missing sbom.json)".to_string(),
+            ));
         }
-        seen_sha256_dir = true;
-    }
-    if !seen_sha256_dir {
-        return Err(NsepError::IntegrityFailure(format!(
-            "missing required payload/sha256 directory in `{}`",
-            capsule_dir.display()
-        )));
-    }
-    ensure_dir_nofollow(&payload_sha_dir)?;
+        found_sbom
+    } else {
+        None
+    };
+
+    let (payload_dir, payload_sha_dir) = if seen_payload {
+        let dir = capsule_dir.join("payload");
+        let sha_dir = validate_single_sha256_subdir(&dir, "payload", capsule_dir)?;
+        (Some(dir), Some(sha_dir))
+    } else {
+        (None, None)
+    };
+
+    let (sealed_dir, sealed_sha_dir) = if seen_sealed {
+        let dir = capsule_dir.join("sealed");
+        let sha_dir = validate_single_sha256_subdir(&dir, "sealed", capsule_dir)?;
+        (Some(dir), Some(sha_dir))
+    } else {
+        (None, None)
+    };
 
     let mut approval_paths = Vec::new();
     for entry in fs::read_dir(&approvals_dir)? {
@@ -843,10 +1940,55 @@ fn validate_capsule_layout(
     Ok(ValidatedCapsuleLayout {
         manifest_path,
         sig_path,
+        provenance_sig_path,
+        sbom_path,
         payload_dir,
         payload_sha_dir,
+        sealed_dir,
+        sealed_sha_dir,
         approval_paths,
     })
+}
+
+fn validate_single_sha256_subdir(
+    parent_dir: &Path,
+    parent_label: &str,
+    capsule_dir: &Path,
+) -> Result<PathBuf> {
+    ensure_dir_nofollow(parent_dir)?;
+    let mut seen_sha256_dir = false;
+    for entry in fs::read_dir(parent_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(NsepError::UnsafePath(format!(
+                "unexpected non-directory or symlink entry `{}` in {parent_label}/",
+                path.display()
+            )));
+        }
+        let name = entry.file_name().into_string().map_err(|os| {
+            NsepError::UnsafePath(format!(
+                "non-UTF-8 entry `{}` in {parent_label}/",
+                os.to_string_lossy()
+            ))
+        })?;
+        if name != "sha256" {
+            return Err(NsepError::IntegrityFailure(format!(
+                "unexpected directory `{name}` in {parent_label}/ (expected only {parent_label}/sha256)"
+            )));
+        }
+        seen_sha256_dir = true;
+    }
+    if !seen_sha256_dir {
+        return Err(NsepError::IntegrityFailure(format!(
+            "missing required {parent_label}/sha256 directory in `{}`",
+            capsule_dir.display()
+        )));
+    }
+    let sha_dir = parent_dir.join("sha256");
+    ensure_dir_nofollow(&sha_dir)?;
+    Ok(sha_dir)
 }
 
 fn verify_capsule_payloads_and_blobs(
@@ -906,14 +2048,60 @@ fn verify_capsule_payloads_and_blobs(
         expected_digests.insert(entry.sha256.clone());
     }
 
+    verify_sha256_blob_dir_entries(payload_sha_dir, &expected_digests, "payload", limits)
+}
+
+fn verify_sealed_blobs(
+    sealed_dir: &Path,
+    sealed_sha_dir: &Path,
+    sealed_payloads: &[SealedPayloadDescriptor],
+    limits: &ResourceLimits,
+) -> Result<()> {
+    let mut expected_digests = BTreeSet::new();
+    for desc in sealed_payloads {
+        desc.validate(limits)?;
+        let mut blob_file = open_regular_file_nofollow(sealed_dir, &desc.content_address)?;
+        let initial_len = blob_file.metadata()?.len();
+        if initial_len != desc.ciphertext_size {
+            return Err(NsepError::IntegrityFailure(format!(
+                "sealed payload `{}` size mismatch: expected {}, actual {initial_len}",
+                desc.logical_path, desc.ciphertext_size
+            )));
+        }
+        let (actual_len, actual_hex, _) =
+            hash_opened_file_chunked(&mut blob_file, limits.stream_chunk_size_bytes)?;
+        let final_len = blob_file.metadata()?.len();
+        if final_len != actual_len || actual_len != desc.ciphertext_size {
+            return Err(NsepError::IntegrityFailure(format!(
+                "sealed payload `{}` size changed concurrently during verification",
+                desc.logical_path
+            )));
+        }
+        if actual_hex != desc.ciphertext_sha256 {
+            return Err(NsepError::IntegrityFailure(format!(
+                "sealed payload `{}` ciphertext SHA-256 mismatch: expected {}, actual {actual_hex}",
+                desc.logical_path, desc.ciphertext_sha256
+            )));
+        }
+        expected_digests.insert(desc.ciphertext_sha256.clone());
+    }
+    verify_sha256_blob_dir_entries(sealed_sha_dir, &expected_digests, "sealed", limits)
+}
+
+fn verify_sha256_blob_dir_entries(
+    sha_dir: &Path,
+    expected_digests: &BTreeSet<String>,
+    dir_label: &str,
+    limits: &ResourceLimits,
+) -> Result<()> {
     let mut seen_blobs = 0usize;
-    for entry in fs::read_dir(payload_sha_dir)? {
+    for entry in fs::read_dir(sha_dir)? {
         let entry = entry?;
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(NsepError::UnsafePath(format!(
-                "unexpected non-regular or symlink entry `{}` in payload/sha256",
+                "unexpected non-regular or symlink entry `{}` in {dir_label}/sha256",
                 path.display()
             )));
         }
@@ -922,24 +2110,24 @@ fn verify_capsule_payloads_and_blobs(
             .ok_or_else(|| NsepError::IntegrityFailure("payload blob count overflow".into()))?;
         if seen_blobs > limits.max_capsule_payload_count {
             return Err(NsepError::InvalidManifest(format!(
-                "payload/sha256 contains more than {} blobs",
+                "{dir_label}/sha256 contains more than {} blobs",
                 limits.max_capsule_payload_count
             )));
         }
         let name = entry.file_name().into_string().map_err(|os| {
             NsepError::UnsafePath(format!(
-                "non-UTF-8 filename `{}` in payload/sha256",
+                "non-UTF-8 filename `{}` in {dir_label}/sha256",
                 os.to_string_lossy()
             ))
         })?;
         if validate_sha256_hex(&name).is_err() {
             return Err(NsepError::IntegrityFailure(format!(
-                "malformed content-addressed payload filename `{name}` in payload/sha256"
+                "malformed content-addressed filename `{name}` in {dir_label}/sha256"
             )));
         }
         if !expected_digests.contains(&name) {
             return Err(NsepError::IntegrityFailure(format!(
-                "unreferenced payload blob `{name}` found in payload/sha256"
+                "unreferenced blob `{name}` found in {dir_label}/sha256"
             )));
         }
     }
@@ -951,6 +2139,32 @@ pub(crate) fn verify_capsule_internal(
     trust_store: &TrustStore,
     target_identity: Option<&EnclaveInstanceIdentity>,
     require_approval: bool,
+    limits: &ResourceLimits,
+    #[cfg(test)] stats_out: Option<&mut Vec<(String, StreamStats)>>,
+) -> Result<VerifiedCapsule> {
+    let policy = OfflineVerificationPolicy {
+        require_approval,
+        ..OfflineVerificationPolicy::default()
+    };
+    verify_capsule_with_policy_internal(
+        capsule_dir,
+        trust_store,
+        target_identity,
+        None,
+        &policy,
+        limits,
+        #[cfg(test)]
+        stats_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_capsule_with_policy_internal(
+    capsule_dir: &Path,
+    trust_store: &TrustStore,
+    target_identity: Option<&EnclaveInstanceIdentity>,
+    recipient_provider: Option<&dyn RecipientKeyProvider>,
+    policy: &OfflineVerificationPolicy,
     limits: &ResourceLimits,
     #[cfg(test)] stats_out: Option<&mut Vec<(String, StreamStats)>>,
 ) -> Result<VerifiedCapsule> {
@@ -985,15 +2199,16 @@ pub(crate) fn verify_capsule_internal(
         ));
     }
 
-    let manifest: CapsuleManifest = from_canonical_cbor(&verified_sig.payload_bytes)?;
-    manifest.validate()?;
-    if manifest.payloads.len() > limits.max_capsule_payload_count {
-        return Err(NsepError::InvalidManifest(format!(
-            "manifest payload count {} exceeds maximum permitted ({})",
-            manifest.payloads.len(),
-            limits.max_capsule_payload_count
-        )));
-    }
+    let doc = CapsuleManifestDocument::from_canonical_cbor_with_limits(
+        &verified_sig.payload_bytes,
+        limits,
+    )?;
+    let manifest = doc.projection();
+    let manifest_v2 = match &doc {
+        CapsuleManifestDocument::V1(_) => None,
+        CapsuleManifestDocument::V2(v2) => Some(v2.as_ref().clone()),
+    };
+    let sealing_mode = doc.sealing_mode();
 
     // Confirm signing vendor key belongs to the manifest's declared vendor_id.
     let matching_signers: Vec<TrustedKeyRecord> = verified_sig
@@ -1008,17 +2223,245 @@ pub(crate) fn verify_capsule_internal(
         )));
     }
 
-    verify_capsule_payloads_and_blobs(
-        &layout.payload_dir,
-        &layout.payload_sha_dir,
-        &manifest,
-        limits,
-        #[cfg(test)]
-        stats_out,
-    )?;
+    // Strict layout-to-manifest cross-validation (no smuggling between v0.1 and v0.2).
+    let mut artifact_digests = BTreeMap::new();
+    let (capsule_format, sealing_state) = match &doc {
+        CapsuleManifestDocument::V1(v1) => {
+            if layout.sealed_dir.is_some()
+                || layout.sbom_path.is_some()
+                || layout.provenance_sig_path.is_some()
+            {
+                return Err(NsepError::IntegrityFailure(
+                    "nsep/v0.1 capsule must not contain sealed/, supply_chain/, or provenance signatures"
+                        .to_string(),
+                ));
+            }
+            let p_dir = layout.payload_dir.as_ref().ok_or_else(|| {
+                NsepError::IntegrityFailure("missing payload/ directory for v0.1 capsule".into())
+            })?;
+            let p_sha_dir = layout.payload_sha_dir.as_ref().ok_or_else(|| {
+                NsepError::IntegrityFailure("missing payload/sha256/ directory".into())
+            })?;
+            verify_capsule_payloads_and_blobs(
+                p_dir,
+                p_sha_dir,
+                v1,
+                limits,
+                #[cfg(test)]
+                stats_out,
+            )?;
+            for entry in &v1.payloads {
+                artifact_digests.insert(
+                    format!("payload/{}", entry.content_address),
+                    entry.sha256.clone(),
+                );
+            }
+            (
+                CapsuleFormatState::V0_1Plaintext,
+                SealingVerificationState::NotSealed,
+            )
+        }
+        CapsuleManifestDocument::V2(v2) => match v2.sealing_mode {
+            SealingMode::Plaintext => {
+                if layout.sealed_dir.is_some() {
+                    return Err(NsepError::IntegrityFailure(
+                        "plaintext v0.2 capsule cannot contain sealed/ directory".to_string(),
+                    ));
+                }
+                let p_dir = layout.payload_dir.as_ref().ok_or_else(|| {
+                    NsepError::IntegrityFailure(
+                        "missing payload/ directory for plaintext v0.2 capsule".into(),
+                    )
+                })?;
+                let p_sha_dir = layout.payload_sha_dir.as_ref().ok_or_else(|| {
+                    NsepError::IntegrityFailure("missing payload/sha256/ directory".into())
+                })?;
+                verify_capsule_payloads_and_blobs(
+                    p_dir,
+                    p_sha_dir,
+                    &manifest,
+                    limits,
+                    #[cfg(test)]
+                    stats_out,
+                )?;
+                for entry in &v2.payloads {
+                    artifact_digests.insert(
+                        format!("payload/{}", entry.content_address),
+                        entry.sha256.clone(),
+                    );
+                }
+                (
+                    CapsuleFormatState::V0_2Plaintext,
+                    SealingVerificationState::NotSealed,
+                )
+            }
+            SealingMode::Sealed => {
+                if layout.payload_dir.is_some() {
+                    return Err(NsepError::SealingError(
+                        "sealed v0.2 capsule must not contain plaintext payload/ directory"
+                            .to_string(),
+                    ));
+                }
+                let s_dir = layout.sealed_dir.as_ref().ok_or_else(|| {
+                    NsepError::SealingError(
+                        "missing sealed/ directory for sealed v0.2 capsule".into(),
+                    )
+                })?;
+                let s_sha_dir = layout.sealed_sha_dir.as_ref().ok_or_else(|| {
+                    NsepError::SealingError("missing sealed/sha256/ directory".into())
+                })?;
+                verify_sealed_blobs(s_dir, s_sha_dir, &v2.sealed_payloads, limits)?;
+                for desc in &v2.sealed_payloads {
+                    artifact_digests.insert(
+                        format!("sealed/{}", desc.content_address),
+                        desc.ciphertext_sha256.clone(),
+                    );
+                }
+                let hdr = v2.sealing.as_ref().ok_or_else(|| {
+                    NsepError::SealingError("sealed v0.2 manifest missing sealing header".into())
+                })?;
+                (
+                    CapsuleFormatState::V0_2Sealed,
+                    SealingVerificationState::SealedCiphertextVerified {
+                        cipher_suite: hdr.cipher_suite.clone(),
+                        seal_context_sha256: hdr.seal_context_sha256.clone(),
+                        recipient_count: hdr.recipients.len(),
+                    },
+                )
+            }
+        },
+    };
+
+    if policy.require_sealed && sealing_mode != SealingMode::Sealed {
+        return Err(NsepError::SealingError(format!(
+            "sealing policy requires a confidentiality-sealed nsep/v0.2 capsule (found {} / {:?})",
+            manifest.protocol_version, sealing_mode
+        )));
+    }
 
     let manifest_sha256 = sha256_hex(&verified_sig.payload_bytes);
     let capsule_digest = format!("sha256:{manifest_sha256}");
+
+    // Supply-chain SBOM verification (fail closed on manifest-vs-disk mismatch).
+    let expected_sbom_ref = manifest_v2
+        .as_ref()
+        .and_then(|v2| v2.supply_chain.as_ref())
+        .and_then(|sc| sc.sbom.as_ref());
+    let verified_sbom = match (expected_sbom_ref, layout.sbom_path.as_ref()) {
+        (Some(sbom_ref), Some(sbom_file)) => {
+            let sbom_bytes = read_bounded_regular_file_nofollow(
+                sbom_file,
+                limits.max_sbom_bytes,
+                BoundedReadKind::SbomJson,
+            )?;
+            let parsed = validate_sbom_json_bytes(&sbom_bytes, Some(sbom_ref), limits)?;
+            Some(parsed)
+        }
+        (Some(_), None) => {
+            return Err(NsepError::SupplyChainError(
+                "manifest declares supply_chain.sbom but supply_chain/sbom.json is missing"
+                    .to_string(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(NsepError::SupplyChainError(
+                "supply_chain/sbom.json exists on disk without authenticated manifest commitment"
+                    .to_string(),
+            ));
+        }
+        (None, None) => None,
+    };
+
+    if policy.require_sbom && verified_sbom.is_none() {
+        return Err(NsepError::SupplyChainError(
+            "verification policy requires an attached verified SBOM (`supply_chain/sbom.json`)"
+                .to_string(),
+        ));
+    }
+    if policy.require_vendor_attested_sbom {
+        match &verified_sbom {
+            Some(sbom) if sbom.completeness.is_vendor_attested() => {}
+            Some(sbom) => {
+                return Err(NsepError::SupplyChainError(format!(
+                    "policy requires `vendor_attested` SBOM, found `{:?}`",
+                    sbom.completeness
+                )));
+            }
+            None => {
+                return Err(NsepError::SupplyChainError(
+                    "policy requires a `vendor_attested` SBOM (none present)".to_string(),
+                ));
+            }
+        }
+    }
+
+    // Supply-chain in-toto / SLSA provenance verification.
+    let expected_prov_attached = manifest_v2
+        .as_ref()
+        .and_then(|v2| v2.supply_chain.as_ref())
+        .is_some_and(|sc| sc.provenance_attached);
+    let verified_provenance = match (expected_prov_attached, layout.provenance_sig_path.as_ref()) {
+        (true, Some(prov_path)) => {
+            let prov_bytes = read_bounded_regular_file_nofollow(
+                prov_path,
+                limits.max_dsse_envelope_bytes,
+                BoundedReadKind::DsseEnvelope,
+            )?;
+            let prov_env = Envelope::from_json(&prov_bytes).map_err(|e| {
+                NsepError::SupplyChainError(format!("invalid provenance DSSE JSON: {e}"))
+            })?;
+            let sealing_str = if sealing_mode == SealingMode::Sealed {
+                "sealed"
+            } else {
+                "plaintext"
+            };
+            let exp_sbom = verified_sbom
+                .as_ref()
+                .map(|s| (s.sbom_sha256.as_str(), s.completeness));
+            let mut full_art = artifact_digests;
+            full_art.insert("manifest.cbor".to_string(), manifest_sha256.clone());
+            if let Some((sbom_sha, _)) = exp_sbom {
+                full_art.insert("supply_chain/sbom.json".to_string(), sbom_sha.to_string());
+            }
+            let binding = ProvenanceBindingExpectation {
+                vendor_id: &manifest.vendor_id,
+                application_id: &manifest.application_id,
+                application_version: &manifest.application_version,
+                release_sequence: manifest.release_sequence,
+                sealing_mode: sealing_str,
+                manifest_sha256: &manifest_sha256,
+                expected_sbom: exp_sbom,
+                artifact_digests: full_art,
+                allow_vendor_release_key: policy.allow_vendor_release_key_for_provenance,
+            };
+            Some(verify_provenance_dsse(
+                &prov_env,
+                trust_store,
+                &binding,
+                limits,
+            )?)
+        }
+        (true, None) => {
+            return Err(NsepError::SupplyChainError(
+                "manifest declares provenance_attached=true but signatures/provenance.dsse.json is missing"
+                    .to_string(),
+            ));
+        }
+        (false, Some(_)) => {
+            return Err(NsepError::SupplyChainError(
+                "signatures/provenance.dsse.json exists without authenticated manifest provenance commitment"
+                    .to_string(),
+            ));
+        }
+        (false, None) => None,
+    };
+
+    if policy.require_provenance && verified_provenance.is_none() {
+        return Err(NsepError::SupplyChainError(
+            "verification policy requires verified DSSE in-toto/SLSA provenance (`signatures/provenance.dsse.json`)"
+                .to_string(),
+        ));
+    }
 
     let mut verified_approvals = Vec::new();
     let mut legacy_unbound_approvals = Vec::new();
@@ -1086,7 +2529,7 @@ pub(crate) fn verify_capsule_internal(
         }
     }
 
-    if require_approval && verified_approvals.is_empty() {
+    if policy.require_approval && verified_approvals.is_empty() {
         if let Some(target) = target_identity {
             if foreign_enclave_approvals > 0 {
                 return Err(NsepError::ApprovalRequired(format!(
@@ -1109,15 +2552,146 @@ pub(crate) fn verify_capsule_internal(
         ));
     }
 
-    Ok(VerifiedCapsule {
+    // Build preliminary VerifiedCapsule so recipient unwrapping can operate only after all
+    // vendor, layout, ciphertext digest, supply-chain, and approval checks have passed.
+    let approval_state = if !verified_approvals.is_empty() {
+        ApprovalVerificationState::VerifiedEnclaveBound {
+            count: verified_approvals.len(),
+            approver_key_ids: verified_approvals
+                .iter()
+                .map(|(a, _)| a.approved_by_key_id.clone())
+                .collect(),
+        }
+    } else {
+        ApprovalVerificationState::NotRequiredAndAbsent {
+            legacy_v1_count: legacy_unbound_approvals.len(),
+        }
+    };
+    let vendor_signer_key_ids: Vec<String> =
+        matching_signers.iter().map(|s| s.key_id.clone()).collect();
+
+    let sbom_state = match &verified_sbom {
+        Some(s) => SbomVerificationState::Verified(s.clone()),
+        None => SbomVerificationState::Absent,
+    };
+    let prov_state = match &verified_provenance {
+        Some(p) => ProvenanceVerificationState::Verified(p.clone()),
+        None => ProvenanceVerificationState::Absent,
+    };
+
+    let mut result = VerifiedCapsule {
         manifest,
+        manifest_v2,
+        sealing_mode,
         manifest_bytes: verified_sig.payload_bytes,
         manifest_sha256,
-        capsule_digest,
+        capsule_digest: capsule_digest.clone(),
         vendor_signers: matching_signers,
         verified_approvals,
         legacy_unbound_approvals,
-    })
+        verified_sbom,
+        verified_provenance,
+        verification_report: OfflineVerificationReport {
+            capsule_format,
+            protocol_version: doc.projection().protocol_version,
+            capsule_digest,
+            vendor_authenticity_verified: true,
+            vendor_signer_key_ids,
+            sealing: sealing_state,
+            recipient_access: RecipientAccessState::NotApplicable,
+            sbom: sbom_state,
+            provenance: prov_state,
+            approvals: approval_state,
+        },
+    };
+
+    let recipient_access = if sealing_mode == SealingMode::Sealed {
+        if let Some(provider) = recipient_provider {
+            if let Some(target) = target_identity {
+                if provider.entity_id() != target.enterprise_id {
+                    return Err(NsepError::TrustViolation(format!(
+                        "recipient provider enterprise `{}` mismatches local enclave enterprise `{}`",
+                        provider.entity_id(),
+                        target.enterprise_id
+                    )));
+                }
+            }
+            let (_dek, _entries) =
+                unwrap_capsule_dek_in_memory(&result, trust_store, provider, limits)?;
+            RecipientAccessState::UnwrappedVerified {
+                recipient_key_id: provider.key_id().to_string(),
+                enterprise_id: provider.entity_id().to_string(),
+                assurance: provider.assurance(),
+            }
+        } else {
+            if policy.require_recipient_unwrap {
+                return Err(NsepError::SealingError(
+                    "verification policy `require_recipient_unwrap` requires an authorized RecipientKeyProvider"
+                        .to_string(),
+                ));
+            }
+            evaluate_recipient_status_without_provider(
+                &result,
+                trust_store,
+                target_identity.map(|t| t.enterprise_id.as_str()),
+            )?
+        }
+    } else {
+        if policy.require_recipient_unwrap {
+            return Err(NsepError::SealingError(
+                "cannot satisfy `require_recipient_unwrap` on an unsealed capsule".to_string(),
+            ));
+        }
+        RecipientAccessState::NotApplicable
+    };
+    result.verification_report.recipient_access = recipient_access;
+    Ok(result)
+}
+
+fn evaluate_recipient_status_without_provider(
+    verified: &VerifiedCapsule,
+    trust_store: &TrustStore,
+    enterprise_id: Option<&str>,
+) -> Result<RecipientAccessState> {
+    let Some(v2) = &verified.manifest_v2 else {
+        return Ok(RecipientAccessState::NotApplicable);
+    };
+    let Some(header) = &v2.sealing else {
+        return Ok(RecipientAccessState::NotApplicable);
+    };
+    let Some(ent_id) = enterprise_id else {
+        return Ok(RecipientAccessState::NoProviderSupplied);
+    };
+
+    let mut revoked_seen: Option<(String, String, u64)> = None;
+    for wrapped in &header.recipients {
+        if wrapped.enterprise_id != ent_id {
+            continue;
+        }
+        if let Some(rec) = trust_store.lookup_recipient(ent_id, &wrapped.recipient_key_id)? {
+            match rec.status {
+                RecipientKeyStatus::Active => {
+                    if rec.public_key_sha256 == wrapped.recipient_public_key_sha256 {
+                        return Ok(RecipientAccessState::MatchedActiveInTrustStore {
+                            recipient_key_id: rec.key_id,
+                            enterprise_id: rec.entity_id,
+                        });
+                    }
+                }
+                RecipientKeyStatus::Revoked { reason, generation } => {
+                    revoked_seen = Some((rec.key_id, reason, generation));
+                }
+            }
+        }
+    }
+    if let Some((key_id, reason, generation)) = revoked_seen {
+        return Ok(RecipientAccessState::RevokedRecipient {
+            recipient_key_id: key_id,
+            reason,
+            generation,
+        });
+    }
+    Ok(RecipientAccessState::MissingAuthorizedRecipient)
 }
 
 /// Signs and writes an enclave-bound v2 [`EnterpriseApproval`] artifact into
@@ -1272,7 +2846,7 @@ fn approve_capsule_unlocked_inner(
     )?;
     let approval = EnterpriseApproval {
         schema_version: crate::manifest::ENTERPRISE_APPROVAL_SCHEMA_VERSION_V2.to_string(),
-        protocol_version: NSEP_PROTOCOL_VERSION.to_string(),
+        protocol_version: verified.manifest.protocol_version.clone(),
         capsule_digest: verified.capsule_digest.clone(),
         manifest_sha256: verified.manifest_sha256.clone(),
         application_id: verified.manifest.application_id.clone(),
@@ -1395,24 +2969,162 @@ pub fn inspect_capsule_with_limits(
 
     let manifest_sha256 = sha256_hex(&manifest_bytes);
     let manifest_digest = format!("sha256:{manifest_sha256}");
-    let manifest: CapsuleManifest = from_canonical_cbor(&manifest_bytes)?;
-    manifest.validate()?;
-    if manifest.payloads.len() > limits.max_capsule_payload_count {
-        return Err(NsepError::InvalidManifest(format!(
-            "manifest payload count {} exceeds maximum permitted ({})",
-            manifest.payloads.len(),
-            limits.max_capsule_payload_count
-        )));
+    let doc = CapsuleManifestDocument::from_canonical_cbor_with_limits(&manifest_bytes, limits)?;
+    let manifest = doc.projection();
+    let (manifest_v2, sealing_mode, sealed_payload_count, recipient_key_ids) = match &doc {
+        CapsuleManifestDocument::V1(_) => (None, SealingMode::Plaintext, 0usize, Vec::new()),
+        CapsuleManifestDocument::V2(v2) => {
+            let rcpt_ids = v2
+                .sealing
+                .as_ref()
+                .map(|h| {
+                    h.recipients
+                        .iter()
+                        .map(|r| r.recipient_key_id.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            (
+                Some(v2.as_ref().clone()),
+                v2.sealing_mode,
+                v2.sealed_payloads.len(),
+                rcpt_ids,
+            )
+        }
+    };
+
+    match &doc {
+        CapsuleManifestDocument::V1(v1) => {
+            if layout.sealed_dir.is_some()
+                || layout.sbom_path.is_some()
+                || layout.provenance_sig_path.is_some()
+            {
+                return Err(NsepError::IntegrityFailure(
+                    "nsep/v0.1 capsule contains unsupported v0.2 layout entries".to_string(),
+                ));
+            }
+            let p_dir = layout
+                .payload_dir
+                .as_ref()
+                .ok_or_else(|| NsepError::IntegrityFailure("missing payload/ directory".into()))?;
+            let p_sha_dir = layout.payload_sha_dir.as_ref().ok_or_else(|| {
+                NsepError::IntegrityFailure("missing payload/sha256/ directory".into())
+            })?;
+            verify_capsule_payloads_and_blobs(
+                p_dir,
+                p_sha_dir,
+                v1,
+                limits,
+                #[cfg(test)]
+                None,
+            )?;
+        }
+        CapsuleManifestDocument::V2(v2) => match v2.sealing_mode {
+            SealingMode::Plaintext => {
+                if layout.sealed_dir.is_some() {
+                    return Err(NsepError::IntegrityFailure(
+                        "plaintext v0.2 capsule cannot contain sealed/ directory".to_string(),
+                    ));
+                }
+                let p_dir = layout.payload_dir.as_ref().ok_or_else(|| {
+                    NsepError::IntegrityFailure("missing payload/ directory".into())
+                })?;
+                let p_sha_dir = layout.payload_sha_dir.as_ref().ok_or_else(|| {
+                    NsepError::IntegrityFailure("missing payload/sha256/ directory".into())
+                })?;
+                verify_capsule_payloads_and_blobs(
+                    p_dir,
+                    p_sha_dir,
+                    &manifest,
+                    limits,
+                    #[cfg(test)]
+                    None,
+                )?;
+            }
+            SealingMode::Sealed => {
+                if layout.payload_dir.is_some() {
+                    return Err(NsepError::SealingError(
+                        "sealed v0.2 capsule must not contain payload/ directory".to_string(),
+                    ));
+                }
+                let s_dir = layout
+                    .sealed_dir
+                    .as_ref()
+                    .ok_or_else(|| NsepError::SealingError("missing sealed/ directory".into()))?;
+                let s_sha_dir = layout.sealed_sha_dir.as_ref().ok_or_else(|| {
+                    NsepError::SealingError("missing sealed/sha256/ directory".into())
+                })?;
+                verify_sealed_blobs(s_dir, s_sha_dir, &v2.sealed_payloads, limits)?;
+            }
+        },
     }
 
-    verify_capsule_payloads_and_blobs(
-        &layout.payload_dir,
-        &layout.payload_sha_dir,
-        &manifest,
-        limits,
-        #[cfg(test)]
-        None,
-    )?;
+    let expected_sbom_ref = manifest_v2
+        .as_ref()
+        .and_then(|v2| v2.supply_chain.as_ref())
+        .and_then(|sc| sc.sbom.as_ref());
+    let sbom = match (expected_sbom_ref, layout.sbom_path.as_ref()) {
+        (Some(sbom_ref), Some(sbom_path)) => {
+            let sbom_bytes = read_bounded_regular_file_nofollow(
+                sbom_path,
+                limits.max_sbom_bytes,
+                BoundedReadKind::SbomJson,
+            )?;
+            Some(validate_sbom_json_bytes(
+                &sbom_bytes,
+                Some(sbom_ref),
+                limits,
+            )?)
+        }
+        (Some(_), None) => {
+            return Err(NsepError::SupplyChainError(
+                "manifest declares supply_chain.sbom but supply_chain/sbom.json is missing"
+                    .to_string(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(NsepError::SupplyChainError(
+                "supply_chain/sbom.json exists without manifest commitment".to_string(),
+            ));
+        }
+        (None, None) => None,
+    };
+
+    let expected_prov_attached = manifest_v2
+        .as_ref()
+        .and_then(|v2| v2.supply_chain.as_ref())
+        .is_some_and(|sc| sc.provenance_attached);
+    let provenance_keyids = match (expected_prov_attached, layout.provenance_sig_path.as_ref()) {
+        (true, Some(prov_path)) => {
+            let prov_bytes = read_bounded_regular_file_nofollow(
+                prov_path,
+                limits.max_dsse_envelope_bytes,
+                BoundedReadKind::DsseEnvelope,
+            )?;
+            let prov_env = Envelope::from_json(&prov_bytes)
+                .map_err(|e| NsepError::SupplyChainError(e.to_string()))?;
+            if prov_env.payload_type != IN_TOTO_DSSE_PAYLOAD_TYPE || prov_env.signatures.is_empty()
+            {
+                return Err(NsepError::SupplyChainError(
+                    "invalid provenance DSSE envelope payloadType or missing signatures"
+                        .to_string(),
+                ));
+            }
+            prov_env.signatures.into_iter().map(|s| s.keyid).collect()
+        }
+        (true, None) => {
+            return Err(NsepError::SupplyChainError(
+                "manifest declares provenance_attached=true without signatures/provenance.dsse.json"
+                    .to_string(),
+            ));
+        }
+        (false, Some(_)) => {
+            return Err(NsepError::SupplyChainError(
+                "signatures/provenance.dsse.json exists without manifest commitment".to_string(),
+            ));
+        }
+        (false, None) => Vec::new(),
+    };
 
     let mut approval_files = Vec::with_capacity(layout.approval_paths.len());
     for app_path in layout.approval_paths {
@@ -1449,10 +3161,18 @@ pub fn inspect_capsule_with_limits(
         }
     }
 
+    let protocol_version = manifest.protocol_version.clone();
     Ok(CapsuleInspection {
-        encoding_note: "Human-readable JSON projection with strict layout, manifest, and payload integrity checks (signatures unverified against TrustStore; run `verify` to authenticate).".to_string(),
+        encoding_note: "Human-readable JSON projection with strict layout, manifest, supply-chain metadata, and payload/ciphertext integrity checks (signatures unverified against TrustStore; run `verify` to authenticate).".to_string(),
+        protocol_version,
+        sealing_mode,
+        sealed_payload_count,
+        recipient_key_ids,
         manifest_digest,
         manifest,
+        manifest_v2,
+        sbom,
+        provenance_keyids,
         vendor_signature_payload_type: env.payload_type,
         vendor_signature_keyids: env.signatures.into_iter().map(|s| s.keyid).collect(),
         approval_files,

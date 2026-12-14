@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 use crate::capsule::{
-    ensure_regular_dir_no_symlink, verify_capsule_internal, verify_capsule_with_enclave_lock,
-    verify_capsule_with_limits, VerifiedCapsule,
+    ensure_regular_dir_no_symlink, unwrap_owned_unsealed_capsule, verify_capsule_with_enclave_lock,
+    verify_capsule_with_limits, verify_capsule_with_policy, verify_capsule_with_policy_internal,
+    verify_capsule_with_policy_under_enclave_lock, OfflineVerificationPolicy, VerifiedCapsule,
 };
 use crate::cbor::{sha256_hex, sha256_prefixed, to_canonical_cbor};
 use crate::error::{NsepError, Result};
@@ -34,7 +35,7 @@ use crate::lock::{
     detect_enclave_root_for_capsule, EnclaveLockGuard, EnclaveLockProof, LockMode,
 };
 use crate::manifest::{
-    normalize_relative_path, validate_non_empty_identifier, validate_sha256_hex,
+    normalize_relative_path, validate_non_empty_identifier, validate_sha256_hex, SealingMode,
 };
 use crate::metering::{migrate_legacy_metering_if_present_locked, UsageEvent, UsageLedger};
 use crate::oci_runtime::bundle::cleanup_bundle_dir_path;
@@ -50,10 +51,21 @@ use crate::providers::{
     validate_runtime_capabilities_for_requirements, AntiRollbackState, AntiRollbackStore,
     AttestationAssurance, AttestationProvider, DeploymentExecutionResult, DeploymentSpec,
     EnclaveIdentityAssurance, EnclaveIdentityProvider, EnclaveInstanceIdentity,
-    FileAntiRollbackStore, LocalSoftwareEnclaveIdentityProvider, RuntimeSimulationKind,
-    SimulatedAttestationProvider, StagedPayloadExpectation, WorkloadRuntime,
+    FileAntiRollbackStore, LocalSoftwareEnclaveIdentityProvider, RecipientKeyProvider,
+    RuntimeSimulationKind, SimulatedAttestationProvider, StagedPayloadExpectation, WorkloadRuntime,
 };
-use crate::trust::TrustStore;
+use crate::sealing::{stream_decrypt_sealed_payload_to_file, OwnedUnsealedCapsule};
+use crate::trust::{KeyRole, TrustStore};
+
+/// Policy and recipient key custody options passed to Phase 2-B/2-C control-plane workflows.
+#[derive(Clone, Default)]
+pub struct ControlPlaneOptions<'a> {
+    /// Fail-closed verification policy (`require_sealed`, `require_sbom`, `require_provenance`, etc.).
+    pub policy: OfflineVerificationPolicy,
+    /// Optional enterprise recipient decryption key provider used to authorize and decrypt
+    /// confidentiality-sealed `nsep/v0.2` capsules during verification or staging.
+    pub recipient_provider: Option<&'a dyn RecipientKeyProvider>,
+}
 
 /// Format identifier for non-authoritative imported capsule inventory records.
 pub const IMPORTED_CAPSULE_FORMAT_VERSION: &str = "nsep-imported-capsule/v1";
@@ -398,8 +410,65 @@ pub fn import_capsule_to_local_enclave_at_trust_store_path(
     enclave_dir: &Path,
     trust_store_path: &Path,
 ) -> Result<ImportedCapsuleSummary> {
+    import_capsule_to_local_enclave_with_options_at_trust_store_path(
+        source_capsule_dir,
+        enclave_dir,
+        trust_store_path,
+        &ControlPlaneOptions::default(),
+    )
+}
+
+/// Enforces explicit Phase 2-B/2-C [`ControlPlaneOptions`] while importing a capsule into a local
+/// enclave directory under Level-0 `TrustStore` lock and exclusive enclave lock.
+pub fn import_capsule_to_local_enclave_with_options_at_trust_store_path(
+    source_capsule_dir: &Path,
+    enclave_dir: &Path,
+    trust_store_path: &Path,
+    options: &ControlPlaneOptions<'_>,
+) -> Result<ImportedCapsuleSummary> {
     let locked_ts = TrustStore::open_locked(trust_store_path)?;
-    import_capsule_to_local_enclave(source_capsule_dir, enclave_dir, locked_ts.store())
+    let limits = ResourceLimits::default();
+    let verified = verify_capsule_with_policy(
+        source_capsule_dir,
+        locked_ts.store(),
+        None,
+        options.recipient_provider,
+        &options.policy,
+        &limits,
+    )?;
+
+    match fs::symlink_metadata(enclave_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(NsepError::UnsafePath(format!(
+                    "enclave_dir `{}` must be a regular directory (not a symlink)",
+                    enclave_dir.display()
+                )));
+            }
+            ensure_dir_nofollow(enclave_dir)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let clean = validate_new_dir_output_path_syntax(enclave_dir)?;
+            check_no_intermediate_user_symlinks(path_parent_or_dot(&clean))?;
+            ensure_private_dir_nofollow(&clean)?;
+        }
+        Err(e) => return Err(NsepError::Io(e)),
+    }
+
+    let lock = acquire_enclave_lock(enclave_dir, LockMode::Exclusive, default_lock_wait())?;
+    let anti_rb = FileAntiRollbackStore::new(enclave_dir.join("anti_rollback"))?;
+    import_capsule_locked(
+        &lock.proof(),
+        source_capsule_dir,
+        enclave_dir,
+        locked_ts.store(),
+        &anti_rb,
+        &verified,
+        &limits,
+        #[cfg(test)]
+        None,
+        None,
+    )
 }
 
 fn load_enclave_identity_if_initialized_locked(
@@ -547,6 +616,26 @@ pub fn deploy_for_local_enclave(
     expected_enclave_id: Option<&str>,
     runtime: &dyn WorkloadRuntime,
 ) -> Result<DeploymentSummary> {
+    deploy_for_local_enclave_with_options(
+        capsule_digest,
+        enclave_dir,
+        trust_store,
+        expected_enclave_id,
+        runtime,
+        &ControlPlaneOptions::default(),
+    )
+}
+
+/// Option-aware [`deploy_for_local_enclave`] supporting Phase 2-B recipient key unwrapping and
+/// Phase 2-C supply-chain enforcement policy under continuous exclusive enclave lock.
+pub fn deploy_for_local_enclave_with_options(
+    capsule_digest: &str,
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+    expected_enclave_id: Option<&str>,
+    runtime: &dyn WorkloadRuntime,
+    options: &ControlPlaneOptions<'_>,
+) -> Result<DeploymentSummary> {
     let limits = ResourceLimits::default();
     limits.validate()?;
     let _ = parse_capsule_digest(capsule_digest)?;
@@ -582,7 +671,7 @@ pub fn deploy_for_local_enclave(
     }
     let attestation = SimulatedAttestationProvider::for_enclave(&identity)?;
     let anti_rb = FileAntiRollbackStore::new(enclave_dir.join("anti_rollback"))?;
-    deploy_capsule_locked(
+    deploy_capsule_locked_with_options(
         &lock,
         capsule_digest,
         enclave_dir,
@@ -592,6 +681,7 @@ pub fn deploy_for_local_enclave(
         &anti_rb,
         runtime,
         &limits,
+        options,
         #[cfg(test)]
         None,
     )
@@ -606,13 +696,34 @@ pub fn deploy_for_local_enclave_at_trust_store_path(
     expected_enclave_id: Option<&str>,
     runtime: &dyn WorkloadRuntime,
 ) -> Result<DeploymentSummary> {
+    deploy_for_local_enclave_with_options_at_trust_store_path(
+        capsule_digest,
+        enclave_dir,
+        trust_store_path,
+        expected_enclave_id,
+        runtime,
+        &ControlPlaneOptions::default(),
+    )
+}
+
+/// Option-aware variant of [`deploy_for_local_enclave_at_trust_store_path`] continuously holding
+/// Level-0 `TrustStore` read lock and exclusive enclave lock across policy, unwrap, and execution.
+pub fn deploy_for_local_enclave_with_options_at_trust_store_path(
+    capsule_digest: &str,
+    enclave_dir: &Path,
+    trust_store_path: &Path,
+    expected_enclave_id: Option<&str>,
+    runtime: &dyn WorkloadRuntime,
+    options: &ControlPlaneOptions<'_>,
+) -> Result<DeploymentSummary> {
     let locked_ts = TrustStore::open_locked(trust_store_path)?;
-    deploy_for_local_enclave(
+    deploy_for_local_enclave_with_options(
         capsule_digest,
         enclave_dir,
         locked_ts.store(),
         expected_enclave_id,
         runtime,
+        options,
     )
 }
 
@@ -670,6 +781,36 @@ fn deploy_capsule_locked(
     limits: &ResourceLimits,
     #[cfg(test)] activation_fault: Option<ActivationFaultPoint>,
 ) -> Result<DeploymentSummary> {
+    deploy_capsule_locked_with_options(
+        lock,
+        capsule_digest,
+        enclave_dir,
+        trust_store,
+        identity_provider,
+        attestation_provider,
+        anti_rollback,
+        runtime,
+        limits,
+        &ControlPlaneOptions::default(),
+        #[cfg(test)]
+        activation_fault,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deploy_capsule_locked_with_options(
+    lock: &EnclaveLockGuard,
+    capsule_digest: &str,
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+    identity_provider: &dyn EnclaveIdentityProvider,
+    attestation_provider: &dyn AttestationProvider,
+    anti_rollback: &dyn AntiRollbackStore,
+    runtime: &dyn WorkloadRuntime,
+    limits: &ResourceLimits,
+    options: &ControlPlaneOptions<'_>,
+    #[cfg(test)] activation_fault: Option<ActivationFaultPoint>,
+) -> Result<DeploymentSummary> {
     let lock_proof = lock.proof();
     if !lock_proof.is_exclusive() {
         return Err(NsepError::LockError(
@@ -687,12 +828,19 @@ fn deploy_capsule_locked(
     let (expected_sha256, expected_digest) = parse_capsule_digest(capsule_digest)?;
     let enclave_capsule_dir = resolve_enclave_capsule_dir(enclave_dir, &expected_sha256)?;
 
-    let verified = verify_capsule_with_enclave_lock(
+    // Enforce deployment policy; approval is mandatory regardless of caller options, and DEK unwrap
+    // is deferred strictly until after floor, capability, and attestation checks succeed.
+    let mut deploy_policy = options.policy.clone();
+    deploy_policy.require_approval = true;
+    deploy_policy.require_recipient_unwrap = false;
+
+    let verified = verify_capsule_with_policy_under_enclave_lock(
         &lock_proof,
         &enclave_capsule_dir,
         trust_store,
         Some(&local_identity),
-        true,
+        None,
+        &deploy_policy,
         limits,
     )?;
     if verified.manifest_sha256 != expected_sha256 || verified.capsule_digest != expected_digest {
@@ -855,9 +1003,40 @@ fn deploy_capsule_locked(
         None
     };
 
+    // Only AFTER layout, vendor signature, ciphertext digests, supply-chain checks, enclave
+    // approval, anti-rollback floor, execution requirements, and attestation succeed may we unwrap
+    // the capsule DEK for staging/execution.
+    let unsealed = if verified.is_sealed() {
+        let provider = options.recipient_provider.ok_or_else(|| {
+            NsepError::SealingError(
+                "deploying a confidentiality-sealed nsep/v0.2 capsule requires an authorized enterprise RecipientKeyProvider"
+                    .to_string(),
+            )
+        })?;
+        if provider.entity_id() != local_identity.enterprise_id {
+            return Err(NsepError::TrustViolation(format!(
+                "recipient key enterprise `{}` does not match enclave enterprise `{}`",
+                provider.entity_id(),
+                local_identity.enterprise_id
+            )));
+        }
+        Some(unwrap_owned_unsealed_capsule(
+            &verified,
+            trust_store,
+            provider,
+            limits,
+        )?)
+    } else if options.policy.require_recipient_unwrap {
+        return Err(NsepError::SealingError(
+            "policy requires recipient unwrap on an unsealed capsule".to_string(),
+        ));
+    } else {
+        None
+    };
+
     let (execution, oci_outcome, record, usage_event) = if let Some(oci) = runtime.as_oci_adapter()
     {
-        let (execution, outcome, mut exec_tx) = oci.execute_capsule_locked(
+        let exec_res = oci.execute_capsule_locked(
             &lock_proof,
             enclave_dir,
             &enclave_capsule_dir,
@@ -866,7 +1045,10 @@ fn deploy_capsule_locked(
             &scope_id,
             effective_assurance,
             limits,
-        )?;
+            unsealed.as_ref(),
+        );
+        drop(unsealed);
+        let (execution, outcome, mut exec_tx) = exec_res?;
 
         #[cfg(test)]
         if matches!(
@@ -911,8 +1093,16 @@ fn deploy_capsule_locked(
         PendingExecutionTx::remove_locked(&lock_proof, enclave_dir, &scope_id)?;
         (execution, Some(outcome), record, usage_event)
     } else {
-        let staged =
-            stage_verified_payloads(&lock_proof, &enclave_capsule_dir, enclave_dir, &verified)?;
+        let staged_res = stage_verified_payloads_with_hook_and_unsealed(
+            &lock_proof,
+            &enclave_capsule_dir,
+            enclave_dir,
+            &verified,
+            None,
+            unsealed.as_ref(),
+        );
+        drop(unsealed);
+        let staged = staged_res?;
 
         let spec = DeploymentSpec {
             application_id: verified.manifest.application_id.clone(),
@@ -982,6 +1172,26 @@ pub fn update_for_local_enclave(
     expected_enclave_id: Option<&str>,
     runtime: &dyn WorkloadRuntime,
 ) -> Result<DeploymentSummary> {
+    update_for_local_enclave_with_options(
+        update_capsule_dir,
+        enclave_dir,
+        trust_store,
+        expected_enclave_id,
+        runtime,
+        &ControlPlaneOptions::default(),
+    )
+}
+
+/// Option-aware variant of [`update_for_local_enclave`] enforcing Phase 2-B/2-C policies and
+/// enterprise recipient key unwrapping continuously under exclusive enclave lock.
+pub fn update_for_local_enclave_with_options(
+    update_capsule_dir: &Path,
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+    expected_enclave_id: Option<&str>,
+    runtime: &dyn WorkloadRuntime,
+    options: &ControlPlaneOptions<'_>,
+) -> Result<DeploymentSummary> {
     if let Some(cli_id) = expected_enclave_id {
         validate_non_empty_identifier("enclave_id", cli_id)?;
     }
@@ -1015,7 +1225,7 @@ pub fn update_for_local_enclave(
     }
     let attestation = SimulatedAttestationProvider::for_enclave(&identity)?;
     let anti_rb = FileAntiRollbackStore::new(enclave_dir.join("anti_rollback"))?;
-    update_capsule_locked(
+    update_capsule_locked_with_options(
         &lock,
         update_capsule_dir,
         enclave_dir,
@@ -1024,6 +1234,7 @@ pub fn update_for_local_enclave(
         &attestation,
         &anti_rb,
         runtime,
+        options,
     )
 }
 
@@ -1036,13 +1247,34 @@ pub fn update_for_local_enclave_at_trust_store_path(
     expected_enclave_id: Option<&str>,
     runtime: &dyn WorkloadRuntime,
 ) -> Result<DeploymentSummary> {
+    update_for_local_enclave_with_options_at_trust_store_path(
+        update_capsule_dir,
+        enclave_dir,
+        trust_store_path,
+        expected_enclave_id,
+        runtime,
+        &ControlPlaneOptions::default(),
+    )
+}
+
+/// Option-aware [`update_for_local_enclave_at_trust_store_path`] continuously holding Level-0
+/// `TrustStore` lock and exclusive enclave lock across policy checks, sealing unwrap, and commit.
+pub fn update_for_local_enclave_with_options_at_trust_store_path(
+    update_capsule_dir: &Path,
+    enclave_dir: &Path,
+    trust_store_path: &Path,
+    expected_enclave_id: Option<&str>,
+    runtime: &dyn WorkloadRuntime,
+    options: &ControlPlaneOptions<'_>,
+) -> Result<DeploymentSummary> {
     let locked_ts = TrustStore::open_locked(trust_store_path)?;
-    update_for_local_enclave(
+    update_for_local_enclave_with_options(
         update_capsule_dir,
         enclave_dir,
         locked_ts.store(),
         expected_enclave_id,
         runtime,
+        options,
     )
 }
 
@@ -1094,6 +1326,31 @@ fn update_capsule_locked(
     anti_rollback: &dyn AntiRollbackStore,
     runtime: &dyn WorkloadRuntime,
 ) -> Result<DeploymentSummary> {
+    update_capsule_locked_with_options(
+        lock,
+        update_capsule_dir,
+        enclave_dir,
+        trust_store,
+        identity_provider,
+        attestation_provider,
+        anti_rollback,
+        runtime,
+        &ControlPlaneOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_capsule_locked_with_options(
+    lock: &EnclaveLockGuard,
+    update_capsule_dir: &Path,
+    enclave_dir: &Path,
+    trust_store: &TrustStore,
+    identity_provider: &dyn EnclaveIdentityProvider,
+    attestation_provider: &dyn AttestationProvider,
+    anti_rollback: &dyn AntiRollbackStore,
+    runtime: &dyn WorkloadRuntime,
+    options: &ControlPlaneOptions<'_>,
+) -> Result<DeploymentSummary> {
     let lock_proof = lock.proof();
     let limits = ResourceLimits::default();
     let local_identity = validate_enclave_identity_and_challenge_with_trust_store_locked(
@@ -1110,11 +1367,16 @@ fn update_capsule_locked(
         None
     };
 
-    let candidate = verify_capsule_internal(
+    let mut update_policy = options.policy.clone();
+    update_policy.require_approval = true;
+    update_policy.require_recipient_unwrap = false;
+
+    let candidate = verify_capsule_with_policy_internal(
         update_capsule_dir,
         trust_store,
         Some(&local_identity),
-        true,
+        None,
+        &update_policy,
         &limits,
         #[cfg(test)]
         None,
@@ -1160,7 +1422,7 @@ fn update_capsule_locked(
     )?;
     drop(ext_cap_guard);
 
-    deploy_capsule_locked(
+    deploy_capsule_locked_with_options(
         lock,
         &candidate.capsule_digest,
         enclave_dir,
@@ -1170,6 +1432,7 @@ fn update_capsule_locked(
         anti_rollback,
         runtime,
         &limits,
+        options,
         #[cfg(test)]
         None,
     )
@@ -1181,15 +1444,24 @@ fn update_capsule_locked(
 ///
 /// If any payload fails validation or copying, the temporary staging directory is cleaned up
 /// automatically when the internal [`PrivateTempDir`] drops without affecting unrelated directories.
+#[cfg(test)]
 pub(crate) fn stage_verified_payloads(
     enclave_lock: &EnclaveLockProof<'_>,
     capsule_dir: &Path,
     enclave_dir: &Path,
     verified: &VerifiedCapsule,
 ) -> Result<StagedWorkload> {
-    stage_verified_payloads_with_hook(enclave_lock, capsule_dir, enclave_dir, verified, None)
+    stage_verified_payloads_with_hook_and_unsealed(
+        enclave_lock,
+        capsule_dir,
+        enclave_dir,
+        verified,
+        None,
+        None,
+    )
 }
 
+#[cfg(test)]
 pub(crate) fn stage_verified_payloads_with_hook(
     enclave_lock: &EnclaveLockProof<'_>,
     capsule_dir: &Path,
@@ -1197,22 +1469,49 @@ pub(crate) fn stage_verified_payloads_with_hook(
     verified: &VerifiedCapsule,
     write_hook: Option<WriteCorruptionHook<'_>>,
 ) -> Result<StagedWorkload> {
+    stage_verified_payloads_with_hook_and_unsealed(
+        enclave_lock,
+        capsule_dir,
+        enclave_dir,
+        verified,
+        write_hook,
+        None,
+    )
+}
+
+pub(crate) fn stage_verified_payloads_with_hook_and_unsealed(
+    enclave_lock: &EnclaveLockProof<'_>,
+    capsule_dir: &Path,
+    enclave_dir: &Path,
+    verified: &VerifiedCapsule,
+    write_hook: Option<WriteCorruptionHook<'_>>,
+    unsealed: Option<&OwnedUnsealedCapsule>,
+) -> Result<StagedWorkload> {
     if !enclave_lock.is_exclusive() {
         return Err(NsepError::LockError(
             "internal error: stage_verified_payloads requires an exclusive enclave lock"
                 .to_string(),
         ));
     }
-    verified.manifest.validate()?;
+    let limits = ResourceLimits::default();
+    verified.validate_with_limits(&limits)?;
+
     if let Some(entrypoint) = &verified.manifest.execution_requirements.entrypoint {
         let norm_entry = normalize_relative_path(entrypoint)?;
-        if &norm_entry != entrypoint
-            || !verified
+        let entry_found = if verified.sealing_mode == SealingMode::Sealed {
+            verified.manifest_v2.as_ref().is_some_and(|v2| {
+                v2.sealed_payloads
+                    .iter()
+                    .any(|p| &p.logical_path == entrypoint)
+            })
+        } else {
+            verified
                 .manifest
                 .payloads
                 .iter()
                 .any(|p| &p.logical_path == entrypoint)
-        {
+        };
+        if &norm_entry != entrypoint || !entry_found {
             return Err(NsepError::InvalidManifest(format!(
                 "entrypoint `{entrypoint}` is not an authenticated capsule payload"
             )));
@@ -1228,69 +1527,136 @@ pub(crate) fn stage_verified_payloads_with_hook(
     let temp_dir = create_private_temp_dir_nofollow(&staging_root, "stage-")?;
     verify_private_staging_dir(temp_dir.path())?;
 
-    let limits = ResourceLimits::default();
-    if verified.manifest.payloads.len() > limits.max_capsule_payload_count {
-        return Err(NsepError::InvalidManifest(format!(
-            "capsule payload count {} exceeds staging maximum ({})",
-            verified.manifest.payloads.len(),
-            limits.max_capsule_payload_count
-        )));
-    }
     let mut expected_payloads = BTreeMap::new();
     let mut staged_total_bytes = 0u64;
-    for entry in &verified.manifest.payloads {
-        validate_single_payload_size(
-            entry.size,
-            limits.max_capsule_payload_file_bytes,
-            &entry.logical_path,
-        )?;
-        staged_total_bytes = checked_accumulate_payload_bytes(
-            staged_total_bytes,
-            entry.size,
-            limits.max_capsule_total_bytes,
-            &entry.logical_path,
-        )?;
-        let norm_path = normalize_relative_path(&entry.logical_path)?;
-        if norm_path != entry.logical_path {
-            return Err(NsepError::UnsafePath(format!(
-                "non-canonical payload path `{}`",
-                entry.logical_path
-            )));
-        }
-        validate_sha256_hex(&entry.sha256)?;
-        let expected_addr = format!("sha256/{}", entry.sha256);
-        if entry.content_address != expected_addr {
+
+    if verified.sealing_mode == SealingMode::Sealed {
+        let v2 = verified.manifest_v2.as_ref().ok_or_else(|| {
+            NsepError::SealingError("sealed capsule missing manifest_v2".to_string())
+        })?;
+        let material = unsealed.ok_or_else(|| {
+            NsepError::SealingError(
+                "sealed capsule cannot stage payloads without authorized recipient unwrapping"
+                    .to_string(),
+            )
+        })?;
+        if v2.sealed_payloads.len() > limits.max_capsule_payload_count {
             return Err(NsepError::InvalidManifest(format!(
-                "payload `{}` content_address mismatch",
-                entry.logical_path
+                "sealed capsule payload count {} exceeds staging maximum ({})",
+                v2.sealed_payloads.len(),
+                limits.max_capsule_payload_count
             )));
         }
+        for desc in &v2.sealed_payloads {
+            let norm_path = normalize_relative_path(&desc.logical_path)?;
+            if norm_path != desc.logical_path {
+                return Err(NsepError::UnsafePath(format!(
+                    "non-canonical payload path `{}`",
+                    desc.logical_path
+                )));
+            }
+            let pt_entry = material.digests.get(&norm_path).ok_or_else(|| {
+                NsepError::SealingError(format!(
+                    "decrypted digest table missing sealed payload `{norm_path}`"
+                ))
+            })?;
+            validate_single_payload_size(
+                pt_entry.plaintext_size,
+                limits.max_capsule_payload_file_bytes,
+                &norm_path,
+            )?;
+            staged_total_bytes = checked_accumulate_payload_bytes(
+                staged_total_bytes,
+                pt_entry.plaintext_size,
+                limits.max_capsule_total_bytes,
+                &norm_path,
+            )?;
 
-        let src_rel = format!("payload/{}", entry.content_address);
-        let mut src_file = open_regular_file_nofollow(capsule_dir, &src_rel)?;
-        let mut dst_file = create_staged_file_nofollow(temp_dir.path(), &entry.logical_path)?;
+            let src_rel = format!("sealed/{}", desc.content_address);
+            let mut src_file = open_regular_file_nofollow(capsule_dir, &src_rel)?;
+            let mut dst_file = create_staged_file_nofollow(temp_dir.path(), &norm_path)?;
+            stream_decrypt_sealed_payload_to_file(
+                &mut src_file,
+                &mut dst_file,
+                desc,
+                pt_entry,
+                &material.dek,
+                &material.hkdf_salt,
+                &material.seal_context_sha256,
+                &limits,
+            )?;
+            set_staged_file_permissions(&dst_file, desc.executable)?;
 
-        stream_copy_and_verify_with_hook(
-            &mut src_file,
-            &mut dst_file,
-            entry.size,
-            &entry.sha256,
-            &entry.logical_path,
-            write_hook,
-        )?;
+            expected_payloads.insert(
+                norm_path,
+                StagedPayloadExpectation {
+                    size: pt_entry.plaintext_size,
+                    sha256: pt_entry.plaintext_sha256.clone(),
+                },
+            );
+        }
+    } else {
+        if verified.manifest.payloads.len() > limits.max_capsule_payload_count {
+            return Err(NsepError::InvalidManifest(format!(
+                "capsule payload count {} exceeds staging maximum ({})",
+                verified.manifest.payloads.len(),
+                limits.max_capsule_payload_count
+            )));
+        }
+        for entry in &verified.manifest.payloads {
+            validate_single_payload_size(
+                entry.size,
+                limits.max_capsule_payload_file_bytes,
+                &entry.logical_path,
+            )?;
+            staged_total_bytes = checked_accumulate_payload_bytes(
+                staged_total_bytes,
+                entry.size,
+                limits.max_capsule_total_bytes,
+                &entry.logical_path,
+            )?;
+            let norm_path = normalize_relative_path(&entry.logical_path)?;
+            if norm_path != entry.logical_path {
+                return Err(NsepError::UnsafePath(format!(
+                    "non-canonical payload path `{}`",
+                    entry.logical_path
+                )));
+            }
+            validate_sha256_hex(&entry.sha256)?;
+            let expected_addr = format!("sha256/{}", entry.sha256);
+            if entry.content_address != expected_addr {
+                return Err(NsepError::InvalidManifest(format!(
+                    "payload `{}` content_address mismatch",
+                    entry.logical_path
+                )));
+            }
 
-        let is_executable = Some(&entry.logical_path)
-            == verified.manifest.execution_requirements.entrypoint.as_ref()
-            || entry.media_type == "application/x-sh";
-        set_staged_file_permissions(&dst_file, is_executable)?;
+            let src_rel = format!("payload/{}", entry.content_address);
+            let mut src_file = open_regular_file_nofollow(capsule_dir, &src_rel)?;
+            let mut dst_file = create_staged_file_nofollow(temp_dir.path(), &entry.logical_path)?;
 
-        expected_payloads.insert(
-            entry.logical_path.clone(),
-            StagedPayloadExpectation {
-                size: entry.size,
-                sha256: entry.sha256.clone(),
-            },
-        );
+            stream_copy_and_verify_with_hook(
+                &mut src_file,
+                &mut dst_file,
+                entry.size,
+                &entry.sha256,
+                &entry.logical_path,
+                write_hook,
+            )?;
+
+            let is_executable = Some(&entry.logical_path)
+                == verified.manifest.execution_requirements.entrypoint.as_ref()
+                || entry.media_type == "application/x-sh";
+            set_staged_file_permissions(&dst_file, is_executable)?;
+
+            expected_payloads.insert(
+                entry.logical_path.clone(),
+                StagedPayloadExpectation {
+                    size: entry.size,
+                    sha256: entry.sha256.clone(),
+                },
+            );
+        }
     }
 
     Ok(StagedWorkload {
@@ -2759,7 +3125,7 @@ fn copy_verified_capsule_internal(
     write_hook: Option<WriteCorruptionHook<'_>>,
 ) -> Result<()> {
     limits.validate()?;
-    verified.manifest.validate()?;
+    verified.validate_with_limits(limits)?;
     if sha256_prefixed(&verified.manifest_bytes) != verified.capsule_digest {
         return Err(NsepError::IntegrityFailure(
             "verified manifest bytes do not match authenticated capsule_digest".to_string(),
@@ -2778,11 +3144,20 @@ fn copy_verified_capsule_internal(
                 )));
             }
             open_dir_nofollow(dest_dir)?;
-            let existing = verify_capsule_internal(
+            let allow_rel_prov = verified
+                .verified_provenance
+                .as_ref()
+                .is_some_and(|p| p.signer_role == KeyRole::VendorRelease);
+            let existing_policy = OfflineVerificationPolicy {
+                allow_vendor_release_key_for_provenance: allow_rel_prov,
+                ..OfflineVerificationPolicy::default()
+            };
+            let existing = verify_capsule_with_policy_internal(
                 dest_dir,
                 trust_store,
                 None,
-                false,
+                None,
+                &existing_policy,
                 limits,
                 #[cfg(test)]
                 None,
@@ -2822,18 +3197,33 @@ fn copy_verified_capsule_internal(
     let stage_root = stage_tmp.path();
     verify_private_staging_dir(stage_root)?;
 
-    let payload_dir = stage_root.join("payload");
-    let payload_sha_dir = payload_dir.join("sha256");
     let sig_dir = stage_root.join("signatures");
     let approvals_dir = stage_root.join("approvals");
-    ensure_private_dir_nofollow(&payload_dir)?;
-    ensure_private_dir_nofollow(&payload_sha_dir)?;
     ensure_private_dir_nofollow(&sig_dir)?;
     ensure_private_dir_nofollow(&approvals_dir)?;
-    verify_private_staging_dir(&payload_dir)?;
-    verify_private_staging_dir(&payload_sha_dir)?;
     verify_private_staging_dir(&sig_dir)?;
     verify_private_staging_dir(&approvals_dir)?;
+
+    let mut dirs_to_sync = Vec::new();
+    if verified.is_sealed() {
+        let sealed_dir = stage_root.join("sealed");
+        let sealed_sha_dir = sealed_dir.join("sha256");
+        ensure_private_dir_nofollow(&sealed_dir)?;
+        ensure_private_dir_nofollow(&sealed_sha_dir)?;
+        verify_private_staging_dir(&sealed_dir)?;
+        verify_private_staging_dir(&sealed_sha_dir)?;
+        dirs_to_sync.push(sealed_sha_dir);
+        dirs_to_sync.push(sealed_dir);
+    } else {
+        let payload_dir = stage_root.join("payload");
+        let payload_sha_dir = payload_dir.join("sha256");
+        ensure_private_dir_nofollow(&payload_dir)?;
+        ensure_private_dir_nofollow(&payload_sha_dir)?;
+        verify_private_staging_dir(&payload_dir)?;
+        verify_private_staging_dir(&payload_sha_dir)?;
+        dirs_to_sync.push(payload_sha_dir);
+        dirs_to_sync.push(payload_dir);
+    }
 
     #[cfg(test)]
     if matches!(fault, Some(ImportFaultPoint::FailDuringCreateDirs)) {
@@ -2856,6 +3246,46 @@ fn copy_verified_capsule_internal(
         BoundedReadKind::DsseEnvelope,
     )?;
     write_atomic_noclobber_nofollow(&sig_dir.join("vendor.dsse.json"), &sig_bytes, false)?;
+
+    if let Some(v2) = &verified.manifest_v2 {
+        if let Some(sc) = &v2.supply_chain {
+            if let Some(sbom_ref) = &sc.sbom {
+                let sc_dir = stage_root.join("supply_chain");
+                ensure_private_dir_nofollow(&sc_dir)?;
+                verify_private_staging_dir(&sc_dir)?;
+                let sbom_file = open_regular_file_nofollow(src_dir, "supply_chain/sbom.json")?;
+                let sbom_bytes = read_bounded_opened_file(
+                    &sbom_file,
+                    "supply_chain/sbom.json",
+                    limits.max_sbom_bytes,
+                    BoundedReadKind::SbomJson,
+                )?;
+                if sha256_hex(&sbom_bytes) != sbom_ref.sbom_sha256 {
+                    return Err(NsepError::SupplyChainError(
+                        "supply_chain/sbom.json digest mismatches manifest commitment during import"
+                            .to_string(),
+                    ));
+                }
+                write_atomic_noclobber_nofollow(&sc_dir.join("sbom.json"), &sbom_bytes, false)?;
+                dirs_to_sync.push(sc_dir);
+            }
+            if sc.provenance_attached {
+                let prov_file =
+                    open_regular_file_nofollow(src_dir, "signatures/provenance.dsse.json")?;
+                let prov_bytes = read_bounded_opened_file(
+                    &prov_file,
+                    "signatures/provenance.dsse.json",
+                    limits.max_dsse_envelope_bytes,
+                    BoundedReadKind::DsseEnvelope,
+                )?;
+                write_atomic_noclobber_nofollow(
+                    &sig_dir.join("provenance.dsse.json"),
+                    &prov_bytes,
+                    false,
+                )?;
+            }
+        }
+    }
 
     #[cfg(test)]
     if matches!(
@@ -2900,19 +3330,28 @@ fn copy_verified_capsule_internal(
         )));
     }
 
+    let allow_release_prov = verified
+        .verified_provenance
+        .as_ref()
+        .is_some_and(|p| p.signer_role == KeyRole::VendorRelease);
+    let self_policy = OfflineVerificationPolicy {
+        allow_vendor_release_key_for_provenance: allow_release_prov,
+        ..OfflineVerificationPolicy::default()
+    };
     // Verify complete internal consistency & expected capsule digest BEFORE publication.
-    let staged_verified = verify_capsule_internal(
+    let staged_verified = verify_capsule_with_policy_internal(
         stage_root,
         trust_store,
         None,
-        false,
+        None,
+        &self_policy,
         limits,
         #[cfg(test)]
         None,
     )?;
     if staged_verified.manifest_sha256 != verified.manifest_sha256
         || staged_verified.capsule_digest != verified.capsule_digest
-        || staged_verified.manifest != verified.manifest
+        || staged_verified.manifest_bytes != verified.manifest_bytes
     {
         return Err(NsepError::IntegrityFailure(format!(
             "staged capsule `{}` failed pre-publish digest consistency check (got `{}`)",
@@ -2927,8 +3366,9 @@ fn copy_verified_capsule_internal(
         )));
     }
 
-    sync_dir_nofollow(&payload_sha_dir)?;
-    sync_dir_nofollow(&payload_dir)?;
+    for dir in &dirs_to_sync {
+        sync_dir_nofollow(dir)?;
+    }
     sync_dir_nofollow(&sig_dir)?;
     sync_dir_nofollow(&approvals_dir)?;
     sync_dir_nofollow(stage_root)?;
@@ -2954,11 +3394,12 @@ fn copy_verified_capsule_internal(
             Ok(())
         }
         Err(NsepError::Io(ref e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            if let Ok(existing) = verify_capsule_internal(
+            if let Ok(existing) = verify_capsule_with_policy_internal(
                 dest_dir,
                 trust_store,
                 None,
-                false,
+                None,
+                &self_policy,
                 limits,
                 #[cfg(test)]
                 None,
@@ -2986,6 +3427,67 @@ fn copy_payloads_to_stage(
     #[cfg(test)] fault: Option<ImportFaultPoint>,
     write_hook: Option<WriteCorruptionHook<'_>>,
 ) -> Result<()> {
+    if verified.is_sealed() {
+        let v2 = verified.manifest_v2.as_ref().ok_or_else(|| {
+            NsepError::SealingError("sealed VerifiedCapsule missing manifest_v2".to_string())
+        })?;
+        if v2.sealed_payloads.len() > limits.max_capsule_payload_count {
+            return Err(NsepError::InvalidManifest(format!(
+                "sealed capsule payload count {} exceeds maximum ({})",
+                v2.sealed_payloads.len(),
+                limits.max_capsule_payload_count
+            )));
+        }
+        let mut total_ct = 0u64;
+        let mut copied_blobs: BTreeMap<String, (u64, String)> = BTreeMap::new();
+        for desc in &v2.sealed_payloads {
+            desc.validate(limits)?;
+            let max_ct_total = limits.max_capsule_total_bytes.saturating_add(
+                v2.sealed_payloads.len() as u64 * crate::sealing::AEAD_TAG_BYTES * 64,
+            );
+            total_ct = checked_accumulate_payload_bytes(
+                total_ct,
+                desc.ciphertext_size,
+                max_ct_total,
+                &desc.logical_path,
+            )?;
+            if let Some((prev_size, prev_sha)) = copied_blobs.get(&desc.content_address) {
+                if *prev_size != desc.ciphertext_size || prev_sha != &desc.ciphertext_sha256 {
+                    return Err(NsepError::IntegrityFailure(format!(
+                        "conflicting duplicate sealed content_address `{}`",
+                        desc.content_address
+                    )));
+                }
+                continue;
+            }
+            let src_rel = format!("sealed/{}", desc.content_address);
+            let mut src_blob = open_regular_file_nofollow(src_dir, &src_rel)?;
+            let mut dst_blob = create_staged_file_nofollow(stage_root, &src_rel)?;
+
+            #[cfg(test)]
+            if matches!(fault, Some(ImportFaultPoint::FailDuringPayloadCopy)) {
+                return Err(NsepError::Io(std::io::Error::other(
+                    "injected fault while copying sealed capsule blob",
+                )));
+            }
+
+            stream_copy_and_verify_with_hook(
+                &mut src_blob,
+                &mut dst_blob,
+                desc.ciphertext_size,
+                &desc.ciphertext_sha256,
+                &desc.logical_path,
+                write_hook,
+            )?;
+            set_staged_file_permissions(&dst_blob, false)?;
+            copied_blobs.insert(
+                desc.content_address.clone(),
+                (desc.ciphertext_size, desc.ciphertext_sha256.clone()),
+            );
+        }
+        return Ok(());
+    }
+
     if verified.manifest.payloads.len() > limits.max_capsule_payload_count {
         return Err(NsepError::InvalidManifest(format!(
             "capsule payload count {} exceeds maximum ({})",
@@ -5463,5 +5965,182 @@ mod oci_adapter_tests {
             rec_rot_clear.execution_recoveries[0].disposition,
             crate::oci_runtime::OrphanRecoveryDisposition::AmbiguousExecutionAcknowledgedAndCleared
         );
+    }
+
+    #[test]
+    fn phase2b_sealed_capsule_executes_under_oci_runtime_adapter_and_cleans_staging() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        let vendor_rel = LocalSoftwareKeyProvider::generate(
+            "v-oci-seal",
+            TrustDomain::Vendor,
+            KeyRole::VendorRelease,
+            "vendor-oci",
+        )
+        .unwrap();
+        let vendor_prov = LocalSoftwareKeyProvider::generate(
+            "vp-oci-seal",
+            TrustDomain::Vendor,
+            KeyRole::VendorProvenance,
+            "vendor-oci",
+        )
+        .unwrap();
+        let ent = LocalSoftwareKeyProvider::generate(
+            "e-oci-seal",
+            TrustDomain::Enterprise,
+            KeyRole::EnterpriseApproval,
+            "ent-oci",
+        )
+        .unwrap();
+        let rcpt =
+            crate::providers::LocalSoftwareRecipientKeyProvider::generate("r-oci-1", "ent-oci")
+                .unwrap();
+
+        let mut store = TrustStore::new();
+        store.add_key(vendor_rel.trusted_record()).unwrap();
+        store.add_key(vendor_prov.trusted_record()).unwrap();
+        store.add_key(ent.trusted_record()).unwrap();
+        store.add_recipient(rcpt.trusted_record()).unwrap();
+
+        let enclave_dir = root.join("enclave-oci-sealed");
+        let id =
+            LocalSoftwareEnclaveIdentityProvider::initialize(&enclave_dir, "ent-oci", "enc-oci")
+                .unwrap();
+        let pub_id = id.instance_identity().unwrap();
+        let arb = FileAntiRollbackStore::new(enclave_dir.join("anti_rollback")).unwrap();
+
+        let behavior_dir = root.join("behavior");
+        fs::create_dir_all(&behavior_dir).unwrap();
+        let start_marker = root.join("start-marker");
+        let kill_marker = root.join("kill-marker");
+        let mock_crun = root.join("trusted-bin/crun");
+        let script = write_realistic_mock_crun_script(&behavior_dir, &start_marker, &kill_marker);
+        let (probe_env, bin_sha) = setup_mock_linux_host(root, &mock_crun, &script);
+
+        let mut adapter_cfg = OciRuntimeAdapterConfig::new(
+            enclave_dir.clone(),
+            RuntimeBinaryConfig {
+                path: mock_crun,
+                expected_sha256: Some(bin_sha),
+                expected_kind: Some(OciRuntimeKind::Crun),
+                version_timeout_ms: 2_000,
+            },
+        );
+        adapter_cfg.cgroup_manager = OciCgroupManager::Cgroupfs;
+        let oci = OciRuntimeAdapter::new_for_test_harness(
+            adapter_cfg,
+            &probe_env,
+            OciAdapterTestOverrides {
+                probe_env: Some(probe_env.clone()),
+                sys_roots: None,
+                skip_live_kernel_prestart: true,
+                target_arch: Some("x86_64".to_string()),
+            },
+        )
+        .unwrap();
+
+        let src = root.join("src-oci-sealed");
+        fs::create_dir_all(&src).unwrap();
+        let entry_path = src.join("worker.bin");
+        fs::write(
+            &entry_path,
+            format!("#!{}\necho ok\n", detect_posix_shell()),
+        )
+        .unwrap();
+        let cap = root.join("cap-oci-sealed");
+        let packed = crate::capsule::pack_capsule_v2(
+            &crate::capsule::PackV2Request {
+                base: PackRequest {
+                    source_dir: src,
+                    output_dir: cap.clone(),
+                    application_id: "oci-sealed-app".to_string(),
+                    vendor_id: "vendor-oci".to_string(),
+                    application_version: "1.0.0".to_string(),
+                    release_sequence: 1,
+                    execution_requirements: ExecutionRequirements {
+                        schema_version: crate::manifest::EXECUTION_REQUIREMENTS_SCHEMA_VERSION_V3
+                            .to_string(),
+                        entrypoint: Some("worker.bin".to_string()),
+                        simulation_policy: SimulationPolicy::ProhibitSimulated,
+                        requires_attestation: false,
+                        min_memory_mb: 64,
+                        network_isolated: true,
+                        oci_profile: Some(OciExecutionProfile::baseline_default()),
+                    },
+                },
+                sealing_enabled: true,
+                recipients: vec![rcpt.trusted_record()],
+                sbom: crate::capsule::PackSbomMode::LocalFileInventory,
+                provenance: Some(crate::capsule::PackProvenanceConfig {
+                    signer: &vendor_prov,
+                    build_type: "https://nectrra.io/oort/build/v1".to_string(),
+                    builder_id: "https://vendor-oci.example/builder/1".to_string(),
+                    invocation_id: "oci-seal-1".to_string(),
+                    resolved_dependencies: Vec::new(),
+                }),
+            },
+            &vendor_rel,
+        )
+        .unwrap();
+
+        approve_capsule(&cap, &store, &ent, &pub_id, "oci sealed").unwrap();
+        import_capsule(&cap, &enclave_dir, &store, &arb).unwrap();
+
+        // Missing recipient key fails closed before container execution.
+        assert!(matches!(
+            deploy_for_local_enclave_with_options(
+                &packed.capsule_digest,
+                &enclave_dir,
+                &store,
+                Some("enc-oci"),
+                &oci,
+                &ControlPlaneOptions {
+                    policy: OfflineVerificationPolicy::phase2_strict(false),
+                    recipient_provider: None,
+                },
+            )
+            .unwrap_err(),
+            NsepError::SealingError(_)
+        ));
+
+        // Passing `require_vendor_attested_sbom = true` rejects LocalFileInventory cleanly.
+        assert!(matches!(
+            deploy_for_local_enclave_with_options(
+                &packed.capsule_digest,
+                &enclave_dir,
+                &store,
+                Some("enc-oci"),
+                &oci,
+                &ControlPlaneOptions {
+                    policy: OfflineVerificationPolicy::phase2_strict(true),
+                    recipient_provider: Some(&rcpt),
+                },
+            )
+            .unwrap_err(),
+            NsepError::SupplyChainError(_)
+        ));
+
+        // Authorized sealed + SBOM + provenance deploy under OciRuntimeAdapter succeeds and cleans up staging.
+        let dep = deploy_for_local_enclave_with_options(
+            &packed.capsule_digest,
+            &enclave_dir,
+            &store,
+            Some("enc-oci"),
+            &oci,
+            &ControlPlaneOptions {
+                policy: OfflineVerificationPolicy::phase2_strict(false),
+                recipient_provider: Some(&rcpt),
+            },
+        )
+        .unwrap();
+        assert_eq!(dep.deployment.release_sequence, 1);
+        assert_eq!(dep.usage_event.unit_kind, "runs");
+        assert!(start_marker.exists());
+        let staging_left: Vec<_> = fs::read_dir(enclave_dir.join("staging"))
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .collect();
+        assert!(staging_left.is_empty());
     }
 }

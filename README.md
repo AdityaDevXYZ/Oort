@@ -1,13 +1,13 @@
 # OORT — Air-Gapped AI Distribution and Control Plane
 
 **Organization:** NECTRRA  
-**Protocol:** Nectrra Sealed Execution Protocol (NSEP v0.1)  
-**Phase:** Phase 1 Unix Prototype Conditionally Approved (`v0.1.0`) | Phase 2-A Decision: `PHASE 2-A IMPLEMENTATION COMPLETE — LINUX QUALIFICATION BLOCKED` (`P2A-M1`..`M4`, `M6` Implemented + Tier 1/2 Verified; `P2A-M5` Real Linux Qualification Blocked)
+**Protocol:** Nectrra Sealed Execution Protocol (`NSEP v0.1` + `NSEP v0.2`)  
+**Phase:** Phase 1 Unix Prototype Conditionally Approved (`v0.1.0`) | Phase 2-A Decision: `PHASE 2-A IMPLEMENTATION COMPLETE — LINUX QUALIFICATION BLOCKED` (`P2A-M1`..`M4`, `M6` Implemented + Tier 1/2 Verified; `P2A-M5` Real Linux Qualification Blocked) | **Phase 2-B & 2-C:** Implemented & Tier 1/2 Verified (`nsep/v0.2` HPKE + `StreamBE32` Sealing, CycloneDX/SPDX SBOM, in-toto/SLSA Provenance)
 
 > [!IMPORTANT]
 > **Current Status — Not Yet Certified for Production (`SIMULATED HARDWARE ROOTS / LINUX OCI QUALIFICATION PENDING`):**  
-> This repository implements the **Phase 1 NSEP v0.1 Unix prototype** plus the **Phase 2-A Direct Rootless OCI Runtime Adapter (`crun`/`runc`, `ADR 0003`)** across `crates/nsep-core`, `crates/oort-pkg`, `crates/oort-cp`, and `examples/demo-workload` (`#![forbid(unsafe_code)]` across workspace crates).  
-> Enclave identity custody, attestation quotes, and anti-rollback counters remain software-simulated until Phase 3 TPM/TEE/HSM providers, and capsules remain plaintext until Phase 2-B AEAD encryption. Tier 3 real Linux kernel behavioral qualification of `OciRuntimeAdapter` (`P2A-M5`) remains blocked pending a rootless Linux host with delegated cgroup v2 controllers (`cpu`/`memory`/`pids`) and unrestricted user namespaces (`docs/SECURITY_ASSURANCE/PHASE_2_A_EXIT_CRITERIA.md`).
+> This repository implements the **Phase 1 NSEP v0.1 Unix prototype**, the **Phase 2-A Direct Rootless OCI Runtime Adapter (`crun`/`runc`, `ADR 0003`)**, and the **Phase 2-B/2-C Sealed Distribution & Offline Supply-Chain Assurance (`nsep/v0.2`, `ADR 0004`, `ADR 0005`)** across `crates/nsep-core`, `crates/oort-pkg`, `crates/oort-cp`, and `examples/demo-workload` (`#![forbid(unsafe_code)]` across workspace crates).  
+> Enclave identity custody, Enterprise HPKE recipient custody (`LocalSoftwareRecipientKeyProvider`), attestation quotes, and anti-rollback counters remain software-simulated until Phase 3 TPM/TEE/HSM providers (`SIMULATED - NOT FOR PRODUCTION`). Authorized payloads decrypt only into transient `0o700` staging/`rootfs/` during execution. Tier 3 real Linux kernel behavioral qualification of `OciRuntimeAdapter` (`P2A-M5`) remains blocked pending a rootless Linux host with delegated cgroup v2 controllers (`cpu`/`memory`/`pids`) and unrestricted user namespaces (`docs/SECURITY_ASSURANCE/PHASE_2_A_EXIT_CRITERIA.md`).
 
 ---
 
@@ -34,8 +34,15 @@ OORT separates **Vendor**, **Enterprise**, and **NECTRRA** trust domains so that
 | [ADR 0001: Foundational Decisions](docs/ADR/0001-foundational-decisions.md) | Core technical choices, trade-offs, standards alignment, and abstraction boundaries |
 | [ADR 0002: Phase 1 Protocol Decisions](docs/ADR/0002-phase1-protocol-decisions.md) | Phase 1 crate selections, canonical CBOR/DSSE schemas, and security addenda |
 | [ADR 0003: OCI Runtime Integration](docs/ADR/0003-oci-runtime-integration.md) | Phase 2-A direct rootless OCI engine selection (`crun` primary / `runc` compat) |
+| [ADR 0004: Phase 2-B Sealed Capsule Cryptography](docs/ADR/0004-phase2b-sealed-capsule-cryptography.md) | `nsep/v0.2` RFC 9180 HPKE + `XChaCha20Poly1305` `StreamBE32` & `TrustStore v0.2` recipient custody |
+| [ADR 0005: Phase 2-C Supply-Chain Assurance](docs/ADR/0005-phase2c-supply-chain-assurance.md) | Bounded CycloneDX/SPDX validation, `SbomCompleteness` honesty & in-toto/SLSA v1 DSSE binding |
 | [Security Assurance Closure (Phase 1)](docs/SECURITY_ASSURANCE/PHASE_1_3_B_CONSOLIDATED_CLOSURE.md) | Phase 1.3-B consolidated security remediation, exit criteria, and residual risk status |
 | [Phase 2-A Exit & Linux Qual Gate](docs/SECURITY_ASSURANCE/PHASE_2_A_EXIT_CRITERIA.md) | Phase 2-A milestone verification ledger and Tier 3 Linux qualification status |
+| [Phase 2-B & 2-C Exit Closure](docs/SECURITY_ASSURANCE/PHASE_2_B_C_EXIT_CRITERIA.md) | Phase 2-B/2-C sealed distribution & supply-chain assurance matrix + honest simulation bounds |
+| [Sealed Capsule Spec (`nsep/v0.2`)](docs/PHASE_2/SEALED_CAPSULE_SPEC.md) | Envelope encryption architecture, `SealContext`, OAE2 `StreamBE32`, and layout rules |
+| [Recipient Key Lifecycle](docs/PHASE_2/KEY_LIFECYCLE.md) | `TrustStore v0.2` X25519 recipient enrollment, rotation, fail-closed revocation & software limits |
+| [SBOM & SLSA Provenance Spec](docs/PHASE_2/SBOM_AND_PROVENANCE.md) | CycloneDX `1.5`/`1.6`, SPDX `2.3`, `SbomCompleteness` honesty & in-toto/SLSA v1 verification |
+| [Offline Verify & Deploy Lifecycle](docs/PHASE_2/OFFLINE_DEPLOYMENT_AND_VERIFICATION.md) | Dual-authority verification order, `OfflineVerificationReport` & `oort-pkg`/`oort-cp` CLI walkthrough |
 | [Rootless Linux Qual Host Spec](docs/PHASE_2/ROOTLESS_LINUX_QUALIFICATION_ENVIRONMENT.md) | Reproducible Linux VM setup & self-hosted runner spec for Tier 3 `T-OCI-01`..`16` |
 
 ---
@@ -83,14 +90,14 @@ flowchart LR
 
 ## Core Protocol Components (NSEP)
 
-1. **Deterministic Sealed Capsule Format (`Phase 1 Integrity` / `Phase 2+ AEAD`)** — Phase 1 builds reproducible content-addressed directory bundles (`manifest.cbor`, `payload/sha256/<hex>`, `signatures/vendor.dsse.json`, `approvals/`). AEAD layer encryption and wrapped DEKs are deferred to Phase 2/3.
+1. **Deterministic Sealed Capsule Format (`nsep/v0.1` Integrity & `nsep/v0.2` AEAD Sealing)** — Supports reproducible `nsep/v0.1` content-addressed bundles (`manifest.cbor`, `payload/sha256/<hex>`, `signatures/vendor.dsse.json`, `approvals/`) alongside `nsep/v0.2` confidentiality-sealed capsules (`sealed/sha256/<ct_hex>` via `XChaCha20Poly1305` `StreamBE32`, multi-recipient RFC 9180 HPKE DEK wraps for Enterprise `TrustStore v0.2` recipients, encrypted plaintext digest table, `supply_chain/sbom.json`, and `signatures/provenance.dsse.json`). Hardware HSM/TPM DEK unwrapping remains deferred to Phase 3.
 2. **Enclave Identity & Policy-Based Execution Gate (`Simulated` in Phase 1)** — Persists software enclave identity (`LocalSoftwareEnclaveIdentityProvider`), validates live challenge PoP + `ExecutionRequirements` (`nsep-exec-req/v2`), and rejects non-simulated/hardware claims fail-closed until TPM/TEE providers land in Phase 3.
 3. **Vendor & Enterprise Dual-Authority Execution Approval (`Implemented`)** — Requires active trusted `VendorRelease` signatures on `manifest.cbor` and `EnterpriseApproval` v2 (`nsep-enterprise-approval/v2`) cryptographically bound to the target enclave instance key fingerprint and generation.
 4. **Cryptographically Verifiable Usage Ledger (`Implemented`)** — Per-application scoped append-only JSONL ledgers chained with RFC 8949 canonical CBOR v2 SHA-256 event hashes (`USAGE_EVENT_HASH_DOMAIN`, `simulated_metering: true`).
 5. **Anti-Rollback Accounting State & Locks (`Simulated` in Phase 1)** — Monotonic `release_sequence` activation floors separated from `import_capsule`, WAL recovery (`PendingActivationTx`, `PendingUsageRecord`, `PendingExportTx`, `PendingEnclaveRotationTx`), and cooperative Unix `flock` + in-process per-inode acyclic locking (`TsLock(0) -> Enclave(1) -> Capsule(2)/Metering(2) -> AntiRollback(3)`). Hardware monotonic counters are deferred to Phase 3.
 6. **Schema-Constrained Signed Usage Receipts (`Implemented`)** — Strictly allowlisted CBOR/DSSE receipts exported via `oort-cp usage export` and verified via `oort-cp receipt verify` / `oort-pkg receipt verify`.
 7. **Verifiable Disconnected Software Updates (`Phase 1 Floor` / `Phase 3 Full TUF`)** — Phase 1 enforces strictly increasing authenticated `release_sequence` updates (`oort-cp update`) without downgrade; full multi-role offline TUF (`root/targets/snapshot/timestamp`) is deferred to Phase 3.
-8. **AI Model Provenance, SBOMs & OCI Containment (`Phase 2-A Implemented / Qual Blocked`; `Phase 2-B/C Deferred`)** — Rootless OCI execution (`OciRuntimeAdapter`, read-only `rootfs`, zero caps, `noNewPrivileges`, default-deny `netns`, strict `seccomp`, cgroups v2, `PendingExecutionTx` orphan reaper, and `oort-cp deploy/update --runtime oci`) is implemented and verified under Tier 1/2 mocked/CLI tests; Tier 3 real Linux behavioral qualification (`P2A-M5`) awaits a qualified rootless Linux VM/runner, while SPDX/CycloneDX SBOMs and in-toto provenance predicates remain deferred to Phase 2-C.
+8. **Supply-Chain Assurance & OCI Containment (`Phase 2-B/C Implemented & Tier 1/2 Verified`; `Phase 2-A Qual Blocked`; `Phase 2-D Deferred`)** — Offline verification validates CycloneDX `1.5`/`1.6` and SPDX `2.3` JSON SBOMs (`SbomCompleteness` rejecting `LocalFileInventory` promotion to `VendorAttested`), DSSE in-toto v1 / SLSA Provenance v1 (`VendorProvenance` role separation, complete artifact subject digests, `reproducibility_verified: false`), and rootless OCI execution (`OciRuntimeAdapter`, read-only `rootfs`, `PendingExecutionTx` orphan reaper, `oort-cp deploy/update --runtime oci`). Tier 3 real Linux behavioral qualification (`P2A-M5`) awaits a qualified rootless Linux VM/runner, while generalized OPA/Cedar Policy-as-Code (`Phase 2-D`) remains deferred.
 
 ---
 

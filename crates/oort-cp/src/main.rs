@@ -8,15 +8,15 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use nsep_core::capsule::{
     approve_capsule, approve_capsule_for_local_enclave_at_trust_store_path,
-    ensure_existing_dir_nofollow, inspect_path_strict, verify_capsule,
-    verify_capsule_against_identity_with_limits,
-    verify_capsule_for_local_enclave_at_trust_store_path,
+    ensure_existing_dir_nofollow, inspect_path_strict,
+    verify_capsule_for_local_enclave_with_policy_at_trust_store_path, verify_capsule_with_policy,
+    OfflineVerificationPolicy,
 };
 use nsep_core::control_plane::{
-    deploy_for_local_enclave_at_trust_store_path,
-    import_capsule_to_local_enclave_at_trust_store_path,
+    deploy_for_local_enclave_with_options_at_trust_store_path,
+    import_capsule_to_local_enclave_with_options_at_trust_store_path,
     recover_local_enclave_runtime_and_orphans_at_trust_store_path,
-    update_for_local_enclave_at_trust_store_path,
+    update_for_local_enclave_with_options_at_trust_store_path, ControlPlaneOptions,
 };
 use nsep_core::error::NsepError;
 use nsep_core::limits::ResourceLimits;
@@ -31,7 +31,8 @@ use nsep_core::oci_runtime::{
 };
 use nsep_core::providers::{
     EnclaveIdentityProvider, EnclaveInstanceIdentity, LocalSoftwareEnclaveIdentityProvider,
-    LocalSoftwareKeyProvider, SimulatedWorkloadRuntime, WorkloadRuntime,
+    LocalSoftwareKeyProvider, LocalSoftwareRecipientKeyProvider, RecipientKeyProvider,
+    SimulatedWorkloadRuntime, WorkloadRuntime,
 };
 use nsep_core::trust::{KeyRole, TrustDomain, TrustStore};
 use nsep_core::SIMULATED_MARKER;
@@ -40,7 +41,7 @@ use nsep_core::SIMULATED_MARKER;
 #[command(
     name = "oort-cp",
     version,
-    about = "OORT Air-Gapped Enterprise Control Plane CLI (NSEP v0.1 — Phase 1 Local MVP)"
+    about = "OORT Air-Gapped Enterprise Control Plane CLI (NSEP v0.1 / v0.2)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -71,6 +72,85 @@ enum Commands {
     Update(UpdateArgs),
     /// Host prerequisite probing and pinned OCI runtime verification commands (Phase 2-A).
     Runtime(RuntimeCommand),
+    /// Manage Enterprise HPKE recipient decryption keys registered in TrustStore (Phase 2-B).
+    Recipient(RecipientCommand),
+}
+
+#[derive(Debug, Args)]
+struct RecipientCommand {
+    #[command(subcommand)]
+    action: RecipientSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum RecipientSubcommand {
+    /// List enterprise recipient encryption keys and revocation states from TrustStore.
+    List(RecipientListArgs),
+    /// Revoke an active enterprise recipient public key in TrustStore under exclusive lock.
+    Revoke(RecipientRevokeArgs),
+}
+
+#[derive(Debug, Args)]
+struct RecipientListArgs {
+    /// Path to offline TrustStore JSON file.
+    #[arg(long)]
+    trust_store: PathBuf,
+    /// Optional Enterprise entity identifier filter.
+    #[arg(long)]
+    enterprise_id: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct RecipientRevokeArgs {
+    /// Path to offline TrustStore JSON file.
+    #[arg(long)]
+    trust_store: PathBuf,
+    /// Recipient `key_id` to revoke fail-closed.
+    #[arg(long)]
+    key_id: String,
+    /// Operator audit reason stored in the TrustStore revocation record.
+    #[arg(long, default_value = "Enterprise recipient key rotated or revoked")]
+    reason: String,
+}
+
+#[derive(Debug, Clone, Args)]
+struct PolicyCliArgs {
+    /// Require confidentiality-sealed `nsep/v0.2` capsule (rejects plaintext capsules).
+    #[arg(long, default_value_t = false)]
+    require_sealed: bool,
+    /// Require attached valid `supply_chain/sbom.json`.
+    #[arg(long, default_value_t = false)]
+    require_sbom: bool,
+    /// Require attached SBOM to declare `vendor_attested` completeness (rejects local file inventories).
+    #[arg(long, default_value_t = false)]
+    require_vendor_attested_sbom: bool,
+    /// Require DSSE-signed SLSA/in-toto provenance (`signatures/provenance.dsse.json`).
+    #[arg(long, default_value_t = false)]
+    require_provenance: bool,
+    /// Permit `VendorRelease` keys to authenticate provenance when `VendorProvenance` is absent.
+    #[arg(long, default_value_t = false)]
+    allow_vendor_release_provenance: bool,
+    /// Path to local software Enterprise X25519 recipient private key JSON for sealed capsule unwrapping.
+    #[arg(long)]
+    recipient_key: Option<PathBuf>,
+}
+
+impl PolicyCliArgs {
+    fn to_verification_policy(
+        &self,
+        require_approval: bool,
+        require_unwrap: bool,
+    ) -> OfflineVerificationPolicy {
+        OfflineVerificationPolicy {
+            require_approval,
+            require_sealed: self.require_sealed,
+            require_sbom: self.require_sbom,
+            require_vendor_attested_sbom: self.require_vendor_attested_sbom,
+            require_provenance: self.require_provenance,
+            allow_vendor_release_key_for_provenance: self.allow_vendor_release_provenance,
+            require_recipient_unwrap: require_unwrap,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -215,6 +295,8 @@ struct RuntimeCheckArgs {
 enum EnterpriseKeyRoleArg {
     Approval,
     Metering,
+    /// Enterprise X25519 HPKE recipient key used to unwrap sealed capsule DEKs.
+    Recipient,
 }
 
 #[derive(Debug, Args)]
@@ -334,6 +416,8 @@ struct VerifyArgs {
     /// Optional exported public EnclaveInstanceIdentity JSON to validate approvals against.
     #[arg(long, conflicts_with = "enclave_dir")]
     target_identity: Option<PathBuf>,
+    #[command(flatten)]
+    policy: PolicyCliArgs,
 }
 
 #[derive(Debug, Args)]
@@ -357,6 +441,8 @@ struct ImportArgs {
     /// Path to offline TrustStore JSON file.
     #[arg(long)]
     trust_store: PathBuf,
+    #[command(flatten)]
+    policy: PolicyCliArgs,
 }
 
 #[derive(Debug, Args)]
@@ -391,6 +477,8 @@ struct DeployArgs {
     enclave_id: Option<String>,
     #[command(flatten)]
     oci: OciExecutionCliArgs,
+    #[command(flatten)]
+    policy: PolicyCliArgs,
 }
 
 #[derive(Debug, Args)]
@@ -490,6 +578,8 @@ struct UpdateArgs {
     enclave_id: Option<String>,
     #[command(flatten)]
     oci: OciExecutionCliArgs,
+    #[command(flatten)]
+    policy: PolicyCliArgs,
 }
 
 fn main() -> ExitCode {
@@ -510,34 +600,65 @@ fn exit_code_for(err: &NsepError) -> u8 {
 
 fn run(cli: Cli) -> nsep_core::error::Result<()> {
     match cli.command {
-        Commands::Keygen(args) => {
-            let role = match args.role {
-                EnterpriseKeyRoleArg::Approval => KeyRole::EnterpriseApproval,
-                EnterpriseKeyRoleArg::Metering => KeyRole::EnterpriseMetering,
-            };
-            eprintln!("[{SIMULATED_MARKER}] Generating local software Enterprise key (no HSM).");
-            let _key = LocalSoftwareKeyProvider::generate_to_path_with_trust_store(
-                &args.key_id,
-                TrustDomain::Enterprise,
-                role,
-                &args.enterprise_id,
-                &args.out,
-                args.trust_store.as_deref(),
-            )?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "notice": SIMULATED_MARKER,
-                    "key_id": args.key_id,
-                    "domain": "enterprise",
-                    "role": role,
-                    "enterprise_id": args.enterprise_id,
-                    "key_file": args.out,
-                    "trust_store_updated": args.trust_store,
-                }))?
-            );
-            Ok(())
-        }
+        Commands::Keygen(args) => match args.role {
+            EnterpriseKeyRoleArg::Approval | EnterpriseKeyRoleArg::Metering => {
+                let role = match args.role {
+                    EnterpriseKeyRoleArg::Approval => KeyRole::EnterpriseApproval,
+                    EnterpriseKeyRoleArg::Metering => KeyRole::EnterpriseMetering,
+                    EnterpriseKeyRoleArg::Recipient => unreachable!(),
+                };
+                eprintln!(
+                    "[{SIMULATED_MARKER}] Generating local software Enterprise key (no HSM)."
+                );
+                let _key = LocalSoftwareKeyProvider::generate_to_path_with_trust_store(
+                    &args.key_id,
+                    TrustDomain::Enterprise,
+                    role,
+                    &args.enterprise_id,
+                    &args.out,
+                    args.trust_store.as_deref(),
+                )?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "notice": SIMULATED_MARKER,
+                        "key_id": args.key_id,
+                        "domain": "enterprise",
+                        "role": role,
+                        "enterprise_id": args.enterprise_id,
+                        "key_file": args.out,
+                        "trust_store_updated": args.trust_store,
+                    }))?
+                );
+                Ok(())
+            }
+            EnterpriseKeyRoleArg::Recipient => {
+                eprintln!(
+                    "[{SIMULATED_MARKER}] Generating local software Enterprise X25519 recipient key (no HSM/TEE)."
+                );
+                let rcpt = LocalSoftwareRecipientKeyProvider::generate_to_path_with_trust_store(
+                    &args.key_id,
+                    &args.enterprise_id,
+                    &args.out,
+                    args.trust_store.as_deref(),
+                )?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "notice": SIMULATED_MARKER,
+                        "key_id": rcpt.key_id(),
+                        "domain": "enterprise",
+                        "role": "recipient",
+                        "enterprise_id": rcpt.entity_id(),
+                        "public_key_sha256": rcpt.public_key_sha256(),
+                        "assurance": rcpt.assurance(),
+                        "key_file": args.out,
+                        "trust_store_updated": args.trust_store,
+                    }))?
+                );
+                Ok(())
+            }
+        },
         Commands::Identity(cmd) => match cmd.action {
             IdentitySubcommand::Init(args) => {
                 eprintln!(
@@ -625,21 +746,37 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
             Ok(())
         }
         Commands::Verify(args) => {
+            let recipient_prov = args
+                .policy
+                .recipient_key
+                .as_ref()
+                .map(|p| LocalSoftwareRecipientKeyProvider::load_from_path(p))
+                .transpose()?;
+            let verify_policy = args
+                .policy
+                .to_verification_policy(args.require_approval, recipient_prov.is_some());
             let verified = if let Some(enclave_dir) = &args.enclave_dir {
-                verify_capsule_for_local_enclave_at_trust_store_path(
+                verify_capsule_for_local_enclave_with_policy_at_trust_store_path(
                     &args.capsule,
                     enclave_dir,
                     &args.trust_store,
-                    args.require_approval,
+                    recipient_prov
+                        .as_ref()
+                        .map(|p| p as &dyn RecipientKeyProvider),
+                    &verify_policy,
+                    &ResourceLimits::default(),
                 )?
             } else if let Some(id_path) = &args.target_identity {
                 let locked_store = TrustStore::open_locked(&args.trust_store)?;
                 let target_id = EnclaveInstanceIdentity::load_public_from_path(id_path)?;
-                verify_capsule_against_identity_with_limits(
+                verify_capsule_with_policy(
                     &args.capsule,
                     locked_store.store(),
-                    &target_id,
-                    args.require_approval,
+                    Some(&target_id),
+                    recipient_prov
+                        .as_ref()
+                        .map(|p| p as &dyn RecipientKeyProvider),
+                    &verify_policy,
                     &ResourceLimits::default(),
                 )?
             } else if args.require_approval {
@@ -649,12 +786,23 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
                 ));
             } else {
                 let locked_store = TrustStore::open_locked(&args.trust_store)?;
-                verify_capsule(&args.capsule, locked_store.store(), false)?
+                verify_capsule_with_policy(
+                    &args.capsule,
+                    locked_store.store(),
+                    None,
+                    recipient_prov
+                        .as_ref()
+                        .map(|p| p as &dyn RecipientKeyProvider),
+                    &verify_policy,
+                    &ResourceLimits::default(),
+                )?
             };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "verified": true,
+                    "protocol_version": verified.protocol_version(),
+                    "sealing_mode": verified.sealing_mode,
                     "capsule_digest": verified.capsule_digest,
                     "application_id": verified.manifest.application_id,
                     "vendor_id": verified.manifest.vendor_id,
@@ -662,6 +810,7 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
                     "release_sequence": verified.manifest.release_sequence,
                     "enterprise_approvals": verified.verified_approvals.len(),
                     "legacy_unbound_approvals": verified.legacy_unbound_approvals.len(),
+                    "verification_report": verified.verification_report,
                 }))?
             );
             Ok(())
@@ -671,10 +820,25 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
             if std::fs::symlink_metadata(&args.enclave_dir).is_ok() {
                 ensure_existing_dir_nofollow(&args.enclave_dir)?;
             }
-            let summary = import_capsule_to_local_enclave_at_trust_store_path(
+            let recipient_prov = args
+                .policy
+                .recipient_key
+                .as_ref()
+                .map(|p| LocalSoftwareRecipientKeyProvider::load_from_path(p))
+                .transpose()?;
+            let opts = ControlPlaneOptions {
+                policy: args
+                    .policy
+                    .to_verification_policy(false, recipient_prov.is_some()),
+                recipient_provider: recipient_prov
+                    .as_ref()
+                    .map(|p| p as &dyn RecipientKeyProvider),
+            };
+            let summary = import_capsule_to_local_enclave_with_options_at_trust_store_path(
                 &args.capsule,
                 &args.enclave_dir,
                 &args.trust_store,
+                &opts,
             )?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
             Ok(())
@@ -723,12 +887,25 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
         }
         Commands::Deploy(args) => {
             let runtime = build_selected_runtime(&args.enclave_dir, &args.oci)?;
-            let summary = deploy_for_local_enclave_at_trust_store_path(
+            let recipient_prov = args
+                .policy
+                .recipient_key
+                .as_ref()
+                .map(|p| LocalSoftwareRecipientKeyProvider::load_from_path(p))
+                .transpose()?;
+            let opts = ControlPlaneOptions {
+                policy: args.policy.to_verification_policy(true, false),
+                recipient_provider: recipient_prov
+                    .as_ref()
+                    .map(|p| p as &dyn RecipientKeyProvider),
+            };
+            let summary = deploy_for_local_enclave_with_options_at_trust_store_path(
                 &args.capsule_digest,
                 &args.enclave_dir,
                 &args.trust_store,
                 args.enclave_id.as_deref(),
                 runtime.as_ref(),
+                &opts,
             )?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
             Ok(())
@@ -800,12 +977,25 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
         },
         Commands::Update(args) => {
             let runtime = build_selected_runtime(&args.enclave_dir, &args.oci)?;
-            let summary = update_for_local_enclave_at_trust_store_path(
+            let recipient_prov = args
+                .policy
+                .recipient_key
+                .as_ref()
+                .map(|p| LocalSoftwareRecipientKeyProvider::load_from_path(p))
+                .transpose()?;
+            let opts = ControlPlaneOptions {
+                policy: args.policy.to_verification_policy(true, false),
+                recipient_provider: recipient_prov
+                    .as_ref()
+                    .map(|p| p as &dyn RecipientKeyProvider),
+            };
+            let summary = update_for_local_enclave_with_options_at_trust_store_path(
                 &args.capsule,
                 &args.enclave_dir,
                 &args.trust_store,
                 args.enclave_id.as_deref(),
                 runtime.as_ref(),
+                &opts,
             )?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
             Ok(())
@@ -813,6 +1003,47 @@ fn run(cli: Cli) -> nsep_core::error::Result<()> {
         Commands::Runtime(cmd) => match cmd.action {
             RuntimeSubcommand::Check(args) => run_runtime_check(args),
             RuntimeSubcommand::Cleanup(args) => run_runtime_cleanup(args),
+        },
+        Commands::Recipient(cmd) => match cmd.action {
+            RecipientSubcommand::List(args) => {
+                let locked_store = TrustStore::open_locked(&args.trust_store)?;
+                let recs: Vec<_> = locked_store
+                    .store()
+                    .recipients
+                    .iter()
+                    .filter(|r| {
+                        args.enterprise_id
+                            .as_deref()
+                            .is_none_or(|ent| r.entity_id == ent)
+                    })
+                    .cloned()
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "format_version": locked_store.store().format_version,
+                        "recipient_count": recs.len(),
+                        "recipients": recs,
+                    }))?
+                );
+                Ok(())
+            }
+            RecipientSubcommand::Revoke(args) => {
+                let mut revoked_rec = None;
+                let updated = TrustStore::update_at_path(&args.trust_store, |store| {
+                    revoked_rec = Some(store.revoke_recipient(&args.key_id, &args.reason)?);
+                    Ok(())
+                })?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "revoked": true,
+                        "format_version": updated.format_version,
+                        "recipient": revoked_rec,
+                    }))?
+                );
+                Ok(())
+            }
         },
     }
 }

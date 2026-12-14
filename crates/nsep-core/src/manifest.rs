@@ -6,10 +6,18 @@ use std::fmt;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::cbor::{sha256_prefixed, to_canonical_cbor};
+use crate::cbor::{from_canonical_cbor, sha256_prefixed, to_canonical_cbor};
 use crate::error::{NsepError, Result};
+use crate::limits::{
+    checked_accumulate_payload_bytes, validate_single_payload_size, ResourceLimits,
+};
 use crate::providers::{EnclaveIdentityAssurance, EnclaveInstanceIdentity};
-use crate::NSEP_PROTOCOL_VERSION;
+use crate::sealing::{
+    SealContext, SealSupplyChainBinding, SealedPayloadDescriptor, SealingHeader,
+    SEALING_CIPHER_SUITE_HPKE_XCHACHA20,
+};
+use crate::supply_chain::SupplyChainMetadata;
+use crate::{NSEP_PROTOCOL_VERSION, NSEP_PROTOCOL_VERSION_V0_2};
 
 /// Metadata describing one content-addressed payload artifact inside a Sealed Capsule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -538,73 +546,14 @@ impl CapsuleManifest {
                 "release_sequence must be >= 1".to_string(),
             ));
         }
-        if self.payloads.is_empty() {
-            return Err(NsepError::InvalidManifest(
-                "capsule manifest must declare at least one payload entry".to_string(),
-            ));
-        }
+        let seen_paths = validate_canonical_logical_paths(
+            self.payloads.iter().map(|e| e.logical_path.as_str()),
+            "capsule manifest must declare at least one payload entry",
+        )?;
 
-        let mut seen_paths = BTreeSet::new();
-        let mut seen_lower_paths = BTreeSet::new();
-        let mut dir_prefixes = BTreeSet::new();
-        let mut dir_prefixes_lower = BTreeSet::new();
         let mut content_sizes: std::collections::BTreeMap<&str, u64> =
             std::collections::BTreeMap::new();
-        let mut prev_path: Option<&str> = None;
-
         for entry in &self.payloads {
-            let normalized = normalize_relative_path(&entry.logical_path)?;
-            if normalized != entry.logical_path {
-                return Err(NsepError::InvalidManifest(format!(
-                    "non-canonical logical_path `{}` (expected `{normalized}`)",
-                    entry.logical_path
-                )));
-            }
-            if !seen_paths.insert(normalized.clone()) {
-                return Err(NsepError::UnsafePath(format!(
-                    "duplicate normalized logical_path `{normalized}`"
-                )));
-            }
-            let lower = normalized.to_ascii_lowercase();
-            if !seen_lower_paths.insert(lower.clone()) {
-                return Err(NsepError::UnsafePath(format!(
-                    "case-conflicting logical_path `{normalized}`"
-                )));
-            }
-            if dir_prefixes.contains(&normalized) || dir_prefixes_lower.contains(&lower) {
-                return Err(NsepError::UnsafePath(format!(
-                    "conflicting payload entry: `{normalized}` collides with a directory prefix of another payload"
-                )));
-            }
-
-            // Record every ancestor directory prefix and ensure none collide with any file path.
-            let segments: Vec<&str> = normalized.split('/').collect();
-            let mut prefix = String::new();
-            for dir_seg in &segments[..segments.len().saturating_sub(1)] {
-                if !prefix.is_empty() {
-                    prefix.push('/');
-                }
-                prefix.push_str(dir_seg);
-                let prefix_lower = prefix.to_ascii_lowercase();
-                if seen_paths.contains(&prefix) || seen_lower_paths.contains(&prefix_lower) {
-                    return Err(NsepError::UnsafePath(format!(
-                        "conflicting payload entry: directory prefix `{prefix}` for `{normalized}` collides with an existing file payload"
-                    )));
-                }
-                dir_prefixes.insert(prefix.clone());
-                dir_prefixes_lower.insert(prefix_lower);
-            }
-
-            if let Some(prev) = prev_path {
-                if prev >= entry.logical_path.as_str() {
-                    return Err(NsepError::InvalidManifest(format!(
-                        "payload entries are not strictly sorted by logical_path (`{prev}` before `{}`)",
-                        entry.logical_path
-                    )));
-                }
-            }
-            prev_path = Some(&entry.logical_path);
-
             validate_sha256_hex(&entry.sha256)?;
             let expected_addr = format!("sha256/{}", entry.sha256);
             if entry.content_address != expected_addr {
@@ -633,6 +582,360 @@ impl CapsuleManifest {
 
         Ok(())
     }
+}
+
+/// Sealing posture declared explicitly inside `nsep/v0.2` capsule manifests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SealingMode {
+    /// Payloads are stored unencrypted in content-addressed `payload/sha256/<hex>`.
+    Plaintext,
+    /// Payloads are HPKE + `StreamBE32<XChaCha20Poly1305>` encrypted in `sealed/sha256/<ct_hex>`.
+    Sealed,
+}
+
+/// NSEP Phase 2-B/2-C Capsule Manifest (`"nsep/v0.2"`), extending `nsep/v0.1` without altering legacy
+/// `v0.1` canonical CBOR encoding or digests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapsuleManifestV2 {
+    /// Protocol identifier (must be `"nsep/v0.2"`).
+    pub protocol_version: String,
+    /// Application identifier.
+    pub application_id: String,
+    /// Vendor identifier (must match signing `VendorRelease` key `entity_id`).
+    pub vendor_id: String,
+    /// Human-readable application version string.
+    pub application_version: String,
+    /// Monotonically increasing release sequence (`>= 1`).
+    pub release_sequence: u64,
+    /// Explicit confidentiality sealing mode (`plaintext` or `sealed`).
+    pub sealing_mode: SealingMode,
+    /// Sorted plaintext payload entries (present iff `sealing_mode == Plaintext`).
+    pub payloads: Vec<PayloadEntry>,
+    /// Sorted encrypted payload descriptors (present iff `sealing_mode == Sealed`).
+    pub sealed_payloads: Vec<SealedPayloadDescriptor>,
+    /// Cryptographic DEK recipient envelopes & encrypted digest table (present iff `sealing_mode == Sealed`).
+    pub sealing: Option<SealingHeader>,
+    /// Optional Phase 2-C SBOM & provenance metadata commitment.
+    pub supply_chain: Option<SupplyChainMetadata>,
+    /// Declared workload execution & OCI isolation requirements.
+    pub execution_requirements: ExecutionRequirements,
+}
+
+impl CapsuleManifestV2 {
+    /// Reconstructs the deterministic [`SealContext`] bound into HPKE DEK wrapping and AEAD AADs
+    /// when `sealing_mode == SealingMode::Sealed`.
+    pub fn seal_context(&self) -> Result<Option<SealContext>> {
+        let Some(header) = &self.sealing else {
+            return Ok(None);
+        };
+        let sc_binding = self
+            .supply_chain
+            .as_ref()
+            .and_then(|sc| sc.sbom.as_ref())
+            .map(|sbom| SealSupplyChainBinding {
+                sbom_format: sbom.format.as_str().to_string(),
+                sbom_spec_version: sbom.spec_version.clone(),
+                sbom_completeness: sbom.completeness.as_str().to_string(),
+                sbom_sha256: sbom.sbom_sha256.clone(),
+            });
+        Ok(Some(SealContext {
+            protocol_version: self.protocol_version.clone(),
+            vendor_id: self.vendor_id.clone(),
+            application_id: self.application_id.clone(),
+            application_version: self.application_version.clone(),
+            release_sequence: self.release_sequence,
+            execution_requirements: self.execution_requirements.clone(),
+            cipher_suite: header.cipher_suite.clone(),
+            hkdf_salt_b64: header.hkdf_salt_b64.clone(),
+            supply_chain_binding: sc_binding,
+        }))
+    }
+
+    /// Computes canonical CBOR bytes and `"sha256:<hex>"` digest for this `v0.2` manifest.
+    pub fn canonical_bytes_and_digest(&self) -> Result<(Vec<u8>, String)> {
+        self.validate()?;
+        let bytes = to_canonical_cbor(self)?;
+        let digest = sha256_prefixed(&bytes);
+        Ok((bytes, digest))
+    }
+
+    /// Validates all structural, sealing, supply-chain, and execution-requirement invariants using
+    /// default [`ResourceLimits`].
+    pub fn validate(&self) -> Result<()> {
+        self.validate_with_limits(&ResourceLimits::default())
+    }
+
+    /// Validates all `nsep/v0.2` manifest invariants under explicit [`ResourceLimits`].
+    pub fn validate_with_limits(&self, limits: &ResourceLimits) -> Result<()> {
+        limits.validate()?;
+        if self.protocol_version != NSEP_PROTOCOL_VERSION_V0_2 {
+            return Err(NsepError::InvalidManifest(format!(
+                "unsupported v2 protocol_version `{}` (expected `{NSEP_PROTOCOL_VERSION_V0_2}`)",
+                self.protocol_version
+            )));
+        }
+        validate_non_empty_identifier("application_id", &self.application_id)?;
+        validate_non_empty_identifier("vendor_id", &self.vendor_id)?;
+        if self.application_version.trim().is_empty()
+            || self.application_version.chars().any(|c| c.is_control())
+        {
+            return Err(NsepError::InvalidManifest(
+                "application_version must be non-empty without control characters".to_string(),
+            ));
+        }
+        if self.release_sequence == 0 {
+            return Err(NsepError::InvalidManifest(
+                "release_sequence must be >= 1".to_string(),
+            ));
+        }
+
+        if let Some(sc) = &self.supply_chain {
+            sc.validate(limits)?;
+        }
+
+        let known_paths = match self.sealing_mode {
+            SealingMode::Plaintext => {
+                if !self.sealed_payloads.is_empty() || self.sealing.is_some() {
+                    return Err(NsepError::SealingError(
+                        "plaintext v0.2 manifest must not declare `sealed_payloads` or `sealing`"
+                            .to_string(),
+                    ));
+                }
+                if self.payloads.len() > limits.max_capsule_payload_count {
+                    return Err(NsepError::InvalidManifest(format!(
+                        "manifest payload count {} exceeds limit ({})",
+                        self.payloads.len(),
+                        limits.max_capsule_payload_count
+                    )));
+                }
+                let paths = validate_canonical_logical_paths(
+                    self.payloads.iter().map(|e| e.logical_path.as_str()),
+                    "plaintext v0.2 manifest must declare at least one payload entry",
+                )?;
+                let mut total = 0u64;
+                let mut content_sizes: std::collections::BTreeMap<&str, u64> =
+                    std::collections::BTreeMap::new();
+                for entry in &self.payloads {
+                    validate_single_payload_size(
+                        entry.size,
+                        limits.max_capsule_payload_file_bytes,
+                        &entry.logical_path,
+                    )?;
+                    total = checked_accumulate_payload_bytes(
+                        total,
+                        entry.size,
+                        limits.max_capsule_total_bytes,
+                        &entry.logical_path,
+                    )?;
+                    validate_sha256_hex(&entry.sha256)?;
+                    let expected_addr = format!("sha256/{}", entry.sha256);
+                    if entry.content_address != expected_addr {
+                        return Err(NsepError::InvalidManifest(format!(
+                            "payload `{}` content_address mismatch",
+                            entry.logical_path
+                        )));
+                    }
+                    if let Some(prev_size) = content_sizes.insert(entry.sha256.as_str(), entry.size)
+                    {
+                        if prev_size != entry.size {
+                            return Err(NsepError::InvalidManifest(format!(
+                                "conflicting payload sizes for content digest `{}`",
+                                entry.sha256
+                            )));
+                        }
+                    }
+                    if entry.media_type.trim().is_empty() {
+                        return Err(NsepError::InvalidManifest(format!(
+                            "payload `{}` has empty media_type",
+                            entry.logical_path
+                        )));
+                    }
+                }
+                paths
+            }
+            SealingMode::Sealed => {
+                if !self.payloads.is_empty() {
+                    return Err(NsepError::SealingError(
+                        "sealed v0.2 manifest must not declare unencrypted `payloads`".to_string(),
+                    ));
+                }
+                let header = self.sealing.as_ref().ok_or_else(|| {
+                    NsepError::SealingError(
+                        "sealed v0.2 manifest missing required `sealing` header".to_string(),
+                    )
+                })?;
+                if header.cipher_suite != SEALING_CIPHER_SUITE_HPKE_XCHACHA20 {
+                    return Err(NsepError::SealingError(format!(
+                        "unsupported cipher_suite `{}`",
+                        header.cipher_suite
+                    )));
+                }
+                let seal_ctx = self.seal_context()?.ok_or_else(|| {
+                    NsepError::SealingError("missing SealContext for sealed manifest".to_string())
+                })?;
+                header.validate(&seal_ctx, limits)?;
+
+                if self.sealed_payloads.len() > limits.max_capsule_payload_count {
+                    return Err(NsepError::InvalidManifest(format!(
+                        "sealed_payloads count {} exceeds limit ({})",
+                        self.sealed_payloads.len(),
+                        limits.max_capsule_payload_count
+                    )));
+                }
+                let paths = validate_canonical_logical_paths(
+                    self.sealed_payloads.iter().map(|e| e.logical_path.as_str()),
+                    "sealed v0.2 manifest must declare at least one sealed payload",
+                )?;
+                let mut total_pt = 0u64;
+                for desc in &self.sealed_payloads {
+                    desc.validate(limits)?;
+                    let min_ct = desc.chunk_count * crate::sealing::AEAD_TAG_BYTES;
+                    let implied_pt = desc.ciphertext_size - min_ct;
+                    total_pt = checked_accumulate_payload_bytes(
+                        total_pt,
+                        implied_pt,
+                        limits.max_capsule_total_bytes,
+                        &desc.logical_path,
+                    )?;
+                }
+                paths
+            }
+        };
+
+        self.execution_requirements.validate(Some(&known_paths))?;
+        Ok(())
+    }
+
+    /// Projects release identity, requirements, and plaintext payloads (empty when sealed) into a
+    /// read-only [`CapsuleManifest`] summary for non-cryptographic UI/API inspection callers.
+    pub fn to_metadata_projection(&self) -> CapsuleManifest {
+        CapsuleManifest {
+            protocol_version: self.protocol_version.clone(),
+            application_id: self.application_id.clone(),
+            vendor_id: self.vendor_id.clone(),
+            application_version: self.application_version.clone(),
+            release_sequence: self.release_sequence,
+            payloads: self.payloads.clone(),
+            execution_requirements: self.execution_requirements.clone(),
+        }
+    }
+}
+
+/// Version-agnostic wrapper over canonical CBOR `nsep/v0.1` and `nsep/v0.2` capsule manifests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapsuleManifestDocument {
+    /// Legacy/Phase 1 `nsep/v0.1` plaintext capsule manifest.
+    V1(Box<CapsuleManifest>),
+    /// Phase 2-B/2-C `nsep/v0.2` capsule manifest (plaintext or sealed, optional supply chain).
+    V2(Box<CapsuleManifestV2>),
+}
+
+impl CapsuleManifestDocument {
+    /// Strictly decodes canonical CBOR bytes as either `nsep/v0.1` or `nsep/v0.2`, failing closed on
+    /// unknown fields, invalid protocol versions, or limit violations.
+    pub fn from_canonical_cbor_with_limits(bytes: &[u8], limits: &ResourceLimits) -> Result<Self> {
+        limits.validate()?;
+        if let Ok(m1) = from_canonical_cbor::<CapsuleManifest>(bytes) {
+            m1.validate()?;
+            if m1.payloads.len() > limits.max_capsule_payload_count {
+                return Err(NsepError::InvalidManifest(format!(
+                    "manifest payload count {} exceeds maximum permitted ({})",
+                    m1.payloads.len(),
+                    limits.max_capsule_payload_count
+                )));
+            }
+            return Ok(Self::V1(Box::new(m1)));
+        }
+
+        let m2 = from_canonical_cbor::<CapsuleManifestV2>(bytes)?;
+        m2.validate_with_limits(limits)?;
+        Ok(Self::V2(Box::new(m2)))
+    }
+
+    /// Returns the sealing posture (`Plaintext` for `v0.1`, declared mode for `v0.2`).
+    pub fn sealing_mode(&self) -> SealingMode {
+        match self {
+            Self::V1(_) => SealingMode::Plaintext,
+            Self::V2(v2) => v2.sealing_mode,
+        }
+    }
+
+    /// Returns the projected `CapsuleManifest` view (used by compatibility accessors).
+    pub fn projection(&self) -> CapsuleManifest {
+        match self {
+            Self::V1(v1) => v1.as_ref().clone(),
+            Self::V2(v2) => v2.to_metadata_projection(),
+        }
+    }
+}
+
+fn validate_canonical_logical_paths<'a>(
+    paths: impl Iterator<Item = &'a str>,
+    empty_msg: &str,
+) -> Result<BTreeSet<String>> {
+    let mut seen_paths = BTreeSet::new();
+    let mut seen_lower_paths = BTreeSet::new();
+    let mut dir_prefixes = BTreeSet::new();
+    let mut dir_prefixes_lower = BTreeSet::new();
+    let mut prev_path: Option<String> = None;
+
+    for raw_path in paths {
+        let normalized = normalize_relative_path(raw_path)?;
+        if normalized != raw_path {
+            return Err(NsepError::InvalidManifest(format!(
+                "non-canonical logical_path `{raw_path}` (expected `{normalized}`)"
+            )));
+        }
+        if !seen_paths.insert(normalized.clone()) {
+            return Err(NsepError::UnsafePath(format!(
+                "duplicate normalized logical_path `{normalized}`"
+            )));
+        }
+        let lower = normalized.to_ascii_lowercase();
+        if !seen_lower_paths.insert(lower.clone()) {
+            return Err(NsepError::UnsafePath(format!(
+                "case-conflicting logical_path `{normalized}`"
+            )));
+        }
+        if dir_prefixes.contains(&normalized) || dir_prefixes_lower.contains(&lower) {
+            return Err(NsepError::UnsafePath(format!(
+                "conflicting payload entry: `{normalized}` collides with a directory prefix of another payload"
+            )));
+        }
+
+        let segments: Vec<&str> = normalized.split('/').collect();
+        let mut prefix = String::new();
+        for dir_seg in &segments[..segments.len().saturating_sub(1)] {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(dir_seg);
+            let prefix_lower = prefix.to_ascii_lowercase();
+            if seen_paths.contains(&prefix) || seen_lower_paths.contains(&prefix_lower) {
+                return Err(NsepError::UnsafePath(format!(
+                    "conflicting payload entry: directory prefix `{prefix}` for `{normalized}` collides with an existing file payload"
+                )));
+            }
+            dir_prefixes.insert(prefix.clone());
+            dir_prefixes_lower.insert(prefix_lower);
+        }
+
+        if let Some(prev) = &prev_path {
+            if prev.as_str() >= raw_path {
+                return Err(NsepError::InvalidManifest(format!(
+                    "payload entries are not strictly sorted by logical_path (`{prev}` before `{raw_path}`)"
+                )));
+            }
+        }
+        prev_path = Some(raw_path.to_string());
+    }
+
+    if seen_paths.is_empty() {
+        return Err(NsepError::InvalidManifest(empty_msg.to_string()));
+    }
+    Ok(seen_paths)
 }
 
 /// Explicit schema version identifier for enclave-bound v2 [`EnterpriseApproval`] artifacts.
@@ -759,10 +1062,13 @@ impl EnterpriseApproval {
                 self.schema_version
             )));
         }
-        if self.protocol_version != NSEP_PROTOCOL_VERSION {
+        if self.protocol_version != manifest.protocol_version
+            || (self.protocol_version != NSEP_PROTOCOL_VERSION
+                && self.protocol_version != NSEP_PROTOCOL_VERSION_V0_2)
+        {
             return Err(NsepError::ApprovalRequired(format!(
-                "unsupported approval protocol_version `{}`",
-                self.protocol_version
+                "unsupported approval protocol_version `{}` (manifest expects `{}`)",
+                self.protocol_version, manifest.protocol_version
             )));
         }
         let expected_digest = format!("sha256:{manifest_sha256_hex}");

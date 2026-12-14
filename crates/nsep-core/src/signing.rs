@@ -286,14 +286,26 @@ pub fn inspect_dsse_envelope_strict(envelope: &Envelope) -> Result<serde_json::V
             Ok(serde_json::to_value(receipt)?)
         }
         CAPSULE_MANIFEST_PAYLOAD_TYPE => {
-            let manifest = from_canonical_cbor::<crate::manifest::CapsuleManifest>(&raw)?;
-            manifest.validate()?;
-            Ok(serde_json::to_value(manifest)?)
+            let doc = crate::manifest::CapsuleManifestDocument::from_canonical_cbor_with_limits(
+                &raw,
+                &crate::limits::ResourceLimits::default(),
+            )?;
+            match doc {
+                crate::manifest::CapsuleManifestDocument::V1(manifest) => {
+                    Ok(serde_json::to_value(*manifest)?)
+                }
+                crate::manifest::CapsuleManifestDocument::V2(manifest) => {
+                    Ok(serde_json::to_value(*manifest)?)
+                }
+            }
         }
         ENTERPRISE_APPROVAL_PAYLOAD_TYPE => {
             let approval = from_canonical_cbor::<crate::manifest::EnterpriseApproval>(&raw)?;
             if approval.schema_version != crate::manifest::ENTERPRISE_APPROVAL_SCHEMA_VERSION_V2
-                || approval.protocol_version != crate::NSEP_PROTOCOL_VERSION
+                || !matches!(
+                    approval.protocol_version.as_str(),
+                    crate::NSEP_PROTOCOL_VERSION | crate::NSEP_PROTOCOL_VERSION_V0_2
+                )
             {
                 return Err(NsepError::ApprovalRequired(format!(
                     "unsupported enterprise approval schema `{}` / protocol `{}`",
@@ -325,8 +337,23 @@ pub fn inspect_dsse_envelope_strict(envelope: &Envelope) -> Result<serde_json::V
             }
             Ok(serde_json::to_value(rotation)?)
         }
+        crate::supply_chain::IN_TOTO_DSSE_PAYLOAD_TYPE => {
+            let stmt = serde_json::from_slice::<crate::supply_chain::InTotoStatementV1>(&raw)
+                .map_err(|e| {
+                    NsepError::SupplyChainError(format!("invalid in-toto provenance JSON: {e}"))
+                })?;
+            if stmt.statement_type != crate::supply_chain::IN_TOTO_STATEMENT_TYPE_V1
+                || stmt.predicate_type != crate::supply_chain::SLSA_PROVENANCE_PREDICATE_V1
+            {
+                return Err(NsepError::SupplyChainError(format!(
+                    "unsupported in-toto statement `_type={}` `predicateType={}`",
+                    stmt.statement_type, stmt.predicate_type
+                )));
+            }
+            Ok(serde_json::to_value(stmt)?)
+        }
         other => Err(NsepError::UnexpectedPayloadType {
-            expected: "known NSEP v0.1 DSSE payloadType",
+            expected: "known NSEP DSSE payloadType",
             found: other.to_string(),
         }),
     }

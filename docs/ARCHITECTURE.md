@@ -1,8 +1,8 @@
 # OORT System Architecture
 
 **Product:** OORT (by NECTRRA)  
-**Protocol:** Nectrra Sealed Execution Protocol (`NSEP v0.1`)  
-**Status:** Phase 1 Unix Prototype Conditionally Approved | **Phase 2-A Decision:** `PHASE 2-A IMPLEMENTATION COMPLETE — LINUX QUALIFICATION BLOCKED` (`P2A-M1`..`M4`, `M6` Implemented + Tier 1/2 Verified; Tier 3 Real Linux Qualification `P2A-M5` / `P2A-M7` Blocked — Spec: [`ROOTLESS_LINUX_QUALIFICATION_ENVIRONMENT.md`](PHASE_2/ROOTLESS_LINUX_QUALIFICATION_ENVIRONMENT.md), Gate: [`PHASE_2_A_EXIT_CRITERIA.md`](SECURITY_ASSURANCE/PHASE_2_A_EXIT_CRITERIA.md)) | **Deferred:** AEAD/SBOM/in-toto in Phase 2-B/C/D, Hardware Roots/Full TUF in Phase 3; see [ADR 0002](ADR/0002-phase1-protocol-decisions.md) & [ADR 0003](ADR/0003-oci-runtime-integration.md)
+**Protocol:** Nectrra Sealed Execution Protocol (`NSEP v0.1` + `NSEP v0.2`)  
+**Status:** Phase 1 Unix Prototype Conditionally Approved | **Phase 2-A Decision:** `PHASE 2-A IMPLEMENTATION COMPLETE — LINUX QUALIFICATION BLOCKED` (`P2A-M1`..`M4`, `M6` Implemented + Tier 1/2 Verified; Tier 3 Real Linux Qualification `P2A-M5` / `P2A-M7` Blocked — Spec: [`ROOTLESS_LINUX_QUALIFICATION_ENVIRONMENT.md`](PHASE_2/ROOTLESS_LINUX_QUALIFICATION_ENVIRONMENT.md), Gate: [`PHASE_2_A_EXIT_CRITERIA.md`](SECURITY_ASSURANCE/PHASE_2_A_EXIT_CRITERIA.md)) | **Phase 2-B & 2-C:** Implemented & Tier 1/2 Verified ([ADR 0004](ADR/0004-phase2b-sealed-capsule-cryptography.md), [ADR 0005](ADR/0005-phase2c-supply-chain-assurance.md), [`PHASE_2_B_C_EXIT_CRITERIA.md`](SECURITY_ASSURANCE/PHASE_2_B_C_EXIT_CRITERIA.md)) | **Deferred:** Policy-as-Code Engine (`Phase 2-D`), Hardware Roots/Full TUF (`Phase 3`), Portal (`Phase 4`); see [ADR 0002](ADR/0002-phase1-protocol-decisions.md) & [ADR 0003](ADR/0003-oci-runtime-integration.md)
 
 ---
 
@@ -88,16 +88,17 @@ OORT enforces structural separation across three trust domains so no single part
 
 ### 3.1 Capsule SDK / Vendor Packager (`oort-pkg`)
 - **Role:** Authoring and deterministic packaging of software/demo artifacts.
-- **Phase 1 Implemented:** Canonical CBOR manifests (`manifest.cbor`), SHA-256 content-addressed plaintext payloads (`payload/sha256/<hex>`), Vendor DSSE Ed25519 signatures (`signatures/vendor.dsse.json`), atomic no-clobber packaging (`oort-pkg pack`), strict layout inspection (`inspect`), and enclave-bound verification (`oort-pkg verify --require-approval --target-identity ...`).
-- **Deferred to Phase 2 / 3:** OCI container layer import, SPDX/CycloneDX SBOMs, in-toto provenance predicates (Phase 2); AEAD payload encryption and hardware/policy DEK wrapping (`keys/`, Phase 2/3).
+- **Phase 1 & Phase 2-B/2-C Implemented:** Canonical CBOR manifests (`manifest.cbor` in `nsep/v0.1` plaintext or `nsep/v0.2` sealed/supply-chain), Vendor DSSE Ed25519 signatures (`signatures/vendor.dsse.json`), RFC 9180 HPKE (`X25519`/`HKDF-SHA256`/`ChaCha20Poly1305`) multi-recipient DEK wrapping + `XChaCha20Poly1305` OAE2 `StreamBE32` chunked payload encryption under `sealed/sha256/<ct_hex>`, attached CycloneDX v1.5/1.6 or SPDX v2.3 JSON SBOMs (`supply_chain/sbom.json` with explicit `SbomCompleteness` tracking), DSSE-signed in-toto v1 / SLSA Provenance v1 (`signatures/provenance.dsse.json`), atomic no-clobber packaging (`oort-pkg pack [--v2 --seal --sbom ... --provenance-key ...]`), strict layout inspection (`inspect`), and policy-gated offline verification (`oort-pkg verify`).
+- **Deferred to Phase 2-D / 3:** Generalized OPA/Cedar policy engine (Phase 2-D); TPM/TEE/HSM hardware DEK wrapping and full offline TUF rotation (Phase 3).
 
 ### 3.2 Air-Gapped Enterprise Control Plane (`oort-cp`)
 - **Role:** Primary orchestrator inside the disconnected enterprise enclave boundary (`#![forbid(unsafe_code)]`, Unix cooperative `flock` + per-inode locking).
 - **Responsibilities:**
-  - **Offline Import & Verification:** Validates capsule digests, canonical CBOR, strict layout, and Vendor DSSE signatures offline, staging atomically into `<enclave_dir>/capsules/<sha256>` without advancing release floors (`oort-cp import`). (Full multi-role TUF and SBOM/in-toto checks defer to Phase 2/3.)
-  - **Dual-Authority Gate:** Checks both trusted `VendorRelease` signature and target-enclave-bound `EnterpriseApproval` v2 (`nsep-enterprise-approval/v2`) signed against the persisted enclave instance identity (`oort-cp identity init/rotate/recover`).
-  - **Attestation & Policy Gate:** Enforces `ExecutionRequirements` (`nsep-exec-req/v2`) fail-closed and validates simulated attestation evidence tied to a 32-byte random deployment challenge before staging payloads.
-  - **Workload Lifecycle:** Supports both Phase 1 `SimulatedWorkloadRuntime` (host subprocess demo runner for `v2` non-strict capsules) and the Phase 2-A `OciRuntimeAdapter` (`--runtime oci` with explicit pinned `--runtime-bin` + `--runtime-sha256` and zero simulation fallback) implementing read-only `rootfs/` assembly, `config.json` generation, `PreStartVerifier`, bounded streaming I/O, `PendingExecutionTx` crash journaling + orphan container reaper (`oort-cp runtime cleanup [--reconcile]`), and `"runs"` metering per [ADR 0003](ADR/0003-oci-runtime-integration.md). Tier 3 real Linux behavioral qualification remains blocked pending a rootless Linux host with delegated cgroup v2 (`cpu`/`memory`/`pids`) and user namespaces.
+  - **Offline Import & Verification:** Validates capsule digests, canonical CBOR (`v0.1`/`v0.2`), strict `payload/` vs `sealed/` layout, ciphertext integrity, SBOM schema/completeness, SLSA provenance (`VendorProvenance` default, opt-in `VendorRelease`), and Vendor DSSE signatures offline, staging ciphertext or plaintext artifacts atomically into `<enclave_dir>/capsules/<sha256>` without decrypting or advancing release floors (`oort-cp import`).
+  - **Recipient Custody & Revocation (`TrustStore v0.2`):** Manages simulated `0o600` X25519 enterprise recipient keys (`oort-cp keygen --role recipient`, `oort-cp recipient list|revoke`) under `TsLock` (`oort-trust-store/v0.2`) without leaking keys to vendors or NECTRRA.
+  - **Dual-Authority Gate:** Checks both trusted `VendorRelease` signature and target-enclave-bound `EnterpriseApproval` v2 (`nsep-enterprise-approval/v2`) signed against the persisted enclave instance identity (`oort-cp identity init/rotate/recover`), deferring sealed DEK unwrapping strictly until after all verification, approval, floor, capability, and attestation checks succeed.
+  - **Attestation & Policy Gate:** Enforces `ExecutionRequirements` (`nsep-exec-req/v2`/`v3`) fail-closed and validates simulated attestation evidence tied to a 32-byte random deployment challenge before staging or decrypting payloads.
+  - **Workload Lifecycle:** Supports both Phase 1 `SimulatedWorkloadRuntime` (host subprocess demo runner for `v2` non-strict capsules) and the Phase 2-A `OciRuntimeAdapter` (`--runtime oci` with explicit pinned `--runtime-bin` + `--runtime-sha256` and zero simulation fallback) implementing read-only `rootfs/` assembly (including transient chunked decryption for sealed capsules), `config.json` generation, `PreStartVerifier`, bounded streaming I/O, `PendingExecutionTx` crash journaling + orphan container reaper (`oort-cp runtime cleanup [--reconcile]`), and `"runs"` metering per [ADR 0003](ADR/0003-oci-runtime-integration.md). Tier 3 real Linux behavioral qualification remains blocked pending a rootless Linux host with delegated cgroup v2 (`cpu`/`memory`/`pids`) and user namespaces.
 
 ### 3.3 Automated Compliance and Assurance Engine
 - **Role:** Policy-as-code enforcement and audit evidence generation.
@@ -128,13 +129,16 @@ OORT enforces structural separation across three trust domains so no single part
 
 ## 4. Core NSEP Protocol Components
 
-### 4.1 Deterministic Sealed Capsule Format (`ADR 0002` v0.1 Baseline)
-- **Phase 1 Implemented Layout:**
+### 4.1 Deterministic Sealed Capsule Format (`ADR 0002` v0.1 & `ADR 0004/0005` v0.2)
+- **Phase 1 `nsep/v0.1` Layout:**
   - `manifest.cbor` (strict RFC 8949 core deterministic CBOR via `serde_ipld_dagcbor`, without floats, duplicate keys, or path collisions)
-  - `payload/sha256/<64-hex>` (plaintext content-addressed payload files in Phase 1)
+  - `payload/sha256/<64-hex>` (plaintext content-addressed payload files)
   - `signatures/vendor.dsse.json` (Ed25519 DSSE PAE envelope signed by `VendorRelease`)
   - `approvals/*.json` (enclave-bound `nsep-enterprise-approval/v2` `.dsse.json` artifacts)
-- **Target Phase 2/3 Extensions:** `blobs/sha256/<digest>` with AEAD-encrypted layers + `keys/` wrapped DEK envelopes, SBOM (`SPDX`/`CycloneDX`), and in-toto provenance predicates.
+- **Phase 2-B / 2-C `nsep/v0.2` Extensions ([`SEALED_CAPSULE_SPEC.md`](PHASE_2/SEALED_CAPSULE_SPEC.md), [`SBOM_AND_PROVENANCE.md`](PHASE_2/SBOM_AND_PROVENANCE.md)):**
+  - `sealed/sha256/<64-hex>` (`XChaCha20Poly1305` OAE2 `StreamBE32` encrypted payload chunks, mutually exclusive with `payload/`), bound via non-circular `SealContext` + encrypted `PlaintextDigestEntry` table + multi-recipient RFC 9180 HPKE DEK wraps inside `SealingHeader`
+  - `supply_chain/sbom.json` (bounded CycloneDX v1.5/1.6 or SPDX v2.3 JSON with explicit `SbomCompleteness` tracking)
+  - `signatures/provenance.dsse.json` (`application/vnd.in-toto+json` SLSA Provenance v1 DSSE envelope signed by `VendorProvenance`, or explicit opt-in `VendorRelease`)
 
 ### 4.2 Offline Hardware Attestation & Policy-Based Key Authorization
 - **Production:** Enclave node generates hardware attestation evidence (TPM 2.0 quote over PCRs + nonce, or TEE report from Intel TDX / AMD SEV-SNP / NVIDIA CC) verified offline against cached hardware vendor endorsement roots in the Trust Registry.
@@ -202,6 +206,8 @@ Execution of capsule $C$ at version $V$ requires:
 | Software-Simulated Providers (`Identity`, `Attestation`, `KeyCustody`, `AntiRollback`) | **Simulated (`NOT FOR PRODUCTION`)** | Isolated behind Rust traits (`providers.rs`); host-admin/snapshot clonable |
 | Local Demonstration Workload Execution (`SimulatedWorkloadRuntime`) | **Simulated (Host Subprocess)** | Runs staged `0o700` artifacts with cleared env; non-sandboxed |
 | Phase 2-A Direct Rootless OCI Runtime (`OciRuntimeAdapter`, `crun`/`runc`, `ADR 0003`) | **Implementation Complete; Qual Blocked (`P2A-M5`/`M7`)** | Bundle builder, driver + `PreStartVerifier`, `PendingExecutionTx` reaper, `oort-cp` integration & Tier 1/2 tests complete; Tier 3 execution awaits a dedicated rootless Linux VM ([`ROOTLESS_LINUX_QUALIFICATION_ENVIRONMENT.md`](PHASE_2/ROOTLESS_LINUX_QUALIFICATION_ENVIRONMENT.md), [`oci-linux-qualification.yml`](../.github/workflows/oci-linux-qualification.yml)) |
-| AEAD Sealing, SBOM/in-toto & Policy-as-Code (`Phase 2-B/C/D`) | **Deferred to Phase 2-B/C/D** | AEAD/DEK + SPDX/CycloneDX + OPA/Cedar |
+| Phase 2-B Sealed Capsule Distribution (`nsep/v0.2`, `ADR 0004`) | **Implemented & Tier 1/2 Verified** | RFC 9180 HPKE (`X25519`/`HKDF-SHA256`/`ChaCha20Poly1305`) + `XChaCha20Poly1305` `StreamBE32`, `TrustStore v0.2` recipient custody/revocation (`LocalSoftwareRecipientKeyProvider`, `SIMULATED - NOT FOR PRODUCTION`), deferred unwrap into `0o700` staging/`rootfs/` |
+| Phase 2-C Supply-Chain Assurance (`ADR 0005`) | **Implemented & Tier 1/2 Verified** | Bounded CycloneDX v1.5/1.6 & SPDX v2.3 JSON, `SbomCompleteness` honesty (`LocalFileInventory` never `VendorAttested`), DSSE in-toto v1/SLSA Provenance v1, `reproducibility_verified: false`, `OfflineVerificationReport` |
+| Policy-as-Code Compliance Engine (`Phase 2-D`) | **Deferred to Phase 2-D** | Generalized OPA/Cedar policy engine & offline CVE feed evaluation |
 | TPM 2.0 / TEE Attestation, HSM Custody, Hardware Counters & Full TUF | **Deferred to Phase 3** | Intel TDX / AMD SEV-SNP / TPM 2.0 / HSM / threshold & CRLs |
 | Vendor Distribution Portal & Full Diagnostics Layer | **Deferred to Phase 4** | Connected vendor UI/API + redacted support bundles |

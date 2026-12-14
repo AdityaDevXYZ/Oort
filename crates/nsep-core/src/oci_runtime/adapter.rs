@@ -278,6 +278,7 @@ impl OciRuntimeAdapter {
         scope_id: &str,
         effective_assurance: Option<AttestationAssurance>,
         limits: &ResourceLimits,
+        unsealed: Option<&crate::sealing::OwnedUnsealedCapsule>,
     ) -> Result<(
         DeploymentExecutionResult,
         OciExecutionOutcome,
@@ -330,13 +331,14 @@ impl OciRuntimeAdapter {
         #[cfg(not(unix))]
         let (host_euid, host_egid) = (1000u32, 1000u32);
 
-        let assembled_rootfs = RootfsAssembler::assemble(
+        let assembled_rootfs = RootfsAssembler::assemble_with_unsealed(
             lock,
             capsule_dir,
             &staging_root,
             verified,
             &execution_id,
             limits,
+            unsealed,
         )?;
         let mut bundle = OciBundleBuilder::build(
             assembled_rootfs,

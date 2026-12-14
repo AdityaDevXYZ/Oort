@@ -58,6 +58,18 @@ pub const MAX_CAPSULE_PAYLOAD_FILE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// Maximum aggregate size across all payloads in a single capsule (`256 GiB`).
 pub const MAX_CAPSULE_TOTAL_BYTES: u64 = 256 * 1024 * 1024 * 1024;
 
+/// Maximum serialized SBOM JSON file size (`4 MiB`).
+pub const MAX_SBOM_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum number of components/packages permitted inside one capsule SBOM.
+pub const MAX_SBOM_COMPONENTS: usize = 4_096;
+
+/// Maximum number of enterprise recipient DEK envelopes allowed in one sealed capsule.
+pub const MAX_SEALED_RECIPIENTS: usize = 128;
+
+/// Maximum serialized local software recipient key file size (`64 KiB`).
+pub const MAX_RECIPIENT_KEY_FILE_BYTES: usize = 64 * 1024;
+
 /// Configurable protocol resource limits initialized with OORT Phase 1 defaults.
 ///
 /// Production and default APIs use [`ResourceLimits::default`]; explicit callers and tests can
@@ -98,6 +110,12 @@ pub struct ResourceLimits {
     pub max_capsule_payload_file_bytes: u64,
     /// Maximum aggregate payload size across all files in one capsule.
     pub max_capsule_total_bytes: u64,
+    /// Maximum serialized SBOM JSON byte length.
+    pub max_sbom_bytes: usize,
+    /// Maximum number of components/packages allowed in a capsule SBOM.
+    pub max_sbom_components: usize,
+    /// Maximum number of wrapped recipient DEK envelopes in a sealed capsule.
+    pub max_sealed_recipients: usize,
 }
 
 impl Default for ResourceLimits {
@@ -120,6 +138,9 @@ impl Default for ResourceLimits {
             max_capsule_payload_count: MAX_CAPSULE_PAYLOAD_COUNT,
             max_capsule_payload_file_bytes: MAX_CAPSULE_PAYLOAD_FILE_BYTES,
             max_capsule_total_bytes: MAX_CAPSULE_TOTAL_BYTES,
+            max_sbom_bytes: MAX_SBOM_BYTES,
+            max_sbom_components: MAX_SBOM_COMPONENTS,
+            max_sealed_recipients: MAX_SEALED_RECIPIENTS,
         }
     }
 }
@@ -137,6 +158,16 @@ impl ResourceLimits {
             return Err(NsepError::InvalidManifest(
                 "max_capsule_total_bytes cannot be smaller than max_capsule_payload_file_bytes"
                     .to_string(),
+            ));
+        }
+        if self.max_sbom_bytes == 0 || self.max_sbom_components == 0 {
+            return Err(NsepError::InvalidManifest(
+                "max_sbom_bytes and max_sbom_components must be >= 1".to_string(),
+            ));
+        }
+        if self.max_sealed_recipients == 0 {
+            return Err(NsepError::InvalidManifest(
+                "max_sealed_recipients must be >= 1".to_string(),
             ));
         }
         Ok(())

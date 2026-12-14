@@ -28,9 +28,10 @@ use crate::limits::{
 use crate::lock::EnclaveLockProof;
 use crate::manifest::{
     normalize_relative_path, validate_non_empty_identifier, validate_sha256_hex,
-    OciExecutionProfile, SeccompProfile, EXECUTION_REQUIREMENTS_SCHEMA_VERSION_V2,
+    OciExecutionProfile, SealingMode, SeccompProfile, EXECUTION_REQUIREMENTS_SCHEMA_VERSION_V2,
     EXECUTION_REQUIREMENTS_SCHEMA_VERSION_V3,
 };
+use crate::sealing::{stream_decrypt_sealed_payload_to_file, OwnedUnsealedCapsule};
 
 /// OCI Runtime Specification version emitted by [`OciBundleBuilder`] (`"1.0.2"` for wide
 /// `crun` and `runc` rootless compatibility).
@@ -682,6 +683,7 @@ impl RootfsAssembler {
     /// Streams all manifest-authorized payloads from `capsule_dir` into a fresh `0o700` bundle
     /// directory `<staging_root>/oci-<execution_id>-<rand>/rootfs/`, validating paths, conflicts,
     /// sizes, digests, and permissions without following symlinks.
+    #[cfg(test)]
     pub(crate) fn assemble(
         enclave_lock: &EnclaveLockProof<'_>,
         capsule_dir: &Path,
@@ -690,7 +692,7 @@ impl RootfsAssembler {
         execution_id: &str,
         limits: &ResourceLimits,
     ) -> Result<AssembledRootfs> {
-        Self::assemble_with_hook(
+        Self::assemble_with_hook_and_unsealed(
             enclave_lock,
             capsule_dir,
             staging_root,
@@ -698,10 +700,33 @@ impl RootfsAssembler {
             execution_id,
             limits,
             None,
+            None,
         )
     }
 
-    pub(crate) fn assemble_with_hook(
+    pub(crate) fn assemble_with_unsealed(
+        enclave_lock: &EnclaveLockProof<'_>,
+        capsule_dir: &Path,
+        staging_root: &Path,
+        verified: &VerifiedCapsule,
+        execution_id: &str,
+        limits: &ResourceLimits,
+        unsealed: Option<&OwnedUnsealedCapsule>,
+    ) -> Result<AssembledRootfs> {
+        Self::assemble_with_hook_and_unsealed(
+            enclave_lock,
+            capsule_dir,
+            staging_root,
+            verified,
+            execution_id,
+            limits,
+            None,
+            unsealed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn assemble_with_hook_and_unsealed(
         enclave_lock: &EnclaveLockProof<'_>,
         capsule_dir: &Path,
         staging_root: &Path,
@@ -709,6 +734,7 @@ impl RootfsAssembler {
         execution_id: &str,
         limits: &ResourceLimits,
         write_hook: Option<WriteCorruptionHook<'_>>,
+        unsealed: Option<&OwnedUnsealedCapsule>,
     ) -> Result<AssembledRootfs> {
         if !enclave_lock.is_exclusive() {
             return Err(NsepError::LockError(
@@ -717,7 +743,7 @@ impl RootfsAssembler {
         }
         validate_non_empty_identifier("execution_id", execution_id)?;
         limits.validate()?;
-        verified.manifest.validate()?;
+        verified.validate_with_limits(limits)?;
 
         let _ = open_dir_nofollow(capsule_dir)?;
         verify_private_staging_dir(staging_root)?;
@@ -733,101 +759,137 @@ impl RootfsAssembler {
             create_dir_no_follow_with_mode(&rootfs_dir, virt_dir, 0o755)?;
         }
 
-        if verified.manifest.payloads.len() > limits.max_capsule_payload_count {
-            return Err(NsepError::InvalidManifest(format!(
-                "capsule payload count {} exceeds maximum ({})",
-                verified.manifest.payloads.len(),
-                limits.max_capsule_payload_count
-            )));
-        }
-
         let mut seen_files = BTreeSet::new();
         let mut seen_prefixes = BTreeSet::new();
         let mut staged_total_bytes = 0u64;
-        let mut records = Vec::with_capacity(verified.manifest.payloads.len());
-
-        for entry in &verified.manifest.payloads {
-            validate_single_payload_size(
-                entry.size,
-                limits.max_capsule_payload_file_bytes,
-                &entry.logical_path,
-            )?;
-            staged_total_bytes = checked_accumulate_payload_bytes(
-                staged_total_bytes,
-                entry.size,
-                limits.max_capsule_total_bytes,
-                &entry.logical_path,
-            )?;
-
-            let norm_path = normalize_relative_path(&entry.logical_path)?;
-            if norm_path != entry.logical_path {
-                return Err(NsepError::UnsafePath(format!(
-                    "non-canonical rootfs payload path `{}`",
-                    entry.logical_path
+        let records = if verified.sealing_mode == SealingMode::Sealed {
+            let v2 = verified.manifest_v2.as_ref().ok_or_else(|| {
+                NsepError::SealingError("sealed capsule missing manifest_v2".to_string())
+            })?;
+            let material = unsealed.ok_or_else(|| {
+                NsepError::SealingError(
+                    "sealed capsule cannot assemble rootfs without authorized recipient unwrapping"
+                        .to_string(),
+                )
+            })?;
+            if v2.sealed_payloads.len() > limits.max_capsule_payload_count {
+                return Err(NsepError::InvalidManifest(format!(
+                    "sealed capsule payload count {} exceeds maximum ({})",
+                    v2.sealed_payloads.len(),
+                    limits.max_capsule_payload_count
                 )));
             }
-            let top_seg = norm_path.split('/').next().unwrap_or("");
-            if RESERVED_ROOTFS_TOP_DIRS.contains(&top_seg) || norm_path == "tmp" {
-                return Err(NsepError::UnsafePath(format!(
-                    "payload path `{norm_path}` conflicts with reserved container mountpoint `/{top_seg}`"
-                )));
-            }
+            let mut recs = Vec::with_capacity(v2.sealed_payloads.len());
+            for desc in &v2.sealed_payloads {
+                let norm_path = validate_rootfs_entry_path(
+                    &desc.logical_path,
+                    &mut seen_files,
+                    &mut seen_prefixes,
+                )?;
+                let pt_entry = material.digests.get(&norm_path).ok_or_else(|| {
+                    NsepError::SealingError(format!(
+                        "decrypted digest table missing sealed payload `{norm_path}`"
+                    ))
+                })?;
+                validate_single_payload_size(
+                    pt_entry.plaintext_size,
+                    limits.max_capsule_payload_file_bytes,
+                    &norm_path,
+                )?;
+                staged_total_bytes = checked_accumulate_payload_bytes(
+                    staged_total_bytes,
+                    pt_entry.plaintext_size,
+                    limits.max_capsule_total_bytes,
+                    &norm_path,
+                )?;
 
-            // Prevent conflicting file-vs-directory paths across payloads.
-            if !seen_files.insert(norm_path.clone()) || seen_prefixes.contains(&norm_path) {
-                return Err(NsepError::UnsafePath(format!(
-                    "conflicting or duplicate logical path `{norm_path}`"
+                let src_rel = format!("sealed/{}", desc.content_address);
+                let mut src_file = open_regular_file_nofollow(capsule_dir, &src_rel)?;
+                let mut dst_file = create_staged_file_nofollow(&rootfs_dir, &norm_path)?;
+                stream_decrypt_sealed_payload_to_file(
+                    &mut src_file,
+                    &mut dst_file,
+                    desc,
+                    pt_entry,
+                    &material.dek,
+                    &material.hkdf_salt,
+                    &material.seal_context_sha256,
+                    limits,
+                )?;
+                set_staged_file_permissions(&dst_file, desc.executable)?;
+                recs.push(RootfsFileRecord {
+                    logical_path: norm_path,
+                    sha256: pt_entry.plaintext_sha256.clone(),
+                    size: pt_entry.plaintext_size,
+                    executable: desc.executable,
+                });
+            }
+            recs
+        } else {
+            if verified.manifest.payloads.len() > limits.max_capsule_payload_count {
+                return Err(NsepError::InvalidManifest(format!(
+                    "capsule payload count {} exceeds maximum ({})",
+                    verified.manifest.payloads.len(),
+                    limits.max_capsule_payload_count
                 )));
             }
-            let parts: Vec<&str> = norm_path.split('/').collect();
-            let mut acc = String::new();
-            for dir_part in &parts[..parts.len().saturating_sub(1)] {
-                if !acc.is_empty() {
-                    acc.push('/');
-                }
-                acc.push_str(dir_part);
-                if seen_files.contains(&acc) {
-                    return Err(NsepError::UnsafePath(format!(
-                        "payload path `{norm_path}` conflicts with existing file at `{acc}`"
+            let mut recs = Vec::with_capacity(verified.manifest.payloads.len());
+            for entry in &verified.manifest.payloads {
+                validate_single_payload_size(
+                    entry.size,
+                    limits.max_capsule_payload_file_bytes,
+                    &entry.logical_path,
+                )?;
+                staged_total_bytes = checked_accumulate_payload_bytes(
+                    staged_total_bytes,
+                    entry.size,
+                    limits.max_capsule_total_bytes,
+                    &entry.logical_path,
+                )?;
+
+                let norm_path = validate_rootfs_entry_path(
+                    &entry.logical_path,
+                    &mut seen_files,
+                    &mut seen_prefixes,
+                )?;
+
+                validate_sha256_hex(&entry.sha256)?;
+                let expected_addr = format!("sha256/{}", entry.sha256);
+                if entry.content_address != expected_addr {
+                    return Err(NsepError::InvalidManifest(format!(
+                        "payload `{norm_path}` content_address mismatch"
                     )));
                 }
-                seen_prefixes.insert(acc.clone());
+
+                let src_rel = format!("payload/{}", entry.content_address);
+                let mut src_file = open_regular_file_nofollow(capsule_dir, &src_rel)?;
+                let mut dst_file = create_staged_file_nofollow(&rootfs_dir, &norm_path)?;
+                stream_copy_and_verify_with_hook(
+                    &mut src_file,
+                    &mut dst_file,
+                    entry.size,
+                    &entry.sha256,
+                    &norm_path,
+                    write_hook,
+                )?;
+
+                let is_executable = Some(&norm_path)
+                    == verified.manifest.execution_requirements.entrypoint.as_ref()
+                    || entry.media_type == "application/x-sh"
+                    || entry.media_type == "application/x-executable"
+                    || entry.media_type == "application/vnd.nsep.executable";
+                set_staged_file_permissions(&dst_file, is_executable)?;
+
+                recs.push(RootfsFileRecord {
+                    logical_path: norm_path,
+                    sha256: entry.sha256.clone(),
+                    size: entry.size,
+                    executable: is_executable,
+                });
             }
-
-            validate_sha256_hex(&entry.sha256)?;
-            let expected_addr = format!("sha256/{}", entry.sha256);
-            if entry.content_address != expected_addr {
-                return Err(NsepError::InvalidManifest(format!(
-                    "payload `{norm_path}` content_address mismatch"
-                )));
-            }
-
-            let src_rel = format!("payload/{}", entry.content_address);
-            let mut src_file = open_regular_file_nofollow(capsule_dir, &src_rel)?;
-            let mut dst_file = create_staged_file_nofollow(&rootfs_dir, &norm_path)?;
-            stream_copy_and_verify_with_hook(
-                &mut src_file,
-                &mut dst_file,
-                entry.size,
-                &entry.sha256,
-                &norm_path,
-                write_hook,
-            )?;
-
-            let is_executable = Some(&norm_path)
-                == verified.manifest.execution_requirements.entrypoint.as_ref()
-                || entry.media_type == "application/x-sh"
-                || entry.media_type == "application/x-executable"
-                || entry.media_type == "application/vnd.nsep.executable";
-            set_staged_file_permissions(&dst_file, is_executable)?;
-
-            records.push(RootfsFileRecord {
-                logical_path: norm_path,
-                sha256: entry.sha256.clone(),
-                size: entry.size,
-                executable: is_executable,
-            });
-        }
+            recs
+        };
+        let mut records = records;
 
         records.sort_by(|a, b| a.logical_path.cmp(&b.logical_path));
         sync_dir_nofollow(&rootfs_dir)?;
@@ -846,6 +908,45 @@ impl RootfsAssembler {
             },
         })
     }
+}
+
+fn validate_rootfs_entry_path(
+    logical_path: &str,
+    seen_files: &mut BTreeSet<String>,
+    seen_prefixes: &mut BTreeSet<String>,
+) -> Result<String> {
+    let norm_path = normalize_relative_path(logical_path)?;
+    if norm_path != logical_path {
+        return Err(NsepError::UnsafePath(format!(
+            "non-canonical rootfs payload path `{logical_path}`"
+        )));
+    }
+    let top_seg = norm_path.split('/').next().unwrap_or("");
+    if RESERVED_ROOTFS_TOP_DIRS.contains(&top_seg) || norm_path == "tmp" {
+        return Err(NsepError::UnsafePath(format!(
+            "payload path `{norm_path}` conflicts with reserved container mountpoint `/{top_seg}`"
+        )));
+    }
+    if !seen_files.insert(norm_path.clone()) || seen_prefixes.contains(&norm_path) {
+        return Err(NsepError::UnsafePath(format!(
+            "conflicting or duplicate logical path `{norm_path}`"
+        )));
+    }
+    let parts: Vec<&str> = norm_path.split('/').collect();
+    let mut acc = String::new();
+    for dir_part in &parts[..parts.len().saturating_sub(1)] {
+        if !acc.is_empty() {
+            acc.push('/');
+        }
+        acc.push_str(dir_part);
+        if seen_files.contains(&acc) {
+            return Err(NsepError::UnsafePath(format!(
+                "payload path `{norm_path}` conflicts with existing file at `{acc}`"
+            )));
+        }
+        seen_prefixes.insert(acc.clone());
+    }
+    Ok(norm_path)
 }
 
 /// Verified OCI bundle ready for `oci create` supervision.
@@ -1078,7 +1179,7 @@ impl OciBundleBuilder {
     /// authenticated `oci_profile`) or `nsep-exec-req/v2` (applying strict fail-closed enclave
     /// floor policies without redefining `min_memory_mb`).
     pub fn resolve_effective_profile(verified: &VerifiedCapsule) -> Result<OciExecutionProfile> {
-        verified.manifest.validate()?;
+        verified.validate_with_limits(&ResourceLimits::default())?;
         let reqs = &verified.manifest.execution_requirements;
         match reqs.schema_version.as_str() {
             EXECUTION_REQUIREMENTS_SCHEMA_VERSION_V3 => {

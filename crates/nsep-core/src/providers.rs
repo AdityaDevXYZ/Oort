@@ -13,6 +13,7 @@ use std::process::Command;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -31,20 +32,27 @@ use crate::fs_safe::{
 };
 use crate::limits::{
     ResourceLimits, MAX_ANTI_ROLLBACK_STATE_BYTES, MAX_ENCLAVE_IDENTITY_BYTES,
-    MAX_LOCAL_KEY_FILE_BYTES,
+    MAX_LOCAL_KEY_FILE_BYTES, MAX_RECIPIENT_KEY_FILE_BYTES,
 };
 use crate::lock::{
     acquire_anti_rollback_lock, acquire_enclave_lock, acquire_trust_store_write_lock,
     default_lock_wait, EnclaveLockGuard, EnclaveLockProof, LockMode,
 };
 use crate::manifest::{
-    normalize_relative_path, validate_non_empty_identifier, validate_sha256_hex, CapsuleManifest,
-    ExecutionRequirements, SimulationPolicy, BYTES_PER_MIB,
+    normalize_relative_path, validate_non_empty_identifier, validate_sha256_hex,
+    CapsuleManifestDocument, ExecutionRequirements, SealingMode, SimulationPolicy, BYTES_PER_MIB,
+};
+use crate::sealing::{
+    generate_x25519_keypair, unwrap_dek_with_secret_key, x25519_public_key_from_secret,
+    WrappedDekRecipient, RECIPIENT_ALGORITHM_HPKE_X25519_CHACHA,
 };
 use crate::signing::{
     sign_cbor_dsse, verify_and_decode_cbor_dsse, ENCLAVE_IDENTITY_ROTATION_PAYLOAD_TYPE,
 };
-use crate::trust::{KeyRole, TrustDomain, TrustStore, TrustedKeyRecord};
+use crate::trust::{
+    KeyRole, RecipientKeyStatus, TrustDomain, TrustStore, TrustedKeyRecord,
+    TrustedRecipientKeyRecord,
+};
 use crate::{NSEP_PROTOCOL_VERSION, SIMULATED_MARKER};
 
 /// Classification distinguishing software-simulated quotes from hardware-rooted attestation.
@@ -81,7 +89,7 @@ pub struct AttestationEvidence {
 /// Schema version for [`DeploymentChallenge`].
 pub const DEPLOYMENT_CHALLENGE_VERSION: &str = "nsep-deploy-challenge/v1";
 
-/// Canonical per-deployment challenge binding [`CapsuleManifest`] digest, target runtime,
+/// Canonical per-deployment challenge binding [`CapsuleManifestDocument`] digest, target runtime,
 /// and a fresh random nonce.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -282,6 +290,58 @@ pub trait KeyCustodyProvider {
     fn sign_pae(&self, pae_bytes: &[u8]) -> Result<Vec<u8>>;
     /// Returns `true` if private key storage is simulated software custody.
     fn is_simulated(&self) -> bool;
+}
+
+/// Classification distinguishing software-backed recipient key custody from OS-protected or
+/// genuine hardware HSM/TPM/TEE key custody (Phase 3 target).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyCustodyAssurance {
+    /// Software-generated keypair persisted in an owner-only local file
+    /// (`SIMULATED - NOT FOR PRODUCTION`). Vulnerable to privileged host compromise or disk cloning.
+    SimulatedSoftware,
+    /// Key wrapped/protected by an OS keychain/TPM software-key provider without attested TEE isolation.
+    OsProtectedKeystore,
+    /// Key non-exportable inside hardware HSM/TPM/TEE root of trust (unsupported in Phase 2-B).
+    HardwareHsmOrTpm,
+}
+
+impl KeyCustodyAssurance {
+    /// Returns `true` only when custody is rooted in non-exportable hardware HSM/TPM/TEE.
+    pub fn is_hardware_backed(self) -> bool {
+        matches!(self, Self::HardwareHsmOrTpm)
+    }
+}
+
+/// Abstract provider holding enterprise recipient decryption key custody and unwrapping capsule
+/// DEKs wrapped via RFC 9180 HPKE without exposing private keys outside the provider boundary.
+pub trait RecipientKeyProvider {
+    /// Stable key identifier matching [`TrustedRecipientKeyRecord::key_id`].
+    fn key_id(&self) -> &str;
+    /// Trust domain owning this recipient key (always [`TrustDomain::Enterprise`]).
+    fn domain(&self) -> TrustDomain;
+    /// Enterprise identifier owning this key.
+    fn entity_id(&self) -> &str;
+    /// Raw 32-byte X25519 recipient public key.
+    fn public_key_bytes(&self) -> [u8; 32];
+    /// Canonical `"sha256:<hex>"` fingerprint of the raw 32-byte X25519 public key.
+    fn public_key_sha256(&self) -> String {
+        sha256_prefixed(&self.public_key_bytes())
+    }
+    /// Reports whether custody is software-simulated, OS-protected, or hardware HSM/TPM backed.
+    fn assurance(&self) -> KeyCustodyAssurance;
+    /// Returns `true` if private key storage is simulated software custody.
+    fn is_simulated(&self) -> bool {
+        self.assurance() == KeyCustodyAssurance::SimulatedSoftware
+    }
+    /// Unwraps a 32-byte capsule DEK from `wrapped` using `seal_context_cbor` and
+    /// `seal_context_sha256` authenticated associated context.
+    fn unwrap_dek(
+        &self,
+        wrapped: &WrappedDekRecipient,
+        seal_context_cbor: &[u8],
+        seal_context_sha256: &str,
+    ) -> Result<Zeroizing<[u8; 32]>>;
 }
 
 /// Format version identifier for persisted public [`EnclaveInstanceIdentity`] records.
@@ -857,8 +917,11 @@ pub fn validate_deployment_spec_and_runtime(
             spec.capsule_digest
         )));
     }
-    let manifest: CapsuleManifest = from_canonical_cbor(&spec.authenticated_manifest_cbor)?;
-    manifest.validate()?;
+    let doc = CapsuleManifestDocument::from_canonical_cbor_with_limits(
+        &spec.authenticated_manifest_cbor,
+        &crate::limits::ResourceLimits::default(),
+    )?;
+    let manifest = doc.projection();
 
     if manifest.application_id != spec.application_id
         || manifest.vendor_id != spec.vendor_id
@@ -875,25 +938,49 @@ pub fn validate_deployment_spec_and_runtime(
                 .to_string(),
         ));
     }
-    if spec.expected_payloads.is_empty() || spec.expected_payloads.len() != manifest.payloads.len()
-    {
-        return Err(NsepError::InvalidManifest(
-            "DeploymentSpec expected_payloads must match authenticated manifest payloads"
-                .to_string(),
-        ));
-    }
-    for entry in &manifest.payloads {
-        let Some(exp) = spec.expected_payloads.get(&entry.logical_path) else {
-            return Err(NsepError::IntegrityFailure(format!(
-                "missing expected payload `{}` in DeploymentSpec",
-                entry.logical_path
-            )));
-        };
-        if exp.size != entry.size || exp.sha256 != entry.sha256 {
-            return Err(NsepError::IntegrityFailure(format!(
-                "DeploymentSpec payload expectation mismatch for `{}`",
-                entry.logical_path
-            )));
+    match &doc {
+        CapsuleManifestDocument::V2(m2) if m2.sealing_mode == SealingMode::Sealed => {
+            if spec.expected_payloads.is_empty()
+                || spec.expected_payloads.len() != m2.sealed_payloads.len()
+            {
+                return Err(NsepError::InvalidManifest(
+                    "DeploymentSpec expected_payloads must match sealed manifest payloads"
+                        .to_string(),
+                ));
+            }
+            for desc in &m2.sealed_payloads {
+                let Some(exp) = spec.expected_payloads.get(&desc.logical_path) else {
+                    return Err(NsepError::IntegrityFailure(format!(
+                        "missing expected sealed payload `{}` in DeploymentSpec",
+                        desc.logical_path
+                    )));
+                };
+                validate_sha256_hex(&exp.sha256)?;
+            }
+        }
+        _ => {
+            if spec.expected_payloads.is_empty()
+                || spec.expected_payloads.len() != manifest.payloads.len()
+            {
+                return Err(NsepError::InvalidManifest(
+                    "DeploymentSpec expected_payloads must match authenticated manifest payloads"
+                        .to_string(),
+                ));
+            }
+            for entry in &manifest.payloads {
+                let Some(exp) = spec.expected_payloads.get(&entry.logical_path) else {
+                    return Err(NsepError::IntegrityFailure(format!(
+                        "missing expected payload `{}` in DeploymentSpec",
+                        entry.logical_path
+                    )));
+                };
+                if exp.size != entry.size || exp.sha256 != entry.sha256 {
+                    return Err(NsepError::IntegrityFailure(format!(
+                        "DeploymentSpec payload expectation mismatch for `{}`",
+                        entry.logical_path
+                    )));
+                }
+            }
         }
     }
 
@@ -1223,40 +1310,8 @@ impl LocalSoftwareKeyProvider {
     /// Rejects symbolic links, non-regular files, malformed key records, and (on Unix)
     /// key files with group or other permission bits (`mode & 0o077 != 0`).
     pub fn load_from_path(path: &Path) -> Result<Self> {
-        let file_handle = open_private_key_file_nofollow(path)?;
-        let initial_len = file_handle.metadata()?.len();
-        if initial_len > MAX_LOCAL_KEY_FILE_BYTES as u64 {
-            return Err(NsepError::KeyError(format!(
-                "private key file `{}` exceeds maximum supported size ({MAX_LOCAL_KEY_FILE_BYTES} bytes)",
-                path.display()
-            )));
-        }
-        let mut raw_bytes = Zeroizing::new(Vec::new());
-        (&file_handle)
-            .take((MAX_LOCAL_KEY_FILE_BYTES + 1) as u64)
-            .read_to_end(&mut raw_bytes)?;
-        if raw_bytes.len() > MAX_LOCAL_KEY_FILE_BYTES {
-            return Err(NsepError::KeyError(format!(
-                "private key file `{}` exceeds maximum supported size ({MAX_LOCAL_KEY_FILE_BYTES} bytes)",
-                path.display()
-            )));
-        }
-        let final_len = file_handle.metadata()?.len();
-        if final_len != raw_bytes.len() as u64 {
-            return Err(NsepError::KeyError(format!(
-                "private key file `{}` changed size concurrently while reading",
-                path.display()
-            )));
-        }
-
         let key_file: Zeroizing<LocalKeyFile> =
-            Zeroizing::new(serde_json::from_slice(&raw_bytes).map_err(|_| {
-                NsepError::KeyError(format!(
-                    "malformed local key JSON file at `{}`",
-                    path.display()
-                ))
-            })?);
-        drop(raw_bytes);
+            read_private_key_json_bounded(path, MAX_LOCAL_KEY_FILE_BYTES, "private key file")?;
 
         validate_non_empty_identifier("key_id", &key_file.key_id)
             .map_err(|e| NsepError::KeyError(format!("invalid key_id in key file: {e}")))?;
@@ -1322,25 +1377,7 @@ impl LocalSoftwareKeyProvider {
             secret_seed_b64: STANDARD.encode(self.signing_key.as_bytes()),
             public_key_b64: STANDARD.encode(self.public_key_bytes()),
         });
-        let json = Zeroizing::new(serde_json::to_vec_pretty(&*key_file)?);
-        drop(key_file);
-
-        let mut file = create_private_key_file(path)?;
-        let write_res = (|| -> std::io::Result<()> {
-            file.write_all(&json)?;
-            file.flush()?;
-            file.sync_all()?;
-            Ok(())
-        })();
-        drop(json);
-        if let Err(err) = write_res {
-            drop(file);
-            // Clean up only the newly created partial file owned by this `create_new` call.
-            let _ = remove_regular_file_nofollow(path);
-            return Err(NsepError::Io(err));
-        }
-        sync_dir_nofollow(path_parent_or_dot(path))?;
-        Ok(())
+        write_private_key_json_noclobber(path, &key_file)
     }
 
     /// Atomically generates a software keypair and saves it to `key_out_path` (`0o600` no-clobber),
@@ -1356,71 +1393,12 @@ impl LocalSoftwareKeyProvider {
         trust_store_path: Option<&Path>,
     ) -> Result<Self> {
         let key = Self::generate(key_id, domain, role, entity_id)?;
-        validate_output_target_and_ancestors_nofollow(key_out_path)?;
-        match fs::symlink_metadata(key_out_path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(NsepError::Io(e)),
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Err(NsepError::UnsafePath(format!(
-                        "key output path `{}` must be a regular non-symlink file",
-                        key_out_path.display()
-                    )));
-                }
-                return Err(NsepError::KeyError(format!(
-                    "refusing to overwrite existing key file `{}`",
-                    key_out_path.display()
-                )));
-            }
-        }
-
-        if let Some(store_path) = trust_store_path {
-            validate_output_target_and_ancestors_nofollow(store_path)?;
-            if same_target_parent_and_name(key_out_path, store_path)? {
-                return Err(NsepError::UnsafePath(format!(
-                    "key output path `{}` and trust store `{}` cannot refer to the same file",
-                    key_out_path.display(),
-                    store_path.display()
-                )));
-            }
-            match fs::symlink_metadata(store_path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(NsepError::Io(e)),
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.is_file() {
-                        return Err(NsepError::UnsafePath(format!(
-                            "TrustStore path `{}` must be a regular non-symlink file",
-                            store_path.display()
-                        )));
-                    }
-                }
-            }
-
-            prepare_output_parent_nofollow(
-                path_parent_or_dot(store_path),
-                ParentDirPolicy::CreateSafe { owner_only: false },
-            )?;
-            let ts_lock = acquire_trust_store_write_lock(store_path, default_lock_wait())?;
-            let mut store = TrustStore::load_or_init_for_update_locked(&ts_lock, store_path)?;
-            store.add_key(key.trusted_record())?;
-            store.validate()?;
-            let serialized = serde_json::to_vec_pretty(&store)?;
-            if serialized.len() > ResourceLimits::default().max_trust_store_bytes {
-                return Err(NsepError::TrustViolation(format!(
-                    "serialized TrustStore exceeds maximum allowed size ({} bytes)",
-                    ResourceLimits::default().max_trust_store_bytes
-                )));
-            }
-
-            key.save_to_path(key_out_path)?;
-            if let Err(err) = store.save_to_path_locked(&ts_lock, store_path) {
-                let _ = remove_regular_file_nofollow(key_out_path);
-                return Err(err);
-            }
-        } else {
-            key.save_to_path(key_out_path)?;
-        }
-
+        save_generated_key_with_trust_store(
+            key_out_path,
+            trust_store_path,
+            |path| key.save_to_path(path),
+            |store| store.add_key(key.trusted_record()),
+        )?;
         Ok(key)
     }
 
@@ -1435,6 +1413,409 @@ impl LocalSoftwareKeyProvider {
             active: true,
         }
     }
+}
+
+/// Format version for local software recipient X25519 key files.
+pub const RECIPIENT_KEY_FILE_FORMAT_VERSION: &str = "oort-recipient-key/v1";
+
+/// On-disk JSON representation for simulated enterprise recipient keys used by
+/// [`LocalSoftwareRecipientKeyProvider`].
+///
+/// **SIMULATED - NOT FOR PRODUCTION**: stores X25519 private key bytes locally with `0o600`
+/// permissions for Phase 2-B testing; replace with TPM/HSM/TEE custody in Phase 3.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalRecipientKeyFile {
+    /// File format identifier (`"oort-recipient-key/v1"`).
+    pub format_version: String,
+    /// Non-production simulation marker.
+    pub notice: String,
+    /// Key custody assurance level recorded on disk.
+    pub assurance: KeyCustodyAssurance,
+    /// Globally unique recipient `key_id`.
+    pub key_id: String,
+    /// Trust domain (`enterprise` only).
+    pub domain: TrustDomain,
+    /// Enterprise identifier owning this recipient key.
+    pub entity_id: String,
+    /// HPKE suite algorithm identifier.
+    pub algorithm: String,
+    /// Canonical standard base64 32-byte X25519 secret scalar.
+    pub secret_key_b64: String,
+    /// Canonical standard base64 32-byte X25519 public key.
+    pub public_key_b64: String,
+    /// Canonical `"sha256:<hex>"` fingerprint of the 32-byte X25519 public key.
+    pub public_key_sha256: String,
+}
+
+impl fmt::Debug for LocalRecipientKeyFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalRecipientKeyFile")
+            .field("format_version", &self.format_version)
+            .field("notice", &self.notice)
+            .field("assurance", &self.assurance)
+            .field("key_id", &self.key_id)
+            .field("domain", &self.domain)
+            .field("entity_id", &self.entity_id)
+            .field("algorithm", &self.algorithm)
+            .field("secret_key_b64", &"[REDACTED]")
+            .field("public_key_b64", &self.public_key_b64)
+            .field("public_key_sha256", &self.public_key_sha256)
+            .finish()
+    }
+}
+
+impl Zeroize for LocalRecipientKeyFile {
+    fn zeroize(&mut self) {
+        self.secret_key_b64.zeroize();
+    }
+}
+
+/// **SIMULATED - NOT FOR PRODUCTION** software implementation of [`RecipientKeyProvider`] backed by
+/// an OS-CSPRNG-derived X25519 keypair persisted in `0o600` no-follow local files.
+pub struct LocalSoftwareRecipientKeyProvider {
+    key_id: String,
+    entity_id: String,
+    secret_key: Zeroizing<[u8; 32]>,
+    public_key: [u8; 32],
+}
+
+impl fmt::Debug for LocalSoftwareRecipientKeyProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalSoftwareRecipientKeyProvider")
+            .field("key_id", &self.key_id)
+            .field("domain", &TrustDomain::Enterprise)
+            .field("entity_id", &self.entity_id)
+            .field("public_key_sha256", &sha256_prefixed(&self.public_key))
+            .field("assurance", &KeyCustodyAssurance::SimulatedSoftware)
+            .field("secret_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl LocalSoftwareRecipientKeyProvider {
+    /// Generates a fresh Enterprise X25519 recipient keypair from OS randomness (`getrandom`).
+    pub fn generate(key_id: impl Into<String>, entity_id: impl Into<String>) -> Result<Self> {
+        let key_id = key_id.into();
+        let entity_id = entity_id.into();
+        validate_non_empty_identifier("key_id", &key_id)
+            .map_err(|e| NsepError::KeyError(format!("invalid recipient key_id: {e}")))?;
+        validate_non_empty_identifier("entity_id", &entity_id)
+            .map_err(|e| NsepError::KeyError(format!("invalid recipient entity_id: {e}")))?;
+        let (secret_key, public_key) = generate_x25519_keypair()?;
+        Ok(Self {
+            key_id,
+            entity_id,
+            secret_key,
+            public_key,
+        })
+    }
+
+    /// Loads an enterprise recipient X25519 key from a private (`0o600`) no-follow JSON file.
+    pub fn load_from_path(path: &Path) -> Result<Self> {
+        let key_file: Zeroizing<LocalRecipientKeyFile> = read_private_key_json_bounded(
+            path,
+            MAX_RECIPIENT_KEY_FILE_BYTES,
+            "recipient private key file",
+        )?;
+
+        if key_file.format_version != RECIPIENT_KEY_FILE_FORMAT_VERSION {
+            return Err(NsepError::KeyError(format!(
+                "unsupported recipient key format_version `{}` (expected `{RECIPIENT_KEY_FILE_FORMAT_VERSION}`)",
+                key_file.format_version
+            )));
+        }
+        validate_non_empty_identifier("key_id", &key_file.key_id)
+            .map_err(|e| NsepError::KeyError(format!("invalid recipient key_id: {e}")))?;
+        validate_non_empty_identifier("entity_id", &key_file.entity_id)
+            .map_err(|e| NsepError::KeyError(format!("invalid recipient entity_id: {e}")))?;
+        if key_file.domain != TrustDomain::Enterprise {
+            return Err(NsepError::TrustViolation(format!(
+                "recipient key file `{}` domain {:?} invalid: only Enterprise is permitted",
+                key_file.key_id, key_file.domain
+            )));
+        }
+        if key_file.algorithm != RECIPIENT_ALGORITHM_HPKE_X25519_CHACHA {
+            return Err(NsepError::KeyError(format!(
+                "unsupported recipient algorithm `{}`",
+                key_file.algorithm
+            )));
+        }
+        if key_file.assurance != KeyCustodyAssurance::SimulatedSoftware {
+            return Err(NsepError::KeyError(format!(
+                "LocalSoftwareRecipientKeyProvider cannot load `{:?}` key files",
+                key_file.assurance
+            )));
+        }
+
+        let decoded_sk =
+            Zeroizing::new(STANDARD.decode(&key_file.secret_key_b64).map_err(|_| {
+                NsepError::KeyError("invalid base64 secret_key_b64 in recipient key file".into())
+            })?);
+        if decoded_sk.len() != 32 {
+            return Err(NsepError::KeyError(format!(
+                "secret_key_b64 must decode to 32 bytes (got {})",
+                decoded_sk.len()
+            )));
+        }
+        let mut secret_key = Zeroizing::new([0u8; 32]);
+        secret_key.copy_from_slice(&decoded_sk);
+        drop(decoded_sk);
+
+        let public_key = x25519_public_key_from_secret(&secret_key)?;
+        if STANDARD.encode(public_key) != key_file.public_key_b64 {
+            return Err(NsepError::KeyError(
+                "recipient public_key_b64 does not match secret key".to_string(),
+            ));
+        }
+        let expected_sha = sha256_prefixed(&public_key);
+        if expected_sha != key_file.public_key_sha256 {
+            return Err(NsepError::KeyError(format!(
+                "recipient public_key_sha256 `{}` does not match `{expected_sha}`",
+                key_file.public_key_sha256
+            )));
+        }
+
+        Ok(Self {
+            key_id: key_file.key_id.clone(),
+            entity_id: key_file.entity_id.clone(),
+            secret_key,
+            public_key,
+        })
+    }
+
+    /// Saves this recipient keypair to a new `0o600` no-follow JSON file marked `SIMULATED - NOT FOR PRODUCTION`.
+    pub fn save_to_path(&self, path: &Path) -> Result<()> {
+        let key_file = Zeroizing::new(LocalRecipientKeyFile {
+            format_version: RECIPIENT_KEY_FILE_FORMAT_VERSION.to_string(),
+            notice: format!(
+                "{SIMULATED_MARKER}: plaintext local recipient X25519 key material; use HSM/KMS/TEE custody in Phase 3"
+            ),
+            assurance: KeyCustodyAssurance::SimulatedSoftware,
+            key_id: self.key_id.clone(),
+            domain: TrustDomain::Enterprise,
+            entity_id: self.entity_id.clone(),
+            algorithm: RECIPIENT_ALGORITHM_HPKE_X25519_CHACHA.to_string(),
+            secret_key_b64: STANDARD.encode(*self.secret_key),
+            public_key_b64: STANDARD.encode(self.public_key),
+            public_key_sha256: sha256_prefixed(&self.public_key),
+        });
+        write_private_key_json_noclobber(path, &key_file)
+    }
+
+    /// Atomically generates an enterprise recipient keypair, writes the `0o600` private key file,
+    /// and registers its public [`TrustedRecipientKeyRecord`] under exclusive `TsLock`.
+    pub fn generate_to_path_with_trust_store(
+        key_id: impl Into<String>,
+        entity_id: impl Into<String>,
+        key_out_path: &Path,
+        trust_store_path: Option<&Path>,
+    ) -> Result<Self> {
+        let key = Self::generate(key_id, entity_id)?;
+        save_generated_key_with_trust_store(
+            key_out_path,
+            trust_store_path,
+            |path| key.save_to_path(path),
+            |store| store.add_recipient(key.trusted_record()),
+        )?;
+        Ok(key)
+    }
+
+    /// Exports the public [`TrustedRecipientKeyRecord`] suitable for registering in [`TrustStore`].
+    pub fn trusted_record(&self) -> TrustedRecipientKeyRecord {
+        TrustedRecipientKeyRecord {
+            key_id: self.key_id.clone(),
+            domain: TrustDomain::Enterprise,
+            entity_id: self.entity_id.clone(),
+            algorithm: RECIPIENT_ALGORITHM_HPKE_X25519_CHACHA.to_string(),
+            public_key_b64: STANDARD.encode(self.public_key),
+            public_key_sha256: sha256_prefixed(&self.public_key),
+            status: RecipientKeyStatus::Active,
+        }
+    }
+}
+
+impl RecipientKeyProvider for LocalSoftwareRecipientKeyProvider {
+    fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    fn domain(&self) -> TrustDomain {
+        TrustDomain::Enterprise
+    }
+
+    fn entity_id(&self) -> &str {
+        &self.entity_id
+    }
+
+    fn public_key_bytes(&self) -> [u8; 32] {
+        self.public_key
+    }
+
+    fn assurance(&self) -> KeyCustodyAssurance {
+        KeyCustodyAssurance::SimulatedSoftware
+    }
+
+    fn unwrap_dek(
+        &self,
+        wrapped: &WrappedDekRecipient,
+        seal_context_cbor: &[u8],
+        seal_context_sha256: &str,
+    ) -> Result<Zeroizing<[u8; 32]>> {
+        if wrapped.recipient_key_id != self.key_id {
+            return Err(NsepError::SealingError(format!(
+                "wrapped DEK targets recipient_key_id `{}`, provider holds `{}`",
+                wrapped.recipient_key_id, self.key_id
+            )));
+        }
+        if wrapped.enterprise_id != self.entity_id {
+            return Err(NsepError::TrustViolation(format!(
+                "wrapped DEK targets enterprise `{}`, provider belongs to `{}`",
+                wrapped.enterprise_id, self.entity_id
+            )));
+        }
+        unwrap_dek_with_secret_key(
+            &self.secret_key,
+            &self.public_key,
+            wrapped,
+            seal_context_cbor,
+            seal_context_sha256,
+        )
+    }
+}
+
+fn read_private_key_json_bounded<T: DeserializeOwned + Zeroize>(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Zeroizing<T>> {
+    let file_handle = open_private_key_file_nofollow(path)?;
+    let initial_len = file_handle.metadata()?.len();
+    if initial_len > max_bytes as u64 {
+        return Err(NsepError::KeyError(format!(
+            "{label} `{}` exceeds maximum supported size ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    let mut raw_bytes = Zeroizing::new(Vec::new());
+    (&file_handle)
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut raw_bytes)?;
+    if raw_bytes.len() > max_bytes {
+        return Err(NsepError::KeyError(format!(
+            "{label} `{}` exceeds maximum supported size ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    let final_len = file_handle.metadata()?.len();
+    if final_len != raw_bytes.len() as u64 {
+        return Err(NsepError::KeyError(format!(
+            "{label} `{}` changed size concurrently while reading",
+            path.display()
+        )));
+    }
+    serde_json::from_slice::<T>(&raw_bytes)
+        .map(Zeroizing::new)
+        .map_err(|_| NsepError::KeyError(format!("malformed {label} JSON at `{}`", path.display())))
+}
+
+fn write_private_key_json_noclobber<T: Serialize + Zeroize>(
+    path: &Path,
+    key_file: &Zeroizing<T>,
+) -> Result<()> {
+    let json = Zeroizing::new(serde_json::to_vec_pretty(&**key_file)?);
+    let mut file = create_private_key_file(path)?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(&json)?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(json);
+    if let Err(err) = write_res {
+        drop(file);
+        let _ = remove_regular_file_nofollow(path);
+        return Err(NsepError::Io(err));
+    }
+    sync_dir_nofollow(path_parent_or_dot(path))?;
+    Ok(())
+}
+
+fn save_generated_key_with_trust_store<S, U>(
+    key_out_path: &Path,
+    trust_store_path: Option<&Path>,
+    save_key: S,
+    update_store: U,
+) -> Result<()>
+where
+    S: FnOnce(&Path) -> Result<()>,
+    U: FnOnce(&mut TrustStore) -> Result<()>,
+{
+    validate_output_target_and_ancestors_nofollow(key_out_path)?;
+    match fs::symlink_metadata(key_out_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(NsepError::Io(e)),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(NsepError::UnsafePath(format!(
+                    "key output path `{}` must be a regular non-symlink file",
+                    key_out_path.display()
+                )));
+            }
+            return Err(NsepError::KeyError(format!(
+                "refusing to overwrite existing key file `{}`",
+                key_out_path.display()
+            )));
+        }
+    }
+
+    if let Some(store_path) = trust_store_path {
+        validate_output_target_and_ancestors_nofollow(store_path)?;
+        if same_target_parent_and_name(key_out_path, store_path)? {
+            return Err(NsepError::UnsafePath(format!(
+                "key output path `{}` and trust store `{}` cannot refer to the same file",
+                key_out_path.display(),
+                store_path.display()
+            )));
+        }
+        match fs::symlink_metadata(store_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(NsepError::Io(e)),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(NsepError::UnsafePath(format!(
+                        "TrustStore path `{}` must be a regular non-symlink file",
+                        store_path.display()
+                    )));
+                }
+            }
+        }
+
+        prepare_output_parent_nofollow(
+            path_parent_or_dot(store_path),
+            ParentDirPolicy::CreateSafe { owner_only: false },
+        )?;
+        let ts_lock = acquire_trust_store_write_lock(store_path, default_lock_wait())?;
+        let mut store = TrustStore::load_or_init_for_update_locked(&ts_lock, store_path)?;
+        update_store(&mut store)?;
+        store.validate()?;
+        let serialized = serde_json::to_vec_pretty(&store)?;
+        if serialized.len() > ResourceLimits::default().max_trust_store_bytes {
+            return Err(NsepError::TrustViolation(format!(
+                "serialized TrustStore exceeds maximum allowed size ({} bytes)",
+                ResourceLimits::default().max_trust_store_bytes
+            )));
+        }
+
+        save_key(key_out_path)?;
+        if let Err(err) = store.save_to_path_locked(&ts_lock, store_path) {
+            let _ = remove_regular_file_nofollow(key_out_path);
+            return Err(err);
+        }
+    } else {
+        save_key(key_out_path)?;
+    }
+    Ok(())
 }
 
 fn same_target_parent_and_name(a: &Path, b: &Path) -> Result<bool> {

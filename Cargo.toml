@@ -15,12 +15,16 @@ license = "Apache-2.0"
 authors = ["NECTRRA Engineering"]
 
 [workspace.dependencies]
+aead-stream = { version = "0.6", default-features = false, features = ["alloc"] }
 base64 = "0.23"
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 clap = { version = "4.6", features = ["derive"] }
 dsse = { version = "0.1.7", features = ["ed25519"] }
 ed25519-dalek = { version = "3.0", features = ["zeroize"] }
 getrandom = "0.4"
 hex = "0.4"
+hkdf = "0.13"
+hpke = { version = "0.15", default-features = false, features = ["alloc", "getrandom", "x25519", "chacha"] }
 nsep-core = { version = "0.1.0", path = "crates/nsep-core" }
 serde = { version = "1.0", features = ["derive"] }
 serde_ipld_dagcbor = "0.7"
